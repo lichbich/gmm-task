@@ -4,6 +4,7 @@ import { useSyncModalUrl, getTaskRouteIdentifier } from '../lib/sahoUrl';
 import { Task, Specialization, TaskStatus, TaskActivityLog, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, isSpecializationMatchingRole, getEffectiveTaskStatus } from '../types/task';
 import { X, Save, Plus, Edit2, ShieldAlert, MessageSquare, FileText, CheckSquare, Image as ImageIcon, Loader2, AlertTriangle, Sparkles, Calendar, Users, UserPlus, Trash2, CornerDownRight, GitFork, Layers, ChevronDown, ChevronRight, ChevronUp, Check, Copy, Link2, User, Flag, FolderOpen, History, Activity, Clock, UserCheck, CheckCircle2 } from 'lucide-react';
 import { Modal } from './common/Modal';
+import { sahoToast } from './common/SahoToast';
 import { Dropdown, DropdownOption } from './common/Dropdown';
 import { DatePicker } from './common/DatePicker';
 import { UserAvatar } from './common/UserAvatar';
@@ -1030,9 +1031,160 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     onClose();
   };
 
+  const normalizeTitleKey = useCallback((raw: string) => {
+    return String(raw || '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+  }, []);
+
+  // Kiểm tra trùng tên task theo thời gian thực (so sánh tiêu đề đã chuẩn hóa tiền tố Role)
+  const duplicateTitleMatch = useMemo(() => {
+    const trimmed = title.trim();
+    if (!trimmed) return null;
+
+    const candidateTitle = ensureTaskTitlePrefix(trimmed, role, roles);
+    const candidateKey = normalizeTitleKey(candidateTitle);
+    const rawKey = normalizeTitleKey(trimmed);
+
+    const currentRootId = task ? task.parentTaskId || task.id : '';
+
+    const matches = tasks.filter((existing) => {
+      if (!existing || !existing.title) return false;
+      if (task && existing.id === task.id) return false;
+      // Bỏ qua các bản rollover cũ cùng chuỗi gốc (nếu còn tồn tại từ dữ liệu legacy)
+      if (currentRootId && (existing.id === currentRootId || existing.parentTaskId === currentRootId)) {
+        return false;
+      }
+
+      const existingKey = normalizeTitleKey(existing.title);
+      const existingPrefixedKey = normalizeTitleKey(ensureTaskTitlePrefix(existing.title, existing.role, roles));
+      const sameTitle =
+        existingKey === candidateKey ||
+        existingPrefixedKey === candidateKey ||
+        (existingKey === rawKey && isSpecializationMatchingRole(existing.role, role));
+
+      return sameTitle;
+    });
+
+    if (matches.length === 0) return null;
+
+    // Ưu tiên chọn bản ghi trùng gần nhất (tuần mới nhất / cập nhật gần nhất)
+    return [...matches].sort((a, b) => {
+      const wDiff = (b.weekNumber || 0) - (a.weekNumber || 0);
+      if (wDiff !== 0) return wDiff;
+      const tA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+      const tB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+      return tB - tA;
+    })[0];
+  }, [title, role, roles, tasks, task, normalizeTitleKey]);
+
+  // Kiểm tra xem task trùng tên có thể gộp thành Collab cho người phụ trách khác hay không
+  const canMergeDuplicateAsCollab = useMemo(() => {
+    if (!duplicateTitleMatch) return false;
+    const newAcc = (assigneeAccount || '').trim();
+    const existingAcc = (duplicateTitleMatch.assigneeAccount || '').trim();
+    if (!newAcc || !existingAcc) return false;
+    if (newAcc.toLowerCase() === existingAcc.toLowerCase()) return false;
+
+    const alreadySupporter = (duplicateTitleMatch.supporterAccounts || []).some(
+      (s) => s.trim().toLowerCase() === newAcc.toLowerCase()
+    );
+    if (alreadySupporter) return false;
+
+    // Nếu đang sửa 1 task cũ đã có tiến độ/effort thực tế thì không tự gộp xóa để tránh mất log công việc
+    if (task && ((task.actualEffort || 0) > 0 || (task.completionPercentage || 0) > 0)) {
+      return false;
+    }
+
+    return true;
+  }, [duplicateTitleMatch, assigneeAccount, task]);
+
+  const mergeIntoDuplicateAsCollab = useCallback(
+    (targetTask: Task) => {
+      const newAcc = (assigneeAccount || '').trim();
+      if (!newAcc) return;
+
+      const existingPrimaryLower = (targetTask.assigneeAccount || '').trim().toLowerCase();
+      const mergedSupporters: string[] = [...(targetTask.supporterAccounts || [])];
+      const candidates = [newAcc, ...supporterAccounts];
+      candidates.forEach((acc) => {
+        const clean = (acc || '').trim();
+        if (!clean) return;
+        const lower = clean.toLowerCase();
+        if (lower === existingPrimaryLower) return;
+        if (!mergedSupporters.some((s) => s.trim().toLowerCase() === lower)) {
+          mergedSupporters.push(clean);
+        }
+      });
+
+      updateTask(targetTask.id, {
+        supporterAccounts: mergedSupporters,
+        ...(weekNumber && !targetTask.weekNumber ? { weekNumber } : {}),
+      });
+
+      // Nếu đang chỉnh sửa một bản copy chưa có tiến độ/effort nào thì dọn luôn bản copy thừa
+      if (task && (task.actualEffort || 0) === 0 && (task.completionPercentage || 0) === 0) {
+        deleteTask(task.id);
+      }
+
+      sahoToast.success(
+        `Đã gộp @${newAcc} thành thành viên Collab vào task ${targetTask.code ? `[${targetTask.code}]` : `"${targetTask.title}"`}!`
+      );
+      onClose();
+    },
+    [assigneeAccount, supporterAccounts, weekNumber, task, updateTask, deleteTask, onClose]
+  );
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) return;
+
+    // Kiểm tra trùng tên đầu việc trước khi lưu để tránh ẩn/gộp nhầm task trong Milestone
+    if (duplicateTitleMatch) {
+      const existingAcc = (duplicateTitleMatch.assigneeAccount || '').trim();
+      const existingStatusInfo = `${duplicateTitleMatch.status}${
+        duplicateTitleMatch.weekNumber ? `, Tuần ${duplicateTitleMatch.weekNumber}` : ', Kho Backlog'
+      }`;
+      const existingCodeTag = duplicateTitleMatch.code ? ` (${duplicateTitleMatch.code})` : '';
+
+      if (canMergeDuplicateAsCollab) {
+        const newAcc = assigneeAccount.trim();
+        confirmDialog({
+          title: 'Task bị trùng tên — Chuyển sang Collab?',
+          message: `Đầu việc "${duplicateTitleMatch.title}"${existingCodeTag} đã tồn tại và đang do @${existingAcc} phụ trách chính (${existingStatusInfo}).\n\nBạn có muốn thêm @${newAcc} làm thành viên Collab vào đầu việc này thay vì tạo task trùng tên không?`,
+          confirmText: 'Gộp Collab',
+          cancelText: 'Đổi tên khác',
+          type: 'warning',
+          onConfirm: () => {
+            mergeIntoDuplicateAsCollab(duplicateTitleMatch);
+          },
+        });
+        return;
+      }
+
+      const alreadyCollab =
+        assigneeAccount &&
+        (duplicateTitleMatch.supporterAccounts || []).some(
+          (s) => s.trim().toLowerCase() === assigneeAccount.trim().toLowerCase()
+        );
+
+      const detailReason = alreadyCollab
+        ? `@${assigneeAccount.trim()} hiện đã là thành viên Collab trong đầu việc này rồi.`
+        : existingAcc
+        ? `Đầu việc này đang được giao cho @${existingAcc} (${existingStatusInfo}).`
+        : `Đầu việc này hiện chưa được phân công (${existingStatusInfo}).`;
+
+      confirmDialog({
+        title: 'Tên đầu việc bị trùng',
+        message: `Tên đầu việc "${duplicateTitleMatch.title}"${existingCodeTag} đã tồn tại.\n${detailReason}\n\nVui lòng đổi sang tên khác.`,
+        confirmText: 'Đã hiểu',
+        cancelText: 'Đóng',
+        type: 'warning',
+        onConfirm: () => {},
+      });
+      return;
+    }
 
     const parsedEffort =
       typeof estimatedEffort === 'number'
@@ -1325,6 +1477,39 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                         onChange={setTitle}
                         required
                       />
+                      {duplicateTitleMatch && (
+                        <div className="mt-2 p-2.5 rounded-xl bg-amber-50/95 dark:bg-amber-950/40 border border-amber-300/80 dark:border-amber-800/80 text-[11px] text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                          <div className="flex-1 min-w-0 space-y-1">
+                            <div className="font-semibold leading-snug">
+                              Tên task đang trùng với{' '}
+                              {duplicateTitleMatch.code && (
+                                <span className="font-mono font-bold px-1 py-0.5 rounded bg-amber-200/70 dark:bg-amber-900/70 text-amber-950 dark:text-amber-100">
+                                  {duplicateTitleMatch.code}
+                                </span>
+                              )}{' '}
+                              — {duplicateTitleMatch.assigneeAccount ? `@${duplicateTitleMatch.assigneeAccount}` : 'Chưa phân công'}{' '}
+                              ({duplicateTitleMatch.status}
+                              {duplicateTitleMatch.weekNumber ? `, Tuần ${duplicateTitleMatch.weekNumber}` : ''})
+                            </div>
+                            <p className="text-[10.5px] text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
+                              {canMergeDuplicateAsCollab
+                                ? `Khác người phụ trách: bạn có thể thêm @${assigneeAccount.trim()} làm Collab vào task này hoặc đổi sang tên khác.`
+                                : 'Tên đầu việc đang bị trùng, vui lòng đổi sang tên khác.'}
+                            </p>
+                            {canMergeDuplicateAsCollab && (
+                              <button
+                                type="button"
+                                onClick={() => mergeIntoDuplicateAsCollab(duplicateTitleMatch)}
+                                className="mt-0.5 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-semibold transition active:scale-95 cursor-pointer"
+                              >
+                                <Users className="w-3 h-3 shrink-0" />
+                                <span>Gộp @{assigneeAccount.trim()} làm Collab</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {/* Chi Tiết Task (Mô tả & Checklist việc con) */}
