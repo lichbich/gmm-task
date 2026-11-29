@@ -795,8 +795,23 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
     position: fixed !important;
     top: var(--popover-top, 64px) !important;
     left: var(--popover-left, auto) !important;
+    max-height: var(--popover-max-height, 540px) !important;
     right: auto !important;
   }
+}
+
+.notification-backdrop-open {
+  opacity: 1;
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  pointer-events: auto;
+}
+
+.notification-backdrop-closed {
+  opacity: 0;
+  -webkit-backdrop-filter: blur(0px);
+  backdrop-filter: blur(0px);
+  pointer-events: none;
 }
 
 .notification-arrow {

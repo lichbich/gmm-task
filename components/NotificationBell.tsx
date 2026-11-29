@@ -4,7 +4,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useApp } from '../context/AppContext';
 import { useModalAnimation } from '../hooks/useModalAnimation';
-import { useHoverScrollLock } from '../hooks/useHoverScrollLock';
 import { AppNotification } from '../types/notification';
 import {
   Bell,
@@ -36,7 +35,12 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
   } = useApp();
 
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number; arrowLeft: number } | null>(null);
+  const [popoverPos, setPopoverPos] = useState<{
+    top: number;
+    left: number;
+    arrowLeft: number;
+    maxHeight: number;
+  } | null>(null);
 
   const [isOpen, setIsOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
@@ -48,22 +52,21 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
       'Notification' in window &&
       Notification.permission === 'granted');
 
+  // Lock background page scroll cleanly while the notification popover/sheet is open
   const {
     isRendered,
     isVisible,
     handleClose,
     handleBackdropMouseDown,
     handleBackdropClick,
-  } = useModalAnimation(isOpen, () => setIsOpen(false), { lockScroll: false });
-
-  const { hoverScrollProps } = useHoverScrollLock(isRendered && isVisible);
+  } = useModalAnimation(isOpen, () => setIsOpen(false), { lockScroll: true });
 
   useEffect(() => {
     setMounted(true);
   }, []);
 
   const calculatePosition = () => {
-    if (!buttonRef.current) return null;
+    if (!buttonRef.current || typeof window === 'undefined') return null;
     const rect = buttonRef.current.getBoundingClientRect();
     const popoverWidth = Math.min(400, window.innerWidth - 24);
     const margin = 12;
@@ -72,7 +75,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
     const buttonCenter = rect.left + rect.width / 2;
     let left = buttonCenter - popoverWidth / 2;
 
-    // Ensure popover stays within viewport bounds
+    // Ensure popover stays within horizontal viewport bounds
     if (left + popoverWidth > window.innerWidth - margin) {
       left = window.innerWidth - popoverWidth - margin;
     }
@@ -80,17 +83,23 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
       left = margin;
     }
 
+    // Clamp top strictly inside viewport so popover can never clip off-screen
+    const rawTop = Math.round(rect.bottom + 10);
+    const top = Math.max(margin, Math.min(window.innerHeight - 240, rawTop));
+    const maxHeight = Math.max(220, Math.min(540, window.innerHeight - top - 16));
+
     // Exact arrow X offset inside the popover pointing at buttonCenter
     const arrowLeft = Math.max(20, Math.min(popoverWidth - 20, buttonCenter - left));
 
     return {
-      top: Math.round(rect.bottom + 10),
+      top,
       left: Math.round(left),
       arrowLeft: Math.round(arrowLeft),
+      maxHeight,
     };
   };
 
-  // Calculate popover position anchored directly below the bell button on desktop
+  // Re-calculate popover position on open and viewport resize only (background scroll is locked)
   useEffect(() => {
     if (!isOpen) return;
 
@@ -101,27 +110,11 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
 
     updatePosition();
     window.addEventListener('resize', updatePosition);
-    window.addEventListener('scroll', updatePosition, true);
 
     return () => {
       window.removeEventListener('resize', updatePosition);
-      window.removeEventListener('scroll', updatePosition, true);
     };
   }, [isOpen]);
-
-  // Lock body scroll on mobile when bottom sheet is open
-  useEffect(() => {
-    if (isRendered && typeof window !== 'undefined' && window.innerWidth < 640) {
-      document.body.style.overflow = 'hidden';
-    } else if (typeof document !== 'undefined') {
-      document.body.style.overflow = '';
-    }
-    return () => {
-      if (typeof document !== 'undefined') {
-        document.body.style.overflow = '';
-      }
-    };
-  }, [isRendered]);
 
   if (!currentUser) return null;
 
@@ -239,10 +232,10 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
       {/* Popover / Bottom Sheet rendered directly into body via Portal */}
       {isRendered && mounted && createPortal(
         <div className="fixed inset-0 z-[100] flex flex-col justify-end sm:block pointer-events-none">
-          {/* Backdrop with smooth fade in/out */}
+          {/* Backdrop with subtle blur & smooth fade in/out */}
           <div
-            className={`fixed inset-0 bg-slate-900/60 backdrop-blur-xs pointer-events-auto modal-backdrop-transition sm:bg-transparent sm:backdrop-blur-none ${
-              isVisible ? 'modal-backdrop-open' : 'modal-backdrop-closed'
+            className={`fixed inset-0 bg-slate-900/50 sm:bg-slate-900/15 dark:sm:bg-slate-950/45 pointer-events-auto modal-backdrop-transition ${
+              isVisible ? 'notification-backdrop-open' : 'notification-backdrop-closed'
             }`}
             onMouseDown={handleBackdropMouseDown}
             onClick={handleBackdropClick}
@@ -255,11 +248,11 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
                 ? ({
                     '--popover-top': `${popoverPos.top}px`,
                     '--popover-left': `${popoverPos.left}px`,
+                    '--popover-max-height': `${popoverPos.maxHeight}px`,
                     '--arrow-left': `${popoverPos.arrowLeft}px`,
                   } as React.CSSProperties)
                 : undefined
             }
-            {...hoverScrollProps}
             className={`
               notification-popover-desktop
               pointer-events-auto relative z-10 w-full flex flex-col bg-white dark:bg-slate-900 rounded-t-3xl border-t border-slate-200 dark:border-slate-800 shadow-2xl max-h-[85vh] bottomsheet-transition overscroll-contain

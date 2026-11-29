@@ -3,7 +3,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { parseSahoRoute } from '../lib/sahoUrl';
-import { Ticket, TicketStatus, TicketPriority, getUserRoleColorClass, getUserRoleInSpec, isUserAdminOrPM } from '../types/task';
+import { Ticket, TicketStatus, TicketPriority, getUserRoleColorClass, getUserRoleInSpec, isUserAdminOrPM, isRoleMatched } from '../types/task';
 import { TicketCreateModal } from './TicketCreateModal';
 import { TicketDetailModal } from './TicketDetailModal';
 import { Dropdown, DropdownOption } from './common/Dropdown';
@@ -54,14 +54,8 @@ export const TicketsView: React.FC<TicketsViewProps> = ({
   const [fromRoleFilter, setFromRoleFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
-  const isMatchSpec = (specA?: string, specB?: string) => {
-    if (!specA || !specB) return false;
-    const a = specA.trim().toLowerCase();
-    const b = specB.trim().toLowerCase();
-    if (a === b) return true;
-    if ((a === 'design' && b === 'designer') || (a === 'designer' && b === 'design')) return true;
-    return false;
-  };
+  const isMatchSpec = (specA?: string, specB?: string) =>
+    isRoleMatched(specA, specB, roles);
 
   const userSpecializations = useMemo(() => {
     return currentUser?.specializations && currentUser.specializations.length > 0

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { User, Milestone, Task, TaskStatus, TaskWeeklyHistoryEntry, WeeklyAwardSummary, WeeklyHistoryArchive, RoleItem, ProjectResource, TaskActivityLog, TicketActivityLog, UserRole, Specialization, isTaskUnworked, Ticket, TicketComment, TicketPriority, TicketStatus, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, getMemberTaskEffort } from '../types/task';
+import { User, Milestone, Task, TaskStatus, TaskWeeklyHistoryEntry, WeeklyAwardSummary, WeeklyHistoryArchive, RoleItem, ProjectResource, TaskActivityLog, TicketActivityLog, UserRole, Specialization, isTaskUnworked, Ticket, TicketComment, TicketPriority, TicketStatus, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, getMemberTaskEffort, isRoleMatched, getUserLevelRank } from '../types/task';
 import { sahoToast } from '../components/common/SahoToast';
 import {
   getWeeklyHistoryKey,
@@ -1031,16 +1031,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
 
         if (!existingTask && !newTasksToAdd.some((t) => t.ticketId === ticket.id)) {
-          const isMatchSpecHelper = (specA?: string, specB?: string) => {
-            if (!specA || !specB) return false;
-            const a = specA.trim().toLowerCase();
-            const b = specB.trim().toLowerCase();
-            return a === b || (a === 'design' && b === 'designer') || (a === 'designer' && b === 'design');
-          };
-
           const targetMilestone =
             milestones.find((m) => m.id === ticket.relatedMilestoneId) ||
-            milestones.find((m) => isMatchSpecHelper(m.role, ticket.toRole)) ||
+            milestones.find((m) => isRoleMatched(m.role, ticket.toRole, roles)) ||
             milestones[0];
 
           const milestoneId = targetMilestone ? targetMilestone.id : 'ms-default';
@@ -1910,18 +1903,63 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (oldRole && newCode && newCode !== oldRole.code) {
       const oldCode = oldRole.code;
 
-      // Update users' specializations
+      // Update users' specializations & specializationRoles keys
       const updatedUsers = users.map((u) => {
-        if (u.specializations && u.specializations.includes(oldCode)) {
+        const hasOldSpec = u.specializations && u.specializations.includes(oldCode);
+        const hasOldSpecRoleKey =
+          u.specializationRoles &&
+          Object.keys(u.specializationRoles).some(
+            (k) => k.trim().toLowerCase() === oldCode.trim().toLowerCase()
+          );
+
+        if (hasOldSpec || hasOldSpecRoleKey) {
+          let nextSpecRoles = u.specializationRoles ? { ...u.specializationRoles } : undefined;
+          if (nextSpecRoles) {
+            Object.keys(nextSpecRoles).forEach((k) => {
+              if (k.trim().toLowerCase() === oldCode.trim().toLowerCase() && k !== newCode) {
+                nextSpecRoles![newCode] = nextSpecRoles![k];
+                delete nextSpecRoles![k];
+              }
+            });
+          }
           return {
             ...u,
-            specializations: u.specializations.map((s) => (s === oldCode ? newCode : s)),
+            specializations: (u.specializations || []).map((s) => (s === oldCode ? newCode : s)),
+            ...(nextSpecRoles ? { specializationRoles: nextSpecRoles } : {}),
           };
         }
         return u;
       });
       setUsers(updatedUsers);
       syncUsersToFirebase(updatedUsers);
+
+      // Update tickets' fromRole / toRole when role code changes
+      const affectedTickets = tickets.filter(
+        (t) => t.fromRole === oldCode || t.toRole === oldCode
+      );
+      if (affectedTickets.length > 0) {
+        const updatedTickets = tickets.map((t) =>
+          t.fromRole === oldCode || t.toRole === oldCode
+            ? {
+                ...t,
+                fromRole: t.fromRole === oldCode ? newCode : t.fromRole,
+                toRole: t.toRole === oldCode ? newCode : t.toRole,
+              }
+            : t
+        );
+        setTickets(updatedTickets);
+        affectedTickets.forEach((t) => {
+          const nextTicket = {
+            ...t,
+            fromRole: t.fromRole === oldCode ? newCode : t.fromRole,
+            toRole: t.toRole === oldCode ? newCode : t.toRole,
+          };
+          const clean = JSON.parse(
+            JSON.stringify(nextTicket, (_, v) => (v === undefined ? null : v))
+          );
+          set(ref(database, `${DB_ROOT_NODE}/tickets/${t.id}`), clean).catch(console.error);
+        });
+      }
 
       // Update tasks' role, re-enrich codes and normalize titles
       const updatedTasks = tasks.map((t) => (t.role === oldCode ? { ...t, role: newCode } : t));
@@ -3388,6 +3426,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         : existingEntry.completionPercentage;
     const nextStatus: TaskStatus = updates.status || existingEntry.status;
 
+    const nextMemberEfforts =
+      target.assigneeAccount && (!target.supporterAccounts || target.supporterAccounts.length === 0)
+        ? { [target.assigneeAccount]: clampedEffort }
+        : existingEntry.memberEfforts;
+
     const updatedEntry: TaskWeeklyHistoryEntry = {
       ...existingEntry,
       ...updates,
@@ -3396,6 +3439,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       estimatedEffort: clampedEst,
       completionPercentage: clampedPct,
       status: nextStatus,
+      ...(nextMemberEfforts ? { memberEfforts: nextMemberEfforts } : {}),
       updatedByAdminAt: nowIso,
       updatedByAdminAccount: authSession.account,
     };
@@ -3404,6 +3448,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...(target.weeklyHistory || {}),
       [weekKey]: updatedEntry,
     };
+
+    // If Admin edited the weekKey matching the task's current active week,
+    // also sync top-level actualEffort / estimatedEffort / completionPercentage / status
+    // so Work Schedules, Milestones, and Task Detail header stay 100% consistent.
+    const targetYear = target.year || 2026;
+    const normalizedActiveWeek = target.weekNumber
+      ? normalizeWeekNumberForYear(target.weekNumber, targetYear)
+      : undefined;
+    const activeWeekKey = normalizedActiveWeek
+      ? getWeeklyHistoryKey(normalizedActiveWeek, targetYear)
+      : null;
+    const isEditingActiveWeek =
+      (activeWeekKey !== null && activeWeekKey === weekKey) ||
+      (normalizedActiveWeek !== undefined &&
+        existingEntry.weekNumber !== undefined &&
+        normalizeWeekNumberForYear(existingEntry.weekNumber, existingEntry.year || targetYear) ===
+          normalizedActiveWeek);
 
     const logEntry: TaskActivityLog = {
       id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -3417,6 +3478,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const updatedTask: Task = {
       ...target,
+      ...(isEditingActiveWeek
+        ? {
+            actualEffort: clampedEffort,
+            estimatedEffort: clampedEst,
+            completionPercentage: clampedPct,
+            status: nextStatus,
+            ...(nextMemberEfforts ? { memberEfforts: nextMemberEfforts } : {}),
+          }
+        : {}),
       weeklyHistory: nextWeeklyHistory,
       updatedAt: nowIso,
       updatedBy: updaterDisplay,
@@ -3826,55 +3896,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
     await set(ref(database, `${DB_ROOT_NODE}/tickets/${newId}`), cleanTicket);
 
-    const isMatchRole = (spec: string, targetRole: string) => {
-      if (!spec || !targetRole) return false;
-      const s = spec.trim().toLowerCase();
-      const t = targetRole.trim().toLowerCase();
-      if (s === t) return true;
-      if ((s === 'design' && t === 'designer') || (s === 'designer' && t === 'design')) return true;
-      if (s.includes(t) || t.includes(s)) return true;
-      return false;
-    };
+    // Step 1: Strictly match active users who actually belong to `newTicket.toRole`
+    // using live dynamic `roles` table (no hardcoded role codes, no substring `.includes()`).
+    const candidates = users
+      .filter((u) => {
+        if (u.disabled || u.status === 'disabled') return false;
+        if (u.account.toLowerCase() === newTicket.fromAccount.toLowerCase()) return false;
 
-    // Targeted notification: Send ONLY to Leader & Advisor of toRole (excluding ticket creator)
-    const targetUsers = users.filter((u) => {
-      if (u.disabled || u.status === 'disabled') return false;
-      if (u.account.toLowerCase() === newTicket.fromAccount.toLowerCase()) return false;
+        const userSpecs = [
+          ...(u.specializations || []),
+          ...((u as any).specialization ? [(u as any).specialization] : []),
+        ];
+        return userSpecs.some((s) => isRoleMatched(s, newTicket.toRole, roles));
+      })
+      .map((u) => {
+        const specRoleEntry = u.specializationRoles
+          ? Object.entries(u.specializationRoles).find(([k]) =>
+              isRoleMatched(k, newTicket.toRole, roles)
+            )
+          : undefined;
+        const roleInTarget = (specRoleEntry?.[1] || u.role || 'Member') as UserRole;
+        return {
+          user: u,
+          rank: getUserLevelRank(roleInTarget),
+        };
+      });
 
-      // If toRole is explicitly Admin or Back Office, notify Admin users
-      if (isMatchRole('Admin', newTicket.toRole) || isMatchRole('Back Office', newTicket.toRole)) {
-        if (u.role === 'Admin' || isUserAdminOrPM(u)) return true;
-      }
-
-      const userSpecs = [
-        ...(u.specializations || []),
-        ...((u as any).specialization ? [(u as any).specialization] : []),
-      ];
-      const matchesSpec = userSpecs.some((s) => isMatchRole(s, newTicket.toRole));
-      if (!matchesSpec) return false;
-
-      // Determine user's role specifically within this target specialization
-      const userSpecRole = u.specializationRoles
-        ? (Object.entries(u.specializationRoles).find(([k]) => isMatchRole(k, newTicket.toRole))?.[1] || u.role)
-        : u.role;
-
-      const isLeaderOrAdvisor = userSpecRole === 'Leader' || userSpecRole === 'Advisor';
-      return isLeaderOrAdvisor;
-    });
-
-    // Fallback: If no specific Leader/Advisor for that role was matched, notify active members matching toRole
-    const finalTargets =
-      targetUsers.length > 0
-        ? targetUsers
-        : users.filter((u) => {
-            if (u.disabled || u.status === 'disabled') return false;
-            if (u.account.toLowerCase() === newTicket.fromAccount.toLowerCase()) return false;
-            const userSpecs = [
-              ...(u.specializations || []),
-              ...((u as any).specialization ? [(u as any).specialization] : []),
-            ];
-            return userSpecs.some((s) => isMatchRole(s, newTicket.toRole));
-          });
+    // Step 2: Notify highest-ranking members in that exact role.
+    // If the role has Admin (rank 1), Leader (rank 2) in that same role also receives notifications.
+    let finalTargets: User[] = [];
+    if (candidates.length > 0) {
+      const highestRank = Math.min(...candidates.map((c) => c.rank));
+      const maxRankToNotify = highestRank === 1 ? 2 : highestRank;
+      finalTargets = candidates
+        .filter((c) => c.rank <= maxRankToNotify)
+        .map((c) => c.user);
+    }
 
     finalTargets.forEach((user) => {
       sendPushNotification({
@@ -4042,16 +4099,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : ''
         }`;
 
-        const isMatchSpecHelper = (specA?: string, specB?: string) => {
-          if (!specA || !specB) return false;
-          const a = specA.trim().toLowerCase();
-          const b = specB.trim().toLowerCase();
-          return a === b || (a === 'design' && b === 'designer') || (a === 'designer' && b === 'design');
-        };
-
         const targetMilestone =
           milestones.find((m) => m.id === ticket.relatedMilestoneId) ||
-          milestones.find((m) => isMatchSpecHelper(m.role, ticket.toRole)) ||
+          milestones.find((m) => isRoleMatched(m.role, ticket.toRole, roles)) ||
           milestones[0];
 
         const milestoneId = targetMilestone ? targetMilestone.id : 'ms-default';

@@ -58,6 +58,43 @@ export const normalizeRoleToken = (role?: string): string => {
 };
 
 /**
+ * Dynamic role matching driven by the live `roles` table (no hardcoded role names/codes, no substring `.includes()`).
+ * Matches when exact case-insensitive equality holds, or both values resolve to the exact same `RoleItem`
+ * (by exact `id`, `code`, or `name`) in `roles`.
+ */
+export const isRoleMatched = (
+  specA?: string,
+  specB?: string,
+  roles?: RoleItem[]
+): boolean => {
+  if (!specA || !specB) return false;
+  const a = specA.trim().toLowerCase();
+  const b = specB.trim().toLowerCase();
+  if (!a || !b) return false;
+  if (a === b) return true;
+
+  if (roles && roles.length > 0) {
+    const findRole = (val: string) =>
+      roles.find((r) => {
+        const rId = (r.id || '').trim().toLowerCase();
+        const rCode = (r.code || '').trim().toLowerCase();
+        const rName = (r.name || '').trim().toLowerCase();
+        return val === rId || val === rCode || val === rName;
+      });
+    const roleA = findRole(a);
+    const roleB = findRole(b);
+    if (roleA && roleB) {
+      return (
+        roleA.id === roleB.id ||
+        roleA.code.trim().toLowerCase() === roleB.code.trim().toLowerCase()
+      );
+    }
+  }
+
+  return false;
+};
+
+/**
  * Check if a specialization string matches a target role code accurately
  */
 export const isSpecializationMatchingRole = (spec?: string, roleCode?: string): boolean => {
