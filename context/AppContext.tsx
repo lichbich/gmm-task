@@ -2549,17 +2549,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       roles,
     });
 
+    const isSubtaskClone = Boolean(taskToClone.isSubtask || taskToClone.subtaskParentId);
+    const clonedWeekNumber =
+      taskToClone.weekNumber !== undefined ? selectedWeek : undefined;
+
+    // Chỉ nhân bản đúng các thông tin cốt lõi (tiêu đề, mô tả, người phụ trách, giờ estimate, role, milestone/subtask),
+    // tuyệt đối KHÔNG copy weeklyHistory, parentTaskId, memberEfforts, startDate/endDate, notes, activityLogs cũ...
     const newTask: Task = {
-      ...taskToClone,
       id: `tsk-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       code: newCode,
       title: `${taskToClone.title} (Copy)`,
-      orderInMilestone: milestoneTasks.length + 1,
-      status: 'To do',
+      description: taskToClone.description || '',
+      role: taskToClone.role,
+      priority: taskToClone.priority || 'Medium',
+      assigneeAccount: taskToClone.assigneeAccount || '',
+      estimatedEffort: Number(taskToClone.estimatedEffort) || 0,
       actualEffort: 0,
+      status: 'To do',
+      milestoneId: taskToClone.milestoneId || '',
+      orderInMilestone: milestoneTasks.length + 1,
       completionPercentage: 0,
-      lastSubmittedAt: undefined,
+      ...(clonedWeekNumber !== undefined ? { weekNumber: clonedWeekNumber } : {}),
+      year: selectedYear,
       notes: '',
+      ...(isSubtaskClone
+        ? {
+            isSubtask: true,
+            subtaskParentId: taskToClone.subtaskParentId,
+            ...(taskToClone.subtaskParentTitle ? { subtaskParentTitle: taskToClone.subtaskParentTitle } : {}),
+            ...(taskToClone.subtaskReviewerAccount ? { subtaskReviewerAccount: taskToClone.subtaskReviewerAccount } : {}),
+          }
+        : {}),
       createdBy: creatorDisplay,
       createdAt: nowIso,
       updatedBy: creatorDisplay,
