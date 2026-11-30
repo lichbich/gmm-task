@@ -50,7 +50,7 @@ function getInitialMainSection(): MainSectionType {
     if (saved && VALID_MAIN_SECTIONS.includes(saved)) {
       return saved;
     }
-  } catch {}
+  } catch { }
   return 'tasks';
 }
 
@@ -66,7 +66,7 @@ function getInitialTaskTab(): string {
     if (saved && VALID_TASK_TABS.includes(saved)) {
       return saved;
     }
-  } catch {}
+  } catch { }
   return 'schedule';
 }
 
@@ -81,7 +81,7 @@ function getInitialUserSubTab(): UserSubTabType {
     if (saved === 'USERS' || saved === 'ROLES' || saved === 'PERMISSIONS') {
       return saved;
     }
-  } catch {}
+  } catch { }
   return 'USERS';
 }
 
@@ -97,7 +97,7 @@ function MainApp() {
     if (typeof window !== 'undefined') {
       try {
         return localStorage.getItem('saho_sidebar_collapsed') === 'true';
-      } catch {}
+      } catch { }
     }
     return false;
   });
@@ -111,7 +111,7 @@ function MainApp() {
       const next = !prev;
       try {
         localStorage.setItem('saho_sidebar_collapsed', String(next));
-      } catch {}
+      } catch { }
       return next;
     });
   };
@@ -192,10 +192,10 @@ function MainApp() {
       // 1. Search in current tasks
       let target = cleanId
         ? tasks.find((t) => {
-            const tId = String(t.id).trim().toLowerCase();
-            const tCode = String(t.code || '').trim().toLowerCase();
-            return tId === rawId || tId.replace(/^tsk-/, '') === strippedId || (tCode && tCode === rawId);
-          })
+          const tId = String(t.id).trim().toLowerCase();
+          const tCode = String(t.code || '').trim().toLowerCase();
+          return tId === rawId || tId.replace(/^tsk-/, '') === strippedId || (tCode && tCode === rawId);
+        })
         : undefined;
 
       // 2. Search in weeklyArchives if not found in current tasks
@@ -257,20 +257,15 @@ function MainApp() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
-    // 1. Check URL parameters & Pathname (e.g. from system notification tap, /task/:id path, or ?taskId= link)
+    // 1. Check URL query parameters (e.g. from system notification tap or ?taskId= link).
+    // Path-based deep links (/task/:id, /tasks/:id) are consumed once by the dedicated deepLinkConsumedRef effect below,
+    // so we must NOT re-read window.location.pathname here (otherwise updating any task while a TaskDetailModal is open
+    // would re-trigger this effect and open a duplicate modal).
     const params = new URLSearchParams(window.location.search);
-    let openTaskId = params.get('openTaskId') || params.get('taskId') || params.get('task');
+    const openTaskId = params.get('openTaskId') || params.get('taskId') || params.get('task');
     const openTicketId = params.get('openTicketId') || params.get('ticketId') || params.get('ticket');
     const tab = params.get('tab');
     const sectionParam = params.get('section');
-
-    // Also support bare /task/:id or /tasks/:id (excluding /task/create or /task/:id/edit|update|discuss)
-    if (!openTaskId) {
-      const pathMatch = window.location.pathname.match(/^\/tasks?\/([^/?#]+)\/?$/i);
-      if (pathMatch && pathMatch[1] && pathMatch[1].toLowerCase() !== 'create') {
-        openTaskId = decodeURIComponent(pathMatch[1]);
-      }
-    }
 
     if (openTicketId) {
       setActiveMainSection('tasks');
@@ -279,7 +274,7 @@ function MainApp() {
       try {
         sessionStorage.setItem('saho_active_main_section', 'tasks');
         sessionStorage.setItem('saho_active_task_tab', 'tickets');
-      } catch {}
+      } catch { }
       const url = new URL(window.location.href);
       url.searchParams.delete('openTicketId');
       url.searchParams.delete('ticketId');
@@ -333,7 +328,7 @@ function MainApp() {
     if (typeof window !== 'undefined') {
       try {
         sessionStorage.setItem('saho_active_task_tab', tab);
-      } catch {}
+      } catch { }
       pushPageUrl(getPagePath('tasks', tab));
     }
   };
@@ -347,7 +342,7 @@ function MainApp() {
       try {
         sessionStorage.setItem('saho_active_main_section', 'users');
         sessionStorage.setItem('saho_active_user_tab', resolved);
-      } catch {}
+      } catch { }
       pushPageUrl(getPagePath('users', activeTaskTab, resolved));
     }
   };
@@ -360,7 +355,7 @@ function MainApp() {
     if (typeof window !== 'undefined') {
       try {
         sessionStorage.setItem('saho_active_main_section', section);
-      } catch {}
+      } catch { }
       pushPageUrl(
         getPagePath(
           section,
@@ -446,8 +441,8 @@ function MainApp() {
       if (parsed.userSubTab) {
         setActiveUserSubTab(authSession.role === 'Admin' ? parsed.userSubTab : 'USERS');
       }
-      const nextPath = window.location.pathname;
-      setCurrentBasePath(nextPath, getPageTitleForPath(nextPath));
+      const nextPath = window.location.pathname + window.location.search;
+      setCurrentBasePath(nextPath, getPageTitleForPath(window.location.pathname));
     };
 
     window.addEventListener('popstate', handlePopState);
@@ -538,9 +533,8 @@ function MainApp() {
 
       {authSession && (
         <div
-          className={`w-full min-h-screen flex flex-col transition-opacity duration-500 ease-out ${
-            workspaceRevealed ? 'opacity-100' : 'opacity-0'
-          }`}
+          className={`w-full min-h-screen flex flex-col transition-opacity duration-500 ease-out ${workspaceRevealed ? 'opacity-100' : 'opacity-0'
+            }`}
         >
           <Sidebar
             activeMainSection={activeMainSection}
@@ -557,9 +551,8 @@ function MainApp() {
           />
 
           <div
-            className={`flex-1 min-w-0 flex flex-col min-h-screen transition-[padding] duration-200 ${
-              sidebarCollapsed ? 'lg:pl-[68px]' : 'lg:pl-[256px]'
-            }`}
+            className={`flex-1 min-w-0 flex flex-col min-h-screen transition-[padding] duration-200 ${sidebarCollapsed ? 'lg:pl-[68px]' : 'lg:pl-[256px]'
+              }`}
           >
             <Header
               activeMainSection={activeMainSection}
@@ -576,76 +569,83 @@ function MainApp() {
             />
 
             <main
-              className={`flex-1 max-w-[1440px] w-full mx-auto p-3 sm:p-5 lg:p-6 space-y-4 sm:space-y-5 pb-24 md:pb-8 transition-opacity duration-500 ease-out ${
-                workspaceRevealed ? 'opacity-100' : 'opacity-0'
-              }`}
+              className={`flex-1 max-w-[1440px] w-full mx-auto p-3 sm:p-5 lg:p-6 space-y-4 sm:space-y-5 pb-24 md:pb-8 transition-opacity duration-500 ease-out ${workspaceRevealed ? 'opacity-100' : 'opacity-0'
+                }`}
             >
-            {/* MAIN SECTION 1: TASK MANAGEMENT */}
-            {activeMainSection === 'tasks' && (
-              <div>
-                {visitedTabs.has('schedule') && (
-                  <div className={activeTaskTab === 'schedule' ? 'block' : 'hidden'}>
-                    <WorkScheduleTable onOpenTaskModal={handleOpenTaskModal} />
-                  </div>
-                )}
-                {visitedTabs.has('milestones') && (
-                  <div className={activeTaskTab === 'milestones' ? 'block' : 'hidden'}>
-                    <MilestonesView />
-                  </div>
-                )}
-                {visitedTabs.has('tickets') && (
-                  <div className={activeTaskTab === 'tickets' ? 'block' : 'hidden'}>
-                    <TicketsView
-                      initialSelectedTicketId={selectedTicketIdForView}
-                      onClearInitialTicketId={() => setSelectedTicketIdForView(null)}
-                    />
-                  </div>
-                )}
-                {visitedTabs.has('nextweek') && (
-                  <div className={activeTaskTab === 'nextweek' ? 'block' : 'hidden'}>
-                    <NextWeekDefineView onOpenTaskModal={handleOpenTaskModal} />
-                  </div>
-                )}
-                {visitedTabs.has('kanban') && (
-                  <div className={activeTaskTab === 'kanban' ? 'block' : 'hidden'}>
-                    <KanbanBoard onOpenTaskModal={handleOpenTaskModal} />
-                  </div>
-                )}
-                {visitedTabs.has('awards') && (
-                  <div className={activeTaskTab === 'awards' ? 'block' : 'hidden'}>
-                    <AwardLeaderboard />
-                  </div>
-                )}
-                {visitedTabs.has('history') && (
-                  <div className={activeTaskTab === 'history' ? 'block' : 'hidden'}>
-                    <WorkHistoryView onOpenTaskModal={handleOpenTaskModal} />
-                  </div>
-                )}
-                {visitedTabs.has('trash') && (
-                  <div className={activeTaskTab === 'trash' ? 'block' : 'hidden'}>
-                    <TrashView />
-                  </div>
-                )}
-              </div>
-            )}
+              {/* MAIN SECTION 1: TASK MANAGEMENT */}
+              {activeMainSection === 'tasks' && (
+                <div>
+                  {visitedTabs.has('schedule') && (
+                    <div className={activeTaskTab === 'schedule' ? 'block' : 'hidden'}>
+                      <WorkScheduleTable
+                        onOpenTaskModal={handleOpenTaskModal}
+                        isActive={activeMainSection === 'tasks' && activeTaskTab === 'schedule'}
+                      />
+                    </div>
+                  )}
+                  {visitedTabs.has('milestones') && (
+                    <div className={activeTaskTab === 'milestones' ? 'block' : 'hidden'}>
+                      <MilestonesView
+                        isActive={activeMainSection === 'tasks' && activeTaskTab === 'milestones'}
+                      />
+                    </div>
+                  )}
+                  {visitedTabs.has('tickets') && (
+                    <div className={activeTaskTab === 'tickets' ? 'block' : 'hidden'}>
+                      <TicketsView
+                        initialSelectedTicketId={selectedTicketIdForView}
+                        onClearInitialTicketId={() => setSelectedTicketIdForView(null)}
+                        isActive={activeMainSection === 'tasks' && activeTaskTab === 'tickets'}
+                      />
+                    </div>
+                  )}
+                  {visitedTabs.has('nextweek') && (
+                    <div className={activeTaskTab === 'nextweek' ? 'block' : 'hidden'}>
+                      <NextWeekDefineView onOpenTaskModal={handleOpenTaskModal} />
+                    </div>
+                  )}
+                  {visitedTabs.has('kanban') && (
+                    <div className={activeTaskTab === 'kanban' ? 'block' : 'hidden'}>
+                      <KanbanBoard onOpenTaskModal={handleOpenTaskModal} />
+                    </div>
+                  )}
+                  {visitedTabs.has('awards') && (
+                    <div className={activeTaskTab === 'awards' ? 'block' : 'hidden'}>
+                      <AwardLeaderboard />
+                    </div>
+                  )}
+                  {visitedTabs.has('history') && (
+                    <div className={activeTaskTab === 'history' ? 'block' : 'hidden'}>
+                      <WorkHistoryView onOpenTaskModal={handleOpenTaskModal} />
+                    </div>
+                  )}
+                  {visitedTabs.has('trash') && (
+                    <div className={activeTaskTab === 'trash' ? 'block' : 'hidden'}>
+                      <TrashView
+                        isActive={activeMainSection === 'tasks' && activeTaskTab === 'trash'}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
 
-            {/* MAIN SECTION 2: RESOURCE MANAGEMENT */}
-            {activeMainSection === 'resources' && (
-              <div>
-                <ResourceManagerView />
-              </div>
-            )}
+              {/* MAIN SECTION 2: RESOURCE MANAGEMENT */}
+              {activeMainSection === 'resources' && (
+                <div>
+                  <ResourceManagerView />
+                </div>
+              )}
 
-            {/* MAIN SECTION 3: SYSTEM / USER MANAGEMENT */}
-            {activeMainSection === 'users' && (
-              <div>
-                <UserManagementView
-                  activeSubTab={effectiveUserSubTab}
-                  onChangeSubTab={handleSetActiveUserSubTab}
-                />
-              </div>
-            )}
-          </main>
+              {/* MAIN SECTION 3: SYSTEM / USER MANAGEMENT */}
+              {activeMainSection === 'users' && (
+                <div>
+                  <UserManagementView
+                    activeSubTab={effectiveUserSubTab}
+                    onChangeSubTab={handleSetActiveUserSubTab}
+                  />
+                </div>
+              )}
+            </main>
           </div>
 
           {/* Quick Resource Floating Action Button */}

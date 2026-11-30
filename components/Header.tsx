@@ -1,10 +1,11 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useApp, getCurrentISOWeekAndYear } from '../context/AppContext';
 import { UserProfileModal } from './UserProfileModal';
 import { NotificationBell } from './NotificationBell';
 import { UserAvatar } from './common/UserAvatar';
+import { sahoToast } from './common/SahoToast';
 import type { MainSectionType, TaskTabType, UserSubTabType } from './Sidebar';
 import {
   Menu,
@@ -21,9 +22,16 @@ import {
   FolderGit2,
   Users,
   Plus,
+  RefreshCw,
 } from 'lucide-react';
 import { AppNotification } from '../types/notification';
-import { DB_ROOT_NODE, IS_TEST_DB } from '../lib/firebase';
+import {
+  DB_ROOT_NODE,
+  IS_TEST_DB,
+  PROD_DB_ROOT_NODE,
+  isLocalTestDbEnvironment,
+  syncProdToTestDatabase,
+} from '../lib/firebase';
 
 export type { MainSectionType, TaskTabType, UserSubTabType };
 
@@ -84,9 +92,44 @@ export const Header: React.FC<HeaderProps> = ({
     toggleTheme,
     tickets,
     simulatedTime,
+    confirmDialog,
   } = useApp();
 
   const [internalProfileOpen, setInternalProfileOpen] = useState(false);
+  const [canShowLocalSync, setCanShowLocalSync] = useState(false);
+  const [isSyncingTestDb, setIsSyncingTestDb] = useState(false);
+
+  useEffect(() => {
+    setCanShowLocalSync(isLocalTestDbEnvironment());
+  }, []);
+
+  const handleSyncProdToTestDb = () => {
+    if (isSyncingTestDb || !isLocalTestDbEnvironment()) return;
+    confirmDialog({
+      title: 'Sync Data từ Production → Test DB',
+      message: `Clone toàn bộ dữ liệu mới nhất từ database gốc (${PROD_DB_ROOT_NODE}) sang database thử nghiệm (${DB_ROOT_NODE})?\n\n• Dữ liệu gốc (${PROD_DB_ROOT_NODE}) hoàn toàn KHÔNG bị thay đổi.\n• Dữ liệu trong ${DB_ROOT_NODE} sẽ được thay bằng bản sao mới nhất (đồng thời làm bản backup).`,
+      confirmText: 'Sync Data ngay',
+      type: 'info',
+      onConfirm: async () => {
+        setIsSyncingTestDb(true);
+        try {
+          const res = await syncProdToTestDatabase();
+          sahoToast.success(
+            `Đã đồng bộ Production → ${DB_ROOT_NODE}: ${res.tasksCount} task, ${res.usersCount} thành viên, ${res.milestonesCount} milestone.`
+          );
+        } catch (err) {
+          console.error('[Sync Data] Error:', err);
+          sahoToast.error(
+            err instanceof Error
+              ? err.message
+              : 'Không thể đồng bộ dữ liệu từ Production sang Test DB.'
+          );
+        } finally {
+          setIsSyncingTestDb(false);
+        }
+      },
+    });
+  };
 
   const isProfileOpen =
     isProfileModalOpenExternal !== undefined
@@ -210,13 +253,27 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             )}
             {IS_TEST_DB && (
-              <span
-                title={`Đang kết nối dữ liệu thử nghiệm Firebase (${DB_ROOT_NODE}) — không ảnh hưởng dữ liệu thật`}
-                className="inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8px] bg-amber-50 dark:bg-amber-950/50 border border-amber-300/80 dark:border-amber-800 text-[11px] font-bold text-amber-700 dark:text-amber-300 font-mono"
-              >
-                <span className="w-[6px] h-[6px] rounded-full bg-amber-500 animate-pulse" />
-                <span>TEST DB</span>
-              </span>
+              <div className="inline-flex items-center gap-1.5">
+                <span
+                  title={`Đang kết nối dữ liệu thử nghiệm Firebase (${DB_ROOT_NODE}) — không ảnh hưởng dữ liệu thật`}
+                  className="inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8px] bg-amber-50 dark:bg-amber-950/50 border border-amber-300/80 dark:border-amber-800 text-[11px] font-bold text-amber-700 dark:text-amber-300 font-mono"
+                >
+                  <span className="w-[6px] h-[6px] rounded-full bg-amber-500 animate-pulse" />
+                  <span>TEST DB</span>
+                </span>
+                {canShowLocalSync && (
+                  <button
+                    type="button"
+                    disabled={isSyncingTestDb}
+                    onClick={handleSyncProdToTestDb}
+                    title={`Clone toàn bộ dữ liệu từ ${PROD_DB_ROOT_NODE} (Production) vào ${DB_ROOT_NODE} (chỉ có trên Local)`}
+                    className="inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8px] bg-white dark:bg-slate-900 hover:bg-[#E6F7FF] dark:hover:bg-sky-950/60 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF] text-[11px] font-semibold text-[#1D202A] dark:text-slate-200 hover:text-[#1890FF] transition active:scale-95 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncingTestDb ? 'animate-spin text-[#1890FF]' : ''}`} />
+                    <span className="hidden sm:inline">{isSyncingTestDb ? 'Đang sync...' : 'Sync Data'}</span>
+                  </button>
+                )}
+              </div>
             )}
             <span className="hidden md:inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 text-[12px] font-medium text-[#838899] dark:text-slate-300">
               <span className="w-[6px] h-[6px] rounded-full bg-[#1890FF]" />

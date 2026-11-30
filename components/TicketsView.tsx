@@ -2,7 +2,7 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
-import { parseSahoRoute } from '../lib/sahoUrl';
+import { parseSahoRoute, readUrlFilterParam, useSyncFilterUrl } from '../lib/sahoUrl';
 import { Ticket, TicketStatus, TicketPriority, getUserRoleColorClass, getUserRoleInSpec, isUserAdminOrPM, isRoleMatched } from '../types/task';
 import { TicketCreateModal } from './TicketCreateModal';
 import { TicketDetailModal } from './TicketDetailModal';
@@ -35,24 +35,54 @@ import {
 interface TicketsViewProps {
   initialSelectedTicketId?: string | null;
   onClearInitialTicketId?: () => void;
+  isActive?: boolean;
 }
 
 export const TicketsView: React.FC<TicketsViewProps> = ({
   initialSelectedTicketId,
   onClearInitialTicketId,
+  isActive = true,
 }) => {
   const { currentUser, tickets, users, roles } = useApp();
 
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [selectedTicket, setSelectedTicket] = useState<Ticket | null>(null);
 
-  // Filter states
-  const [activeScope, setActiveScope] = useState<'INBOX' | 'OUTBOX' | 'MINE'>('INBOX');
-  const [statusFilter, setStatusFilter] = useState<string>('ALL');
-  const [priorityFilter, setPriorityFilter] = useState<string>('ALL');
-  const [toRoleFilter, setToRoleFilter] = useState<string>('ALL');
-  const [fromRoleFilter, setFromRoleFilter] = useState<string>('ALL');
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  // Filter states initialized from URL query params
+  const [activeScope, setActiveScope] = useState<'INBOX' | 'OUTBOX' | 'MINE'>(() => {
+    const urlScope = readUrlFilterParam('/requests', 'scope')?.toUpperCase();
+    if (urlScope === 'OUTBOX' || urlScope === 'MINE' || urlScope === 'INBOX') return urlScope;
+    return 'INBOX';
+  });
+  const [statusFilter, setStatusFilter] = useState<string>(
+    () => readUrlFilterParam('/requests', 'status') || 'ALL'
+  );
+  const [priorityFilter, setPriorityFilter] = useState<string>(
+    () => readUrlFilterParam('/requests', 'priority') || 'ALL'
+  );
+  const [toRoleFilter, setToRoleFilter] = useState<string>(
+    () => readUrlFilterParam('/requests', 'to') || 'ALL'
+  );
+  const [fromRoleFilter, setFromRoleFilter] = useState<string>(
+    () => readUrlFilterParam('/requests', 'from') || 'ALL'
+  );
+  const [searchQuery, setSearchQuery] = useState<string>(
+    () => readUrlFilterParam('/requests', 'q') || ''
+  );
+
+  useSyncFilterUrl(
+    isActive,
+    '/requests',
+    {
+      scope: activeScope !== 'INBOX' ? activeScope.toLowerCase() : undefined,
+      status: statusFilter !== 'ALL' ? statusFilter : undefined,
+      priority: priorityFilter !== 'ALL' ? priorityFilter : undefined,
+      from: fromRoleFilter !== 'ALL' ? fromRoleFilter : undefined,
+      to: toRoleFilter !== 'ALL' ? toRoleFilter : undefined,
+      q: searchQuery.trim() || undefined,
+    },
+    { debounceKeys: ['q'], debounceMs: 300 }
+  );
 
   const isMatchSpec = (specA?: string, specB?: string) =>
     isRoleMatched(specA, specB, roles);

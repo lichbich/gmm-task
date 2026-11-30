@@ -77,7 +77,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         <h3 className="text-base font-bold text-[#1D202A] dark:text-slate-100 tracking-tight">
           {title}
         </h3>
-        <p className="text-[13px] text-[#838899] dark:text-slate-400 leading-relaxed px-2">
+        <p className="text-[13px] text-[#838899] dark:text-slate-400 leading-relaxed px-2 whitespace-pre-line">
           {options?.message}
         </p>
       </div>
@@ -87,14 +87,14 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="flex-1 min-h-[38px] py-2 px-3.5 bg-white dark:bg-slate-800 hover:bg-[#F8FAFB] dark:hover:bg-slate-700 border border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-300 font-medium rounded-[8px] text-[13px] leading-snug transition active:scale-95 flex items-center justify-center text-center cursor-pointer"
+          className="flex-1 min-w-[96px] min-h-[38px] py-2 px-3.5 bg-white dark:bg-slate-800 hover:bg-[#F8FAFB] dark:hover:bg-slate-700 border border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-300 font-medium rounded-[8px] text-[13px] leading-snug whitespace-nowrap transition active:scale-95 flex items-center justify-center text-center cursor-pointer"
         >
           {cancelText}
         </button>
         <button
           type="button"
           onClick={handleConfirmAction}
-          className={`flex-1 min-h-[38px] py-2 px-3.5 text-white font-medium rounded-[8px] text-[13px] leading-snug transition active:scale-95 flex items-center justify-center gap-1.5 text-center cursor-pointer ${
+          className={`flex-[1.45] shrink-0 min-h-[38px] py-2 px-4 text-white font-medium rounded-[8px] text-[13px] leading-snug whitespace-nowrap transition active:scale-95 flex items-center justify-center gap-1.5 text-center cursor-pointer ${
             type === 'danger'
               ? 'bg-[#FF4D4F] hover:bg-[#ff7875]'
               : type === 'warning'

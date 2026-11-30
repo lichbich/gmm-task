@@ -72,6 +72,7 @@ import { Modal } from './common/Modal';
 import { AIWeeklySummaryModal } from './AIWeeklySummaryModal';
 import { isAIFeatureEnabled } from '../lib/geminiService';
 import { isSubtask, isParentTask, getSubtasksOfParent, calculateParentMetrics } from '../lib/subtaskHelper';
+import { readUrlFilterParam, useSyncFilterUrl } from '../lib/sahoUrl';
 
 interface WorkScheduleTableProps {
   onOpenTaskModal?: (
@@ -81,9 +82,13 @@ interface WorkScheduleTableProps {
     defaultRole?: string,
     initialSubtaskParent?: Task
   ) => void;
+  isActive?: boolean;
 }
 
-export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({ onOpenTaskModal }) => {
+export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
+  onOpenTaskModal,
+  isActive = true,
+}) => {
   const {
     tasks,
     users,
@@ -107,10 +112,14 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({ onOpenTask
     isUserAllowedAI,
   } = useApp();
 
-  // Sub-tabs state: default to 'MY_TASKS' or remembered from sessionStorage (resets when browser is closed)
+  // Sub-tabs state: URL ?view= -> sessionStorage -> 'MY_TASKS'
   const [subTab, setSubTabState] = useState<'MY_TASKS' | 'ALL_TASKS' | 'DEFINE_NEXT_WEEK'>(() => {
     if (typeof window !== 'undefined') {
       try {
+        const urlView = readUrlFilterParam('/work-schedules', 'view');
+        if (urlView === 'all') return 'ALL_TASKS';
+        if (urlView === 'next') return 'DEFINE_NEXT_WEEK';
+        if (urlView === 'mine') return 'MY_TASKS';
         localStorage.removeItem('saho_schedule_subtab');
         const saved = sessionStorage.getItem('saho_schedule_subtab');
         if (saved === 'MY_TASKS' || saved === 'ALL_TASKS' || saved === 'DEFINE_NEXT_WEEK') return saved;
@@ -128,12 +137,42 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({ onOpenTask
     }
   };
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedRole, setSelectedRole] = useState<string>('ALL');
-  const [selectedAccount, setSelectedAccount] = useState<string>('ALL');
-  const [selectedMilestone, setSelectedMilestone] = useState<string>('ALL');
-  const [selectedStatus, setSelectedStatus] = useState<string>('ALL');
+  const [searchQuery, setSearchQuery] = useState(
+    () => readUrlFilterParam('/work-schedules', 'q') || ''
+  );
+  const [selectedRole, setSelectedRole] = useState<string>(
+    () => readUrlFilterParam('/work-schedules', 'role') || 'ALL'
+  );
+  const [selectedAccount, setSelectedAccount] = useState<string>(
+    () => readUrlFilterParam('/work-schedules', 'member') || 'ALL'
+  );
+  const [selectedMilestone, setSelectedMilestone] = useState<string>(
+    () => readUrlFilterParam('/work-schedules', 'milestone') || 'ALL'
+  );
+  const [selectedStatus, setSelectedStatus] = useState<string>(
+    () => readUrlFilterParam('/work-schedules', 'status') || 'ALL'
+  );
   const [isMobileFilterOpen, setIsMobileFilterOpen] = useState(false);
+
+  // Sync active filters to /work-schedules URL query string
+  useSyncFilterUrl(
+    isActive,
+    '/work-schedules',
+    {
+      view:
+        subTab === 'ALL_TASKS'
+          ? 'all'
+          : subTab === 'DEFINE_NEXT_WEEK'
+          ? 'next'
+          : undefined,
+      role: subTab === 'ALL_TASKS' && selectedRole !== 'ALL' ? selectedRole : undefined,
+      member: subTab === 'ALL_TASKS' && selectedAccount !== 'ALL' ? selectedAccount : undefined,
+      milestone: selectedMilestone !== 'ALL' ? selectedMilestone : undefined,
+      status: selectedStatus !== 'ALL' ? selectedStatus : undefined,
+      q: searchQuery.trim() || undefined,
+    },
+    { debounceKeys: ['q'], debounceMs: 300 }
+  );
 
   const [reportingTask, setReportingTask] = useState<Task | null>(null);
   const [viewingDetailTask, setViewingDetailTask] = useState<Task | null>(null);
@@ -336,7 +375,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({ onOpenTask
 
   const activeFilterCount = useMemo(() => {
     let count = 0;
-    if (selectedRole !== 'ALL') count++;
+    if (subTab === 'ALL_TASKS' && selectedRole !== 'ALL') count++;
     if (selectedMilestone !== 'ALL') count++;
     if (selectedStatus !== 'ALL') count++;
     if (subTab === 'ALL_TASKS' && selectedAccount !== 'ALL') count++;
@@ -456,13 +495,13 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({ onOpenTask
       { value: 'ALL', label: 'Tất cả Milestone' },
       { value: 'NO_MILESTONE', label: '📌 Task Ngoài Milestone (Chưa gán)' },
       ...milestones
-        .filter((m) => isMilestoneInRole(m, selectedRole))
+        .filter((m) => (subTab === 'ALL_TASKS' ? isMilestoneInRole(m, selectedRole) : true))
         .map((m) => ({
           value: m.id,
           label: `🚩 ${m.title}`,
         })),
     ],
-    [milestones, selectedRole, isMilestoneInRole]
+    [milestones, selectedRole, isMilestoneInRole, subTab]
   );
 
   const statusOptions: DropdownOption[] = [
@@ -538,7 +577,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({ onOpenTask
 
           if (!matchTitle && !matchCode && !matchSubtask) return false;
         }
-        if (selectedRole !== 'ALL') {
+        if (subTab === 'ALL_TASKS' && selectedRole !== 'ALL') {
           const isTaskRole = isSpecializationMatchingRole(t.role, selectedRole);
           const isSupporterInRole = Boolean(
             t.supporterAccounts &&
@@ -1083,12 +1122,12 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({ onOpenTask
   const isFilterActive = useMemo(() => {
     return (
       searchQuery.trim() !== '' ||
-      selectedRole !== 'ALL' ||
-      selectedAccount !== 'ALL' ||
+      (subTab === 'ALL_TASKS' && selectedRole !== 'ALL') ||
+      (subTab === 'ALL_TASKS' && selectedAccount !== 'ALL') ||
       selectedMilestone !== 'ALL' ||
       selectedStatus !== 'ALL'
     );
-  }, [searchQuery, selectedRole, selectedAccount, selectedMilestone, selectedStatus]);
+  }, [searchQuery, selectedRole, selectedAccount, selectedMilestone, selectedStatus, subTab]);
 
   // Reset progressive counts when subTab, week, or year changes
   useEffect(() => {
@@ -2374,7 +2413,13 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({ onOpenTask
             </div>
 
             {/* DESKTOP INLINE FILTER GRID (>= sm) */}
-            <div className="hidden sm:grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-2.5">
+            <div
+              className={`hidden sm:grid gap-2.5 ${
+                subTab === 'ALL_TASKS'
+                  ? 'grid-cols-2 md:grid-cols-4 lg:grid-cols-5'
+                  : 'grid-cols-3'
+              }`}
+            >
               {/* Search */}
               <div className="relative col-span-1 md:col-span-1">
                 <Search className="w-4 h-4 text-[#838899] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -2396,15 +2441,17 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({ onOpenTask
                 )}
               </div>
 
-              {/* Role Filter */}
-              <div className="w-full">
-                <Dropdown
-                  value={selectedRole}
-                  onChange={handleRoleChange}
-                  options={roleOptions}
-                  className="w-full"
-                />
-              </div>
+              {/* Role Filter (only on ALL_TASKS) */}
+              {subTab === 'ALL_TASKS' && (
+                <div className="w-full">
+                  <Dropdown
+                    value={selectedRole}
+                    onChange={handleRoleChange}
+                    options={roleOptions}
+                    className="w-full"
+                  />
+                </div>
+              )}
 
               {/* Account Filter */}
               {subTab === 'ALL_TASKS' && (
@@ -2803,19 +2850,21 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({ onOpenTask
           </div>
         }
       >
-        {/* Role Filter */}
-        <div className="space-y-1.5">
-          <label className="font-bold text-slate-700 dark:text-slate-200 block">
-            Vị Trí Chuyên Môn (Role):
-          </label>
-          <Dropdown
-            value={selectedRole}
-            onChange={handleRoleChange}
-            options={roleOptions}
-            className="w-full"
-            buttonClassName="py-2.5 px-3 text-xs bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 font-medium"
-          />
-        </div>
+        {/* Role Filter (if ALL_TASKS) */}
+        {subTab === 'ALL_TASKS' && (
+          <div className="space-y-1.5">
+            <label className="font-bold text-slate-700 dark:text-slate-200 block">
+              Vị Trí Chuyên Môn (Role):
+            </label>
+            <Dropdown
+              value={selectedRole}
+              onChange={handleRoleChange}
+              options={roleOptions}
+              className="w-full"
+              buttonClassName="py-2.5 px-3 text-xs bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 font-medium"
+            />
+          </div>
+        )}
 
         {/* Account Filter (if ALL_TASKS) */}
         {subTab === 'ALL_TASKS' && (

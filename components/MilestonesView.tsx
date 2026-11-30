@@ -1,7 +1,14 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useApp } from '../context/AppContext';
-import { parseSahoRoute, pushPageUrl, useSyncModalUrl } from '../lib/sahoUrl';
+import {
+  parseSahoRoute,
+  pushPageUrl,
+  useSyncModalUrl,
+  readUrlFilterParam,
+  buildFilterUrl,
+  useSyncFilterUrl,
+} from '../lib/sahoUrl';
 import {
   Milestone,
   Task,
@@ -159,7 +166,11 @@ const formatDeadlineBadge = (deadlineStr?: string) => {
   }
 };
 
-export const MilestonesView: React.FC = () => {
+interface MilestonesViewProps {
+  isActive?: boolean;
+}
+
+export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true }) => {
   const {
     milestones,
     addMilestone,
@@ -196,44 +207,13 @@ export const MilestonesView: React.FC = () => {
     return 'ADHOC';
   });
 
-  const setSubTab = (newSubTab: 'MILESTONES' | 'ADHOC') => {
-    setSubTabState(newSubTab);
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('saho_milestones_subtab', newSubTab);
-      } catch {}
-      pushPageUrl(newSubTab === 'ADHOC' ? '/milestones/adhoc' : '/milestones');
-    }
-  };
-
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const handlePop = () => {
-      const parsed = parseSahoRoute(window.location.pathname, window.location.search);
-      if (parsed.taskTab === 'milestones' && parsed.milestoneSubTab) {
-        setSubTabState(parsed.milestoneSubTab);
-      }
-    };
-    window.addEventListener('popstate', handlePop);
-    return () => window.removeEventListener('popstate', handlePop);
-  }, []);
-
-  // Helper to normalize milestone title display
-  const formatMilestoneTitle = (title: string, orderNumber: number): string => {
-    if (!title) return `Milestone ${orderNumber}`;
-    const match = title.match(/^Milestone\s+\d+\s*(:\s*.*)?$/i);
-    if (match) {
-      const rest = match[1] ? match[1] : '';
-      return `Milestone ${orderNumber}${rest}`;
-    }
-    return title;
-  };
+  const MILESTONE_PATHS = ['/milestones', '/milestones/adhoc'];
 
   // Find default matching role for current user based on their specializations
   const getInitialRoleForUser = (): string => {
     if (!currentUser) return roles[0]?.code || 'BA';
     const userSpecs = currentUser.specializations || [];
-    
+
     // 1. Check direct or fuzzy match in roles list
     for (const spec of userSpecs) {
       const directMatch = roles.find((r) => r.code.toLowerCase() === spec.toLowerCase());
@@ -249,15 +229,108 @@ export const MilestonesView: React.FC = () => {
     return roles[0]?.code || 'BA';
   };
 
-  const [adminSelectedRole, setAdminSelectedRole] = useState<string>('BA');
+  const urlInitialRoleRef = useRef<string | null>(
+    readUrlFilterParam(MILESTONE_PATHS, 'role')
+  );
+  const roleInitializedForUserRef = useRef<string | null>(
+    urlInitialRoleRef.current ? '__url__' : null
+  );
 
-  // Automatically select user's current role/specialization when component loads or user/roles change
+  const [adminSelectedRole, setAdminSelectedRole] = useState<string>(
+    () => urlInitialRoleRef.current || 'BA'
+  );
+
+  // Initialize user's default role ONCE per logged-in user (never reset when Firebase refreshes roles,
+  // and respect explicit ?role=... from the URL)
   React.useEffect(() => {
-    if (currentUser && roles.length > 0) {
-      const bestRole = getInitialRoleForUser();
-      setAdminSelectedRole(bestRole);
+    if (!currentUser || roles.length === 0) return;
+
+    if (roleInitializedForUserRef.current === '__url__') {
+      // Normalize case if URL had e.g. ?role=des -> DES
+      const matched = roles.find((r) =>
+        isRoleMatched(r.code, adminSelectedRole, roles) ||
+        isSpecializationMatchingRole(r.code, adminSelectedRole)
+      );
+      if (matched && matched.code !== adminSelectedRole) {
+        setAdminSelectedRole(matched.code);
+      }
+      roleInitializedForUserRef.current = currentUser.id;
+      return;
     }
-  }, [currentUser?.id, currentUser?.specializations?.join(','), roles]);
+
+    if (roleInitializedForUserRef.current === currentUser.id) return;
+
+    const bestRole = getInitialRoleForUser();
+    setAdminSelectedRole(bestRole);
+    roleInitializedForUserRef.current = currentUser.id;
+  }, [currentUser?.id, roles]);
+
+  // Search query & Assignee filter initialized from URL query params
+  const [searchQuery, setSearchQuery] = useState<string>(
+    () => readUrlFilterParam(MILESTONE_PATHS, 'q') || ''
+  );
+  const [assigneeFilter, setAssigneeFilter] = useState<string>(
+    () => readUrlFilterParam(MILESTONE_PATHS, 'member') || 'ALL'
+  );
+
+  const setSubTab = (newSubTab: 'MILESTONES' | 'ADHOC') => {
+    setSubTabState(newSubTab);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('saho_milestones_subtab', newSubTab);
+      } catch {}
+      const targetBase = newSubTab === 'ADHOC' ? '/milestones/adhoc' : '/milestones';
+      pushPageUrl(
+        buildFilterUrl(targetBase, {
+          role: adminSelectedRole,
+          member: assigneeFilter !== 'ALL' ? assigneeFilter : undefined,
+          q: searchQuery.trim() || undefined,
+        })
+      );
+    }
+  };
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePop = () => {
+      const parsed = parseSahoRoute(window.location.pathname, window.location.search);
+      if (parsed.taskTab === 'milestones') {
+        if (parsed.milestoneSubTab) {
+          setSubTabState(parsed.milestoneSubTab);
+        }
+        const params = new URLSearchParams(window.location.search);
+        const urlRole = params.get('role');
+        if (urlRole) setAdminSelectedRole(urlRole);
+        setAssigneeFilter(params.get('member') || 'ALL');
+        setSearchQuery(params.get('q') || '');
+      }
+    };
+    window.addEventListener('popstate', handlePop);
+    return () => window.removeEventListener('popstate', handlePop);
+  }, []);
+
+  // Keep active filters synced to URL query string
+  useSyncFilterUrl(
+    isActive,
+    subTab === 'ADHOC' ? '/milestones/adhoc' : '/milestones',
+    {
+      role: adminSelectedRole || undefined,
+      member: assigneeFilter !== 'ALL' ? assigneeFilter : undefined,
+      q: searchQuery.trim() || undefined,
+    },
+    { debounceKeys: ['q'], debounceMs: 300 }
+  );
+
+  // Helper to normalize milestone title display
+  const formatMilestoneTitle = (title: string, orderNumber: number): string => {
+    if (!title) return `Milestone ${orderNumber}`;
+    const match = title.match(/^Milestone\s+\d+\s*(:\s*.*)?$/i);
+    if (match) {
+      const rest = match[1] ? match[1] : '';
+      return `Milestone ${orderNumber}${rest}`;
+    }
+    return title;
+  };
 
   const [modalInitialRole, setModalInitialRole] = useState<Specialization | undefined>(undefined);
   const [modalDefaultAssignee, setModalDefaultAssignee] = useState<string | undefined>(undefined);
@@ -446,12 +519,6 @@ export const MilestonesView: React.FC = () => {
   };
   const [editMsTargetDate, setEditMsTargetDate] = useState('');
   const [editMsRole, setEditMsRole] = useState<string>('BA');
-
-  // Search query state for task title, task code and milestone matching
-  const [searchQuery, setSearchQuery] = useState<string>('');
-
-  // Assignee / Member filter state
-  const [assigneeFilter, setAssigneeFilter] = useState<string>('ALL');
 
   // Expanded state for Done task cards (by section/milestone ID) - default to empty Set (collapsed by default)
   const [expandedDoneSections, setExpandedDoneSections] = useState<Set<string>>(new Set());

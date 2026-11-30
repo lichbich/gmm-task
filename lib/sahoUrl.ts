@@ -416,3 +416,118 @@ export function useSyncModalUrl(
     };
   }, []);
 }
+
+function normalizePathname(path: string): string {
+  const clean = path.split('?')[0].replace(/\/+$/, '');
+  return clean || '/';
+}
+
+/**
+ * Reads a filter query parameter from the current browser URL ONLY when the current pathname
+ * matches one of the view's expected paths (so a view never accidentally reads another view's params).
+ */
+export function readUrlFilterParam(
+  expectedPaths: string | string[],
+  key: string
+): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const allowed = (Array.isArray(expectedPaths) ? expectedPaths : [expectedPaths]).map(
+      normalizePathname
+    );
+    const currentPath = normalizePathname(window.location.pathname);
+    if (!allowed.includes(currentPath)) return null;
+    const val = new URLSearchParams(window.location.search).get(key);
+    return val !== null && val !== '' ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds a clean URL with only non-empty filter query parameters attached.
+ */
+export function buildFilterUrl(
+  basePath: string,
+  params: Record<string, string | undefined | null>
+): string {
+  const search = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      search.set(k, String(v).trim());
+    }
+  });
+  const qs = search.toString();
+  return qs ? `${basePath}?${qs}` : basePath;
+}
+
+/**
+ * Synchronizes a view's filter state onto the browser URL query string using `replaceState`
+ * (never polluting browser Back history) and updates `saho_base_path` so opening/closing modals
+ * always restores the exact active filters.
+ *
+ * Safely no-ops when the view is hidden (`isActive === false`) or when a modal/login route is active.
+ */
+export function useSyncFilterUrl(
+  isActive: boolean,
+  basePath: string,
+  params: Record<string, string | undefined | null>,
+  options?: { debounceKeys?: string[]; debounceMs?: number }
+) {
+  const debounceMs = options?.debounceMs ?? 300;
+  const debounceKeysSet = new Set(options?.debounceKeys ?? []);
+  const serializedParams = JSON.stringify(params);
+  const prevDebounceSnapshotRef = useRef<string>('');
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !isActive) return;
+
+    const parsedParams = JSON.parse(serializedParams) as Record<string, string | undefined | null>;
+    const debounceSnapshot = JSON.stringify(
+      Object.fromEntries(
+        Object.entries(parsedParams).filter(([k]) => debounceKeysSet.has(k))
+      )
+    );
+    const onlyDebounceChanged =
+      prevDebounceSnapshotRef.current !== '' &&
+      prevDebounceSnapshotRef.current !== debounceSnapshot;
+    prevDebounceSnapshotRef.current = debounceSnapshot;
+
+    const applyUrl = () => {
+      const normalizedBase = normalizePathname(basePath);
+      const currentPathname = normalizePathname(window.location.pathname);
+      const targetUrl = buildFilterUrl(normalizedBase, parsedParams);
+
+      if (currentPathname === normalizedBase) {
+        replacePageUrl(targetUrl, getPageTitleForPath(normalizedBase));
+      } else {
+        // A modal route (e.g. /task/:id) or /login may be active: never clobber the address bar,
+        // only keep saho_base_path fresh if it points to this same view.
+        const currentBasePath = normalizePathname(getCurrentBasePath());
+        if (currentBasePath === normalizedBase) {
+          setCurrentBasePath(targetUrl);
+        }
+      }
+    };
+
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+
+    if (onlyDebounceChanged && debounceMs > 0) {
+      timerRef.current = setTimeout(applyUrl, debounceMs);
+    } else {
+      applyUrl();
+    }
+
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActive, basePath, serializedParams, debounceMs]);
+}
