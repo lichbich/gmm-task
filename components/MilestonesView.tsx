@@ -318,7 +318,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
       member: assigneeFilter !== 'ALL' ? assigneeFilter : undefined,
       q: searchQuery.trim() || undefined,
     },
-    { debounceKeys: ['q'], debounceMs: 300 }
+    { debounceKeys: ['q'], debounceMs: 300, matchPaths: MILESTONE_PATHS }
   );
 
   // Helper to normalize milestone title display

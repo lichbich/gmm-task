@@ -472,11 +472,12 @@ export function useSyncFilterUrl(
   isActive: boolean,
   basePath: string,
   params: Record<string, string | undefined | null>,
-  options?: { debounceKeys?: string[]; debounceMs?: number }
+  options?: { debounceKeys?: string[]; debounceMs?: number; matchPaths?: string[] }
 ) {
   const debounceMs = options?.debounceMs ?? 300;
   const debounceKeysSet = new Set(options?.debounceKeys ?? []);
   const serializedParams = JSON.stringify(params);
+  const serializedMatchPaths = JSON.stringify(options?.matchPaths ?? []);
   const prevDebounceSnapshotRef = useRef<string>('');
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -484,6 +485,7 @@ export function useSyncFilterUrl(
     if (typeof window === 'undefined' || !isActive) return;
 
     const parsedParams = JSON.parse(serializedParams) as Record<string, string | undefined | null>;
+    const parsedMatchPaths = (JSON.parse(serializedMatchPaths) as string[]).map(normalizePathname);
     const debounceSnapshot = JSON.stringify(
       Object.fromEntries(
         Object.entries(parsedParams).filter(([k]) => debounceKeysSet.has(k))
@@ -496,16 +498,19 @@ export function useSyncFilterUrl(
 
     const applyUrl = () => {
       const normalizedBase = normalizePathname(basePath);
+      const allowedPaths = parsedMatchPaths.length > 0
+        ? Array.from(new Set([normalizedBase, ...parsedMatchPaths]))
+        : [normalizedBase];
       const currentPathname = normalizePathname(window.location.pathname);
       const targetUrl = buildFilterUrl(normalizedBase, parsedParams);
 
-      if (currentPathname === normalizedBase) {
+      if (allowedPaths.includes(currentPathname)) {
         replacePageUrl(targetUrl, getPageTitleForPath(normalizedBase));
       } else {
         // A modal route (e.g. /task/:id) or /login may be active: never clobber the address bar,
         // only keep saho_base_path fresh if it points to this same view.
         const currentBasePath = normalizePathname(getCurrentBasePath());
-        if (currentBasePath === normalizedBase) {
+        if (allowedPaths.includes(currentBasePath)) {
           setCurrentBasePath(targetUrl);
         }
       }
@@ -529,5 +534,5 @@ export function useSyncFilterUrl(
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActive, basePath, serializedParams, debounceMs]);
+  }, [isActive, basePath, serializedParams, serializedMatchPaths, debounceMs]);
 }
