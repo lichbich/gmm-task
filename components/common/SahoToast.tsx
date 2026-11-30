@@ -2,9 +2,14 @@
 
 import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { CheckCircle2, Info, AlertTriangle, XCircle, X } from 'lucide-react';
+import { CheckCircle2, Info, AlertTriangle, XCircle, X, RotateCcw } from 'lucide-react';
 
 export type SahoToastVariant = 'success' | 'info' | 'warning' | 'error';
+
+export interface SahoToastAction {
+  label: string;
+  onClick: () => void;
+}
 
 export interface SahoToastPayload {
   id?: string;
@@ -12,10 +17,12 @@ export interface SahoToastPayload {
   title: string;
   description?: string;
   duration?: number;
+  action?: SahoToastAction;
 }
 
 interface ActiveToast extends Required<Pick<SahoToastPayload, 'id' | 'variant' | 'title' | 'duration'>> {
   description?: string;
+  action?: SahoToastAction;
 }
 
 const TOAST_EVENT = 'saho-toast-dispatch';
@@ -29,6 +36,7 @@ function dispatchToast(payload: SahoToastPayload) {
  * Global Saho Toast helper following the Figma Saho Toast design system.
  */
 export const sahoToast = {
+  show: (payload: SahoToastPayload) => dispatchToast(payload),
   success: (title: string, description?: string, duration = 3500) =>
     dispatchToast({ variant: 'success', title, description, duration }),
   info: (title: string, description?: string, duration = 3500) =>
@@ -105,6 +113,7 @@ export const SahoToaster: React.FC = () => {
         title: detail.title,
         description: detail.description,
         duration,
+        action: detail.action,
       };
 
       setToasts((prev) => [item, ...prev].slice(0, 4));
@@ -134,7 +143,9 @@ export const SahoToaster: React.FC = () => {
           <div
             key={item.id}
             role="status"
-            className={`pointer-events-auto min-h-[56px] w-[280px] sm:w-[320px] px-3 py-2.5 rounded-[12px] border backdrop-blur-[25px] shadow-[0_8px_24px_rgba(29,32,42,0.12)] flex items-center gap-2.5 relative overflow-hidden animate-in fade-in slide-in-from-right-4 duration-200 ${cfg.bgGradient} ${cfg.borderAccent}`}
+            className={`pointer-events-auto min-h-[56px] ${
+              item.action ? 'w-[320px] sm:w-[390px]' : 'w-[280px] sm:w-[320px]'
+            } px-3 py-2.5 rounded-[12px] border backdrop-blur-[25px] shadow-[0_8px_24px_rgba(29,32,42,0.12)] flex items-center gap-2.5 relative overflow-hidden animate-in fade-in slide-in-from-right-4 duration-200 ${cfg.bgGradient} ${cfg.borderAccent}`}
           >
             <div className={`w-8 h-8 rounded-[8px] flex items-center justify-center shrink-0 ${cfg.iconBg}`}>
               <IconComp className="w-4 h-4" />
@@ -151,6 +162,21 @@ export const SahoToaster: React.FC = () => {
               )}
             </div>
 
+            {item.action && (
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = item.action?.onClick;
+                  setToasts((prev) => prev.filter((t) => t.id !== item.id));
+                  fn?.();
+                }}
+                className="px-2.5 py-1.5 rounded-[8px] bg-[#1890FF] hover:bg-[#40A9FF] active:bg-[#096DD9] text-white text-[11px] font-bold shadow-xs transition inline-flex items-center gap-1 shrink-0 cursor-pointer active:scale-95 whitespace-nowrap"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>{item.action.label}</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setToasts((prev) => prev.filter((t) => t.id !== item.id))}
@@ -161,8 +187,14 @@ export const SahoToaster: React.FC = () => {
             </button>
 
             <span
-              className="absolute bottom-0 left-0 h-[2px] w-full opacity-70"
-              style={{ backgroundColor: cfg.accentColor }}
+              className="absolute bottom-0 left-0 h-[2.5px] w-full opacity-80 origin-left"
+              style={{
+                backgroundColor: cfg.accentColor,
+                animation:
+                  item.duration > 0
+                    ? `sahoToastCountdown ${item.duration}ms linear forwards`
+                    : undefined,
+              }}
             />
           </div>
         );

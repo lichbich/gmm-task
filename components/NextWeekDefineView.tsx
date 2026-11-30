@@ -1176,14 +1176,15 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
                                           <button
                                             onClick={() => {
                                               confirmDialog({
-                                                title: 'Xóa task',
-                                                message: `Bạn có chắc muốn xóa task "${t.title}" khỏi kế hoạch tuần tới?`,
+                                                title: 'Chuyển đầu việc vào Thùng rác',
+                                                message: `Bạn có chắc chắn muốn chuyển task "${t.title}" vào Thùng rác? Task sẽ được lưu trong 30 ngày và có thể khôi phục bất cứ lúc nào.`,
+                                                confirmText: 'Chuyển vào thùng rác',
                                                 type: 'danger',
                                                 onConfirm: () => deleteTask(t.id),
                                               });
                                             }}
                                             className="p-1.5 rounded-lg bg-slate-100 text-slate-400 hover:bg-red-100 hover:text-red-600 border border-slate-200 transition"
-                                            title="Xóa task"
+                                            title="Chuyển vào thùng rác"
                                           >
                                             <Trash2 className="w-3.5 h-3.5" />
                                           </button>
@@ -1363,14 +1364,15 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               confirmDialog({
-                                                title: 'Xóa task',
-                                                message: `Bạn có chắc muốn xóa task "${t.title}" khỏi kế hoạch tuần tới?`,
+                                                title: 'Chuyển đầu việc vào Thùng rác',
+                                                message: `Bạn có chắc chắn muốn chuyển task "${t.title}" vào Thùng rác? Task sẽ được lưu trong 30 ngày và có thể khôi phục bất cứ lúc nào.`,
+                                                confirmText: 'Chuyển vào thùng rác',
                                                 type: 'danger',
                                                 onConfirm: () => deleteTask(t.id),
                                               });
                                             }}
                                             className="p-1.5 rounded-lg bg-slate-100 text-slate-400 hover:text-red-600 active:scale-95"
-                                            title="Xóa task"
+                                            title="Chuyển vào thùng rác"
                                           >
                                             <Trash2 className="w-3.5 h-3.5" />
                                           </button>

@@ -11,6 +11,7 @@ import { TicketsView } from './TicketsView';
 import { KanbanBoard } from './KanbanBoard';
 import { AwardLeaderboard } from './AwardLeaderboard';
 import { WorkHistoryView } from './WorkHistoryView';
+import { TrashView } from './TrashView';
 import { NextWeekDefineView } from './NextWeekDefineView';
 import { UserManagementView } from './UserManagementView';
 import { ResourceManagerView } from './ResourceManagerView';
@@ -34,7 +35,7 @@ import {
   findTaskByRouteIdentifier,
 } from '../lib/sahoUrl';
 
-const VALID_TASK_TABS = ['schedule', 'milestones', 'tickets', 'kanban', 'awards', 'history', 'nextweek'];
+const VALID_TASK_TABS = ['schedule', 'milestones', 'tickets', 'kanban', 'awards', 'history', 'trash', 'nextweek'];
 const VALID_MAIN_SECTIONS: MainSectionType[] = ['tasks', 'resources', 'users'];
 
 function getInitialMainSection(): MainSectionType {
@@ -618,6 +619,11 @@ function MainApp() {
                 {visitedTabs.has('history') && (
                   <div className={activeTaskTab === 'history' ? 'block' : 'hidden'}>
                     <WorkHistoryView onOpenTaskModal={handleOpenTaskModal} />
+                  </div>
+                )}
+                {visitedTabs.has('trash') && (
+                  <div className={activeTaskTab === 'trash' ? 'block' : 'hidden'}>
+                    <TrashView />
                   </div>
                 )}
               </div>

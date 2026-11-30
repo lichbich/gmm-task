@@ -1,4 +1,5 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useApp } from '../context/AppContext';
 import { parseSahoRoute, pushPageUrl, useSyncModalUrl } from '../lib/sahoUrl';
 import {
@@ -9,6 +10,8 @@ import {
   Ticket,
   User,
   isSpecializationMatchingRole,
+  isRoleMatched,
+  isUserDisabled,
   normalizeRoleToken,
   getUserRoleColorClass,
   isUserPM,
@@ -45,10 +48,18 @@ import {
   ChevronRight,
   Search,
   X,
+  Target,
+  Package,
+  ShieldCheck,
+  ArrowRight,
+  Hand,
+  User as UserIcon,
+  MoreVertical,
 } from 'lucide-react';
 import { Dropdown } from './common/Dropdown';
 import { DatePicker } from './common/DatePicker';
-import { SahoCheckbox } from './common/SahoControls';
+import { SahoCheckbox, SahoProgressLine, SahoStatusTag } from './common/SahoControls';
+import { UserAvatar } from './common/UserAvatar';
 import { isSubtask, isParentTask, getSubtasksOfParent, calculateParentMetrics } from '../lib/subtaskHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
 import { RoleUnassignedMembersTag } from './common/RoleUnassignedMembersTag';
@@ -486,9 +497,9 @@ export const MilestonesView: React.FC = () => {
     const ids = Array.from(selectedAdhocTaskIds);
     if (ids.length === 0) return;
     confirmDialog({
-      title: 'Xác nhận xóa các task đã chọn',
-      message: `Bạn có chắc chắn muốn xóa ${ids.length} đầu việc tự do đã chọn? Thao tác này không thể hoàn tác.`,
-      confirmText: `Xóa ${ids.length} task`,
+      title: 'Chuyển các task đã chọn vào Thùng rác',
+      message: `Bạn có chắc chắn muốn chuyển ${ids.length} đầu việc tự do đã chọn vào Thùng rác? Các đầu việc sẽ được lưu trữ 30 ngày và có thể khôi phục bất cứ lúc nào.`,
+      confirmText: `Chuyển vào thùng rác (${ids.length})`,
       type: 'danger',
       onConfirm: () => {
         deleteTasks(ids);
@@ -500,9 +511,9 @@ export const MilestonesView: React.FC = () => {
   const handleDeleteAllAdhoc = (adhocList: Task[]) => {
     if (adhocList.length === 0) return;
     confirmDialog({
-      title: 'Xác nhận xóa TẤT CẢ task tự do',
-      message: `Bạn có chắc chắn muốn xóa toàn bộ ${adhocList.length} đầu việc tự do & phát sinh trong bộ lọc hiện tại? Thao tác này không thể hoàn tác.`,
-      confirmText: `Xóa ${adhocList.length} task`,
+      title: 'Chuyển TẤT CẢ task tự do vào Thùng rác',
+      message: `Bạn có chắc chắn muốn chuyển toàn bộ ${adhocList.length} đầu việc tự do & phát sinh trong bộ lọc hiện tại vào Thùng rác? Các đầu việc sẽ được lưu trữ 30 ngày và có thể khôi phục bất cứ lúc nào.`,
+      confirmText: `Chuyển vào thùng rác (${adhocList.length})`,
       type: 'danger',
       onConfirm: () => {
         const allIds = adhocList.map((t) => t.id);
@@ -541,27 +552,72 @@ export const MilestonesView: React.FC = () => {
     return true;
   };
 
-  // Check if a user member belongs to the active role (by specialization or assigned task)
-  const isMemberInRole = (u: any, roleCode: string): boolean => {
-    if (!u || u.disabled || u.status === 'disabled') return false;
-    
-    // 1. Check specializations match
-    const hasSpecMatch = (u.specializations || []).some((spec: string) => {
-      return isSpecializationMatchingRole(spec, roleCode);
-    });
-    if (hasSpecMatch) return true;
+  // Strictly match active (non-disabled) users whose specializations belong to the selected role
+  const isMemberInRole = (u: User, roleCode: string): boolean => {
+    if (!u || isUserDisabled(u)) return false;
+    if (!roleCode || roleCode === 'ALL') return true;
 
-    // 2. Check if user has any tasks assigned under this role (from Week 95 onwards)
-    const hasTaskInRole = tasks.some(
-      (t) =>
-        (t.weekNumber === undefined || t.weekNumber >= 95) &&
-        isSpecializationMatchingRole(t.role, roleCode) &&
-        (t.assigneeAccount?.toLowerCase() === u.account.toLowerCase() ||
-          t.supporterAccounts?.some((sp) => sp.toLowerCase() === u.account.toLowerCase()))
+    return (u.specializations || []).some(
+      (spec: string) =>
+        isRoleMatched(spec, roleCode, roles) || isSpecializationMatchingRole(spec, roleCode)
     );
-    if (hasTaskInRole) return true;
+  };
 
-    return false;
+  // Floating 3-dots action menu state (rendered via Portal to avoid card overflow clipping)
+  const [openActionMenu, setOpenActionMenu] = useState<{
+    task: Task;
+    milestoneId?: string;
+    isNestedSubtask?: boolean;
+    top: number;
+    left: number;
+  } | null>(null);
+  const actionMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!openActionMenu) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (actionMenuRef.current && actionMenuRef.current.contains(e.target as Node)) return;
+      setOpenActionMenu(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenActionMenu(null);
+    };
+    const handleScrollOrResize = () => setOpenActionMenu(null);
+
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('scroll', handleScrollOrResize, true);
+    window.addEventListener('resize', handleScrollOrResize);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('scroll', handleScrollOrResize, true);
+      window.removeEventListener('resize', handleScrollOrResize);
+    };
+  }, [openActionMenu]);
+
+  const handleToggleTaskActionMenu = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    task: Task,
+    milestoneId?: string,
+    isNestedSubtask?: boolean
+  ) => {
+    e.stopPropagation();
+    if (openActionMenu?.task.id === task.id) {
+      setOpenActionMenu(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menuWidth = 208;
+    const estimatedHeight = canEditTask(task) || isUserAdminOrPM(currentUser) ? 216 : 56;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const openUp = spaceBelow < estimatedHeight + 12 && rect.top > estimatedHeight;
+    const top = openUp
+      ? Math.max(12, rect.top - estimatedHeight - 6)
+      : Math.min(window.innerHeight - estimatedHeight - 12, rect.bottom + 6);
+    const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12));
+
+    setOpenActionMenu({ task, milestoneId, isNestedSubtask, top, left });
   };
 
   // Helper to sort active (non-Done) tasks: Newly created tasks on top!
@@ -867,9 +923,9 @@ export const MilestonesView: React.FC = () => {
 
   const handleDeleteTaskFromMilestone = (t: Task) => {
     confirmDialog({
-      title: 'Xác nhận xóa đầu việc',
-      message: `Bạn có chắc chắn muốn xóa đầu việc "${t.title}"? Thao tác này không thể hoàn tác.`,
-      confirmText: 'Xác nhận xóa',
+      title: 'Chuyển đầu việc vào Thùng rác',
+      message: `Bạn có chắc chắn muốn chuyển đầu việc "${t.title}" vào Thùng rác? Đầu việc sẽ được lưu trữ trong 30 ngày và có thể khôi phục bất cứ lúc nào.`,
+      confirmText: 'Chuyển vào thùng rác',
       type: 'danger',
       onConfirm: () => {
         deleteTask(t.id);
@@ -962,9 +1018,29 @@ export const MilestonesView: React.FC = () => {
       : (t.status || 'To do');
     const isEffectiveDone = effStatus === 'Done' || displayPct >= 100 || isDone;
 
+    const assigneeUser = !isUnassigned
+      ? usersByAccountMap.get(t.assigneeAccount?.toLowerCase() || '')
+      : undefined;
+    const doneSubCount = hasSub
+      ? taskSubtasks.filter((s) => s.status === 'Done' || (s.completionPercentage || 0) >= 100).length
+      : 0;
+    const canQuickTransfer =
+      !isUnassigned &&
+      !isDone &&
+      ((t.assigneeAccount &&
+        currentUser?.account &&
+        t.assigneeAccount.toLowerCase() === currentUser.account.toLowerCase()) ||
+        (t.supporterAccounts &&
+          currentUser?.account &&
+          t.supporterAccounts.some((s) => s.toLowerCase() === currentUser.account.toLowerCase())) ||
+        currentUser?.role === 'Leader' ||
+        currentUser?.role === 'Advisor' ||
+        isUserAdminOrPM(currentUser)) &&
+      ((t.weekNumber !== undefined && t.weekNumber < selectedWeek) || !t.weekNumber);
+
     return (
       <React.Fragment key={t.id}>
-        {/* DESKTOP ROW VIEW */}
+        {/* DESKTOP ROW VIEW (Saho Table Row Rhythm) */}
         <div
           draggable={!isDone && (currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser))}
           onDragStart={(e) => {
@@ -1000,29 +1076,29 @@ export const MilestonesView: React.FC = () => {
             setDragOverTaskId(null);
           }}
           onClick={() => handleTaskClick(t)}
-          data-tour={hasSub || idx === 0 ? "subtask-parent-row" : undefined}
-          className={`p-3.5 transition-all hidden md:flex items-center justify-between gap-4 text-xs cursor-pointer group select-none ${
+          data-tour={hasSub || idx === 0 ? 'subtask-parent-row' : undefined}
+          className={`px-4 py-3 transition-colors hidden md:flex items-center justify-between gap-4 text-xs cursor-pointer group select-none ${
             isNestedSubtask
-              ? 'pl-10 bg-[#F8FAFB] dark:bg-slate-900/40 border-l-4 border-l-[#1890FF] hover:bg-[rgba(24,144,255,0.04)]'
+              ? 'pl-11 bg-[#F8FAFB]/75 dark:bg-slate-900/50 border-l-2 border-l-[#1890FF] hover:bg-[#F3F4F7]/70 dark:hover:bg-slate-800/50'
               : isDone
-              ? 'bg-[rgba(10,177,133,0.05)] hover:bg-[rgba(10,177,133,0.10)]'
-              : 'hover:bg-[rgba(64,169,255,0.04)] bg-white dark:bg-slate-900'
+              ? 'bg-[#F8FAFB]/45 dark:bg-slate-900/40 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
+              : 'bg-white dark:bg-slate-900 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
           } ${
-            isDragging ? 'opacity-35 bg-[rgba(24,144,255,0.08)] border border-dashed border-[#1890FF]' : ''
+            isDragging ? 'opacity-35 bg-[rgba(24,144,255,0.06)] border border-dashed border-[#1890FF]' : ''
           } ${
-            isOver ? 'border-t-2 border-[#1890FF] bg-[rgba(24,144,255,0.08)]' : ''
+            isOver ? 'border-t-2 border-t-[#1890FF] bg-[rgba(24,144,255,0.06)]' : ''
           }`}
           title={isDone ? 'Bấm để xem chi tiết task đã hoàn thành' : 'Kéo thả để sắp xếp thứ tự ưu tiên, hoặc bấm để xem chi tiết'}
         >
-          {/* Left: Drag Handle, Checkbox, Index & Info */}
+          {/* Left: Drag Handle, Checkbox, Index & Title */}
           <div className="flex items-center gap-3 flex-1 min-w-0">
             {!isDone && milestoneId && (currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser)) && (
               <div
-                className="text-slate-300 hover:text-slate-600 cursor-grab active:cursor-grabbing p-1 -ml-1 transition"
+                className="text-[#C7CBD6] group-hover:text-[#838899] hover:text-[#1D202A] cursor-grab active:cursor-grabbing p-0.5 -ml-1 transition-colors shrink-0"
                 title="Kéo thả để sắp xếp thứ tự ưu tiên"
                 onClick={(e) => e.stopPropagation()}
               >
-                <GripVertical className="w-4 h-4" />
+                <GripVertical className="w-3.5 h-3.5" />
               </div>
             )}
 
@@ -1037,11 +1113,11 @@ export const MilestonesView: React.FC = () => {
                   handleToggleTaskDone(t);
                 }
               }}
-              className={`w-[18px] h-[18px] rounded-[5px] flex items-center justify-center transition-all shrink-0 ${
+              className={`w-[17px] h-[17px] rounded-[5px] flex items-center justify-center transition-all shrink-0 ${
                 !milestoneId
                   ? selectedAdhocTaskIds.has(t.id)
                     ? 'bg-[#1890FF] border-[1.5px] border-[#1890FF] text-white shadow-[0_1px_2px_rgba(24,144,255,0.28)]'
-                    : 'border-[1.5px] border-[#D0D5DF] hover:border-[#1890FF] hover:bg-[#E6F7FF] text-transparent hover:text-[#40A9FF] cursor-pointer active:scale-90'
+                    : 'border-[1.5px] border-[#C7CBD6] dark:border-slate-600 hover:border-[#1890FF] hover:bg-[#E6F7FF] text-transparent hover:text-[#40A9FF] cursor-pointer active:scale-90'
                   : !canToggle
                   ? 'cursor-not-allowed opacity-40 ' +
                     (isDone
@@ -1049,14 +1125,14 @@ export const MilestonesView: React.FC = () => {
                       : 'border-[1.5px] border-[#E8E9EF] bg-[#F8FAFB] text-transparent')
                   : 'active:scale-90 cursor-pointer ' +
                     (isDone
-                      ? 'bg-[#0AB185] border-[1.5px] border-[#088E6A] text-white shadow-xs'
-                      : 'border-[1.5px] border-[#D0D5DF] hover:border-[#0AB185] hover:bg-[#E6F7F3] text-transparent hover:text-[#0AB185]')
+                      ? 'bg-[#0AB185] border-[1.5px] border-[#088E6A] text-white shadow-2xs'
+                      : 'border-[1.5px] border-[#C7CBD6] dark:border-slate-600 hover:border-[#0AB185] hover:bg-[#E6F7F3] text-transparent hover:text-[#0AB185]')
               }`}
               title={
                 !milestoneId
                   ? selectedAdhocTaskIds.has(t.id)
                     ? 'Bỏ chọn task này'
-                    : 'Chọn task để thực hiện xóa nhanh'
+                    : 'Chọn task để chuyển nhanh vào thùng rác'
                   : !canToggle
                   ? 'Chỉ người được giao việc, hỗ trợ hoặc Leader/Admin/PM mới có quyền đánh dấu hoàn thành'
                   : isDone
@@ -1068,15 +1144,15 @@ export const MilestonesView: React.FC = () => {
             </button>
 
             {isNestedSubtask ? (
-              <span className="text-[#1890FF] font-mono text-xs font-bold pl-1 shrink-0">↳</span>
+              <span className="text-[#1890FF] font-mono text-xs font-bold pl-0.5 shrink-0">↳</span>
             ) : (
-              <span className="w-5 text-center font-mono text-slate-400 font-bold shrink-0 text-[11px]">
+              <span className="w-6 text-center font-mono text-[#A2A6B4] font-medium shrink-0 text-[11px] tabular-nums">
                 #{idx + 1}
               </span>
             )}
 
             <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
                 {hasSub && (
                   <button
                     type="button"
@@ -1084,184 +1160,78 @@ export const MilestonesView: React.FC = () => {
                       e.stopPropagation();
                       toggleParentCollapse(t.id);
                     }}
-                    className="p-1 rounded-md hover:bg-slate-200 text-indigo-600 transition cursor-pointer shrink-0"
+                    className="w-5 h-5 rounded-[6px] flex items-center justify-center hover:bg-[rgba(24,144,255,0.1)] text-[#1890FF] transition cursor-pointer shrink-0"
                     title={isCollapsed ? `Mở rộng ${taskSubtasks.length} subtask` : 'Thu gọn subtask'}
                   >
                     {isCollapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                   </button>
                 )}
                 <span
-                  className={`font-semibold transition truncate ${
-                    isDone ? 'line-through text-slate-400' : 'text-slate-800 group-hover:text-indigo-600'
+                  className={`text-[13px] font-semibold transition-colors truncate ${
+                    isDone
+                      ? 'line-through text-[#A2A6B4] dark:text-slate-500'
+                      : 'text-[#1D202A] dark:text-slate-100 group-hover:text-[#1890FF]'
                   }`}
                 >
                   <FormattedTaskTitle title={t.title} />
                 </span>
+                <SahoStatusTag variant="info" shape="tag" size="sm" className="shrink-0">
+                  {t.role}
+                </SahoStatusTag>
                 {hasSub && (
-                  <span
-                    className="text-[9px] px-1.5 py-0.5 rounded border bg-indigo-50 text-indigo-700 border-indigo-200 font-bold shrink-0 inline-flex items-center gap-1 shadow-2xs"
-                    title={`Task lớn gồm ${taskSubtasks.length} subtask`}
-                  >
-                    <Layers className="w-2.5 h-2.5 text-indigo-500" />
-                    {taskSubtasks.length} Subtasks ({taskSubtasks.filter(s => s.status === 'Done' || (s.completionPercentage || 0) >= 100).length}/{taskSubtasks.length} xong)
-                  </span>
+                  <SahoStatusTag variant="neutral" shape="tag" size="sm" className="shrink-0">
+                    <Layers className="w-2.5 h-2.5 text-[#1890FF]" />
+                    <span>
+                      {doneSubCount}/{taskSubtasks.length} subtasks
+                    </span>
+                  </SahoStatusTag>
                 )}
                 {isNestedSubtask && (
-                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold shrink-0">
-                    ↳ Subtask
-                  </span>
+                  <SahoStatusTag variant="info" shape="tag" size="sm" className="shrink-0">
+                    Subtask
+                  </SahoStatusTag>
                 )}
                 {isSub && !isNestedSubtask && (
-                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold shrink-0">
-                    ↳ Thuộc: {t.subtaskParentTitle || 'Task lớn'}
-                  </span>
+                  <SahoStatusTag variant="neutral" shape="tag" size="sm" className="shrink-0 max-w-[180px] truncate">
+                    ↳ {t.subtaskParentTitle || 'Task lớn'}
+                  </SahoStatusTag>
                 )}
                 {(() => {
                   const linkedTicket = getLinkedTicket(t);
                   const isTicketTask = Boolean(linkedTicket || t.ticketId || (t.title && t.title.startsWith('[REQ-')));
                   if (!isTicketTask) return null;
                   return (
-                    <span
-                      className="text-[9px] px-1.5 py-0.5 rounded border bg-purple-50 text-purple-700 border-purple-200 font-bold shrink-0 inline-flex items-center gap-1 shadow-2xs"
-                      title="Nhiệm vụ được tạo từ Ticket yêu cầu liên team"
-                    >
-                      <TicketIcon className="w-2.5 h-2.5 text-purple-500" />
-                      Ticket yêu cầu
-                    </span>
+                    <SahoStatusTag variant="purple" shape="tag" size="sm" className="shrink-0">
+                      <TicketIcon className="w-2.5 h-2.5" />
+                      <span>Ticket</span>
+                    </SahoStatusTag>
                   );
                 })()}
                 {t.priority === 'High' && (
-                  <span
-                    className="text-[9px] px-1.5 py-0.5 rounded border bg-red-100 text-red-700 border-red-200 font-bold shrink-0 inline-flex items-center gap-0.5 shadow-2xs"
-                    title="Mức độ ưu tiên: Cao"
-                  >
-                    <Flame className="w-2.5 h-2.5 text-red-500 fill-red-500" />
-                    Ưu tiên cao
-                  </span>
+                  <SahoStatusTag variant="danger" shape="tag" size="sm" className="shrink-0">
+                    <Flame className="w-2.5 h-2.5" />
+                    <span>Ưu tiên cao</span>
+                  </SahoStatusTag>
                 )}
-                <span className="text-[9px] px-1.5 py-0.5 rounded border bg-purple-50 text-purple-700 border-purple-200 font-semibold shrink-0">
-                  {t.role}
-                </span>
-                {isEffectiveDone ? (
-                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-semibold shrink-0">
-                    Đã xong
-                  </span>
-                ) : displayPct > 0 ? (
-                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 font-semibold shrink-0">
-                    Tiến độ: {displayPct}%
-                  </span>
-                ) : null}
               </div>
 
               {t.description && (
                 <p
-                  className={`text-[11px] line-clamp-1 italic flex items-center gap-1 mt-0.5 ${
-                    isDone ? 'text-slate-400 line-through' : 'text-slate-500'
+                  className={`text-[11px] line-clamp-1 mt-0.5 ${
+                    isDone ? 'text-[#A2A6B4] line-through' : 'text-[#838899] dark:text-slate-400'
                   }`}
                 >
-                  <FileText className="w-3 h-3 text-slate-400 shrink-0" />
-                  <span className="truncate">{t.description}</span>
+                  {t.description.replace(/[-*#\r\n]+/g, ' ').trim()}
                 </p>
               )}
-
-              <div
-                data-tour={hasSub || idx === 0 ? "subtask-metrics-cell" : undefined}
-                className="flex items-center gap-3 text-[11px] text-slate-400 mt-1 flex-wrap"
-              >
-                <span>Effort: <strong className="text-indigo-600 font-mono">{displayEst}h</strong></span>
-                <span>•</span>
-                <span>
-                  Phân công:
-                  {isMyPendingRequest ? (
-                    <strong className="text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded text-[10px] ml-1 font-semibold">
-                      ✋ Bạn đã xin nhận (Tuần {t.requestedWeekNumber || selectedWeek})
-                    </strong>
-                  ) : isOtherPendingRequest ? (
-                    <strong className="text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded text-[10px] ml-1 font-semibold">
-                      ✋ @{t.assignmentRequestedBy} xin nhận
-                    </strong>
-                  ) : isUnassigned ? (
-                    <strong className="text-slate-400 italic ml-1 font-medium">Chưa gán</strong>
-                  ) : (() => {
-                    const assigneeUser = usersByAccountMap.get(t.assigneeAccount?.toLowerCase() || '');
-                    return (
-                      <strong className={`ml-1 ${getUserRoleColorClass(assigneeUser?.role)}`}>{t.assigneeAccount}</strong>
-                    );
-                  })()}
-                </span>
-              </div>
             </div>
           </div>
 
-          {/* Right Controls */}
-          <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
-            {/* Quick Request Button for Member on Unassigned Task */}
-            {isUnassigned && !isDone && isMember && (
-              isMyPendingRequest ? (
-                <span className="px-2.5 py-1 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg inline-flex items-center gap-1 shrink-0">
-                  <Clock className="w-3 h-3 text-amber-600" />
-                  <span>Chờ duyệt (Tuần {t.requestedWeekNumber || selectedWeek})</span>
-                </span>
-              ) : !isRequested ? (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (!currentUser?.account) return;
-                    confirmDialog({
-                      title: 'Yêu cầu nhận task',
-                      message: `Bạn có muốn gửi yêu cầu nhận task "${t.title}" để thực hiện trong Tuần ${selectedWeek} không?`,
-                      confirmText: 'Gửi yêu cầu',
-                      type: 'info',
-                      onConfirm: () => {
-                        requestTaskAssignment(t.id, currentUser.account, selectedWeek);
-                      },
-                    });
-                  }}
-                  className="px-3 py-1 bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold rounded-lg shadow-2xs transition active:scale-95 inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                  title={`Gửi yêu cầu nhận task này cho Tuần ${selectedWeek}`}
-                >
-                  <span>✋ Xin nhận task</span>
-                </button>
-              ) : (
-                <span className="px-2 py-0.5 text-[10px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg shrink-0">
-                  @{t.assignmentRequestedBy} xin nhận
-                </span>
-              )
-            )}
-
-            {/* Quick Transfer to Current Week for Assigned Member / Leader / Admin */}
-            {!isUnassigned && !isDone && ((t.assigneeAccount && currentUser?.account && t.assigneeAccount.toLowerCase() === currentUser.account.toLowerCase()) || (t.supporterAccounts && currentUser?.account && t.supporterAccounts.some(s => s.toLowerCase() === currentUser.account.toLowerCase())) || (currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser))) && ((t.weekNumber !== undefined && t.weekNumber < selectedWeek) || !t.weekNumber) && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  confirmDialog({
-                    title: `Chuyển sang Tuần ${selectedWeek}`,
-                    message: `Bạn có muốn chuyển công việc "${t.title}" từ ${t.weekNumber ? `Tuần ${t.weekNumber}` : 'Kho Backlog'} sang Tuần ${selectedWeek} (Tuần hiện tại) để tiếp tục thực hiện không?`,
-                    confirmText: `Chuyển Tuần ${selectedWeek}`,
-                    type: 'info',
-                    onConfirm: () => {
-                      updateTask(t.id, {
-                        weekNumber: selectedWeek,
-                        year: selectedYear,
-                        requestedWeekNumber: undefined,
-                      });
-                    },
-                  });
-                }}
-                className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 dark:bg-indigo-950/60 dark:hover:bg-indigo-900 dark:text-indigo-300 dark:border-indigo-800 text-[11px] font-bold rounded-lg shadow-2xs transition active:scale-95 inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                title={`Chuyển đầu việc này sang Tuần ${selectedWeek} (Tuần hiện tại) để tiếp tục làm việc`}
-              >
-                <span>⏩ Tuần {selectedWeek}</span>
-              </button>
-            )}
-
+          {/* Right Structured Columns: Adhoc Assign, Assignee, Effort, Status, Actions (Transfer + 3-dots) */}
+          <div className="flex items-center gap-3 shrink-0" onClick={(e) => e.stopPropagation()}>
+            {/* Adhoc Quick Assign to Milestone Dropdown */}
             {!milestoneId && (currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser)) && (
-              <div className="flex items-center gap-1.5 bg-slate-100/90 p-1 rounded-xl border border-slate-200" onClick={(e) => e.stopPropagation()}>
-                <span className="text-[10px] text-slate-500 font-medium pl-1 hidden lg:inline">
-                  Gán vào:
-                </span>
+              <div className="w-[168px] shrink-0" onClick={(e) => e.stopPropagation()}>
                 <Dropdown
                   value=""
                   onChange={(newMsId) => {
@@ -1269,116 +1239,168 @@ export const MilestonesView: React.FC = () => {
                       updateTask(t.id, { milestoneId: newMsId });
                     }
                   }}
-                  placeholder="-- Chọn Milestone để gán --"
+                  placeholder="Gán vào Milestone..."
                   options={filteredMilestones.map((m) => ({
                     value: m.id,
-                    label: `🚩 ${m.title}`,
+                    label: m.title,
                   }))}
                   size="sm"
-                  buttonClassName="py-1 px-2.5 text-[11px] font-semibold text-indigo-700 bg-white border-slate-200"
+                  className="w-full"
+                  buttonClassName="w-full h-[28px] py-0 px-2.5 text-[11px] font-medium text-[#1D202A] dark:text-slate-200 bg-white dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF]"
                 />
               </div>
             )}
 
-            <span
-              className={`px-2.5 py-1 text-[10px] font-semibold rounded-full border ${
-                isEffectiveDone
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-                  : effStatus === 'In Progress' || displayPct > 0
-                  ? 'bg-blue-50 text-blue-700 border-blue-300'
-                  : 'bg-slate-100 text-slate-500 border-slate-300'
-              }`}
-            >
-              {isEffectiveDone
-                ? 'Done'
-                : displayPct > 0
-                ? `In Progress (${displayPct}%)`
-                : effStatus}
-            </span>
-
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                markNoteAsRead(t.id, t.notes);
-                setDiscussingTask(t);
-              }}
-              className={`relative p-1.5 rounded-lg transition active:scale-95 ${
-                isUnread
-                  ? 'bg-amber-400 hover:bg-amber-500 text-amber-950 font-bold ring-2 ring-amber-300 shadow-amber-400/40 animate-pulse'
-                  : t.notes
-                  ? 'text-slate-600 hover:text-amber-600 hover:bg-amber-50'
-                  : 'text-slate-400 hover:text-slate-600 hover:bg-slate-100'
-              }`}
-              title={isUnread ? 'Có trao đổi / ghi chú mới chưa đọc!' : 'Ghi chú & Trao đổi luồng task'}
-            >
-              <MessageSquare className="w-3.5 h-3.5" />
-              {isUnread && (
-                <span className="absolute -top-1 -right-1 w-2 h-2 bg-amber-500 rounded-full border-2 border-white shadow-xs" />
+            {/* Assignee Cell */}
+            <div className="w-[144px] flex items-center gap-2 min-w-0">
+              {isMyPendingRequest ? (
+                <SahoStatusTag variant="warning" size="sm" className="truncate">
+                  Bạn xin nhận (T{t.requestedWeekNumber || selectedWeek})
+                </SahoStatusTag>
+              ) : isOtherPendingRequest ? (
+                <SahoStatusTag variant="warning" size="sm" className="truncate">
+                  @{t.assignmentRequestedBy} xin nhận
+                </SahoStatusTag>
+              ) : isUnassigned ? (
+                <span className="text-[11px] text-[#A2A6B4] italic flex items-center gap-1.5">
+                  <span className="w-5 h-5 rounded-full bg-[#F3F4F7] dark:bg-slate-800 border border-dashed border-[#C7CBD6] dark:border-slate-700 inline-flex items-center justify-center shrink-0">
+                    <UserIcon className="w-3 h-3 text-[#A2A6B4]" />
+                  </span>
+                  <span>Chưa gán</span>
+                </span>
+              ) : (
+                <div className="flex items-center gap-2 min-w-0">
+                  <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
+                  <span
+                    className={`text-[12px] font-medium truncate ${getUserRoleColorClass(assigneeUser?.role)}`}
+                    title={assigneeUser?.name ? `${assigneeUser.name} (@${t.assigneeAccount})` : t.assigneeAccount}
+                  >
+                    {t.assigneeAccount}
+                  </span>
+                </div>
               )}
-            </button>
+            </div>
 
-            {(canEditTask(t) || isUserAdminOrPM(currentUser)) && (
-              <div className="flex items-center gap-1">
-                {!isNestedSubtask && (
+            {/* Effort Cell */}
+            <div
+              data-tour={hasSub || idx === 0 ? 'subtask-metrics-cell' : undefined}
+              className="w-[56px] text-right font-mono font-semibold text-[12px] text-[#1D202A] dark:text-slate-200 tabular-nums shrink-0"
+              title={displayActual > 0 ? `Thực tế ${displayActual}h / Ước tính ${displayEst}h` : `Ước tính ${displayEst}h`}
+            >
+              {displayEst}h
+            </div>
+
+            {/* Status Pill (Figma LabelState with 6px dot) */}
+            <div className="w-[120px] flex justify-end shrink-0">
+              {isEffectiveDone ? (
+                <SahoStatusTag variant="success" showDot size="sm">
+                  Done
+                </SahoStatusTag>
+              ) : effStatus === 'In Progress' || displayPct > 0 ? (
+                <SahoStatusTag variant="info" showDot size="sm">
+                  {displayPct > 0 ? `In Progress · ${displayPct}%` : 'In Progress'}
+                </SahoStatusTag>
+              ) : (
+                <SahoStatusTag variant="neutral" showDot size="sm">
+                  {effStatus}
+                </SahoStatusTag>
+              )}
+            </div>
+
+            {/* Action Column: Transfer to Current Week / Claim + 3-Dots Action Menu */}
+            <div className="w-[132px] flex items-center justify-end gap-1.5 shrink-0">
+              {/* Quick Transfer to Current Week right beside 3-dots */}
+              {canQuickTransfer && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    confirmDialog({
+                      title: `Chuyển sang Tuần ${selectedWeek}`,
+                      message: `Bạn có muốn chuyển công việc "${t.title}" từ ${t.weekNumber ? `Tuần ${t.weekNumber}` : 'Kho Backlog'} sang Tuần ${selectedWeek} (Tuần hiện tại) để tiếp tục thực hiện không?`,
+                      confirmText: `Chuyển Tuần ${selectedWeek}`,
+                      type: 'info',
+                      onConfirm: () => {
+                        updateTask(t.id, {
+                          weekNumber: selectedWeek,
+                          year: selectedYear,
+                          requestedWeekNumber: undefined,
+                        });
+                      },
+                    });
+                  }}
+                  className="h-[26px] px-2 bg-[#E6F7FF] hover:bg-[#BAE7FF] dark:bg-sky-950/60 dark:hover:bg-sky-900/70 text-[#1890FF] dark:text-sky-300 border border-[#BAE7FF] dark:border-sky-800/70 text-[11px] font-medium rounded-[6px] transition active:scale-95 inline-flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap"
+                  title={`Chuyển đầu việc này sang Tuần ${selectedWeek} (Tuần hiện tại) để tiếp tục làm việc`}
+                >
+                  <ArrowRight className="w-3 h-3" />
+                  <span>Tuần {selectedWeek}</span>
+                </button>
+              )}
+
+              {/* Quick Request Button for Member on Unassigned Task */}
+              {!canQuickTransfer && isUnassigned && !isDone && isMember && (
+                isMyPendingRequest ? (
+                  <SahoStatusTag variant="warning" size="sm">
+                    <Clock className="w-3 h-3" />
+                    <span>Chờ duyệt</span>
+                  </SahoStatusTag>
+                ) : !isRequested ? (
                   <button
-                    data-tour="quick-add-subtask-btn"
+                    type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      setParentTaskForSubtask(t);
-                      setEditingTask(null);
-                      setTargetMilestoneId(t.milestoneId || milestoneId || '');
-                      setModalInitialRole(t.role);
-                      setIsTaskModalOpen(true);
+                      if (!currentUser?.account) return;
+                      confirmDialog({
+                        title: 'Yêu cầu nhận task',
+                        message: `Bạn có muốn gửi yêu cầu nhận task "${t.title}" để thực hiện trong Tuần ${selectedWeek} không?`,
+                        confirmText: 'Gửi yêu cầu',
+                        type: 'info',
+                        onConfirm: () => {
+                          requestTaskAssignment(t.id, currentUser.account, selectedWeek);
+                        },
+                      });
                     }}
-                    className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition"
-                    title="Thêm Subtask trực thuộc cho task này"
+                    className="h-[26px] px-2.5 bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[11px] font-medium rounded-[6px] transition active:scale-95 inline-flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap"
+                    title={`Gửi yêu cầu nhận task này cho Tuần ${selectedWeek}`}
                   >
-                    <CornerDownRight className="w-3.5 h-3.5" />
+                    <Hand className="w-3 h-3" />
+                    <span>Xin nhận</span>
                   </button>
+                ) : null
+              )}
+
+              {/* 3-Dots Action Menu Trigger (Figma Table Action Column) */}
+              <button
+                type="button"
+                onClick={(e) => handleToggleTaskActionMenu(e, t, milestoneId, isNestedSubtask)}
+                className={`relative w-7 h-7 rounded-[6px] flex items-center justify-center transition active:scale-95 cursor-pointer shrink-0 ${
+                  openActionMenu?.task.id === t.id
+                    ? 'bg-[#E6F7FF] text-[#1890FF] dark:bg-sky-950/70'
+                    : isUnread
+                    ? 'bg-amber-100 text-amber-800 hover:bg-amber-200 dark:bg-amber-950/60 dark:text-amber-300'
+                    : 'text-[#838899] hover:text-[#1D202A] hover:bg-[#F3F4F7] dark:hover:bg-slate-800'
+                }`}
+                title={isUnread ? 'Thao tác (có trao đổi mới chưa đọc)' : 'Thao tác'}
+                aria-label="Mở menu thao tác"
+              >
+                <MoreVertical className="w-4 h-4" />
+                {isUnread && (
+                  <span className="absolute top-0.5 right-0.5 w-2 h-2 bg-[#FF4D4F] rounded-full ring-2 ring-white dark:ring-slate-900" />
                 )}
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    duplicateTask(t.id);
-                  }}
-                  className="p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition"
-                  title="Nhân bản task này (Duplicate)"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setEditingTask(t);
-                    setTargetMilestoneId(t.milestoneId || milestoneId || '');
-                    setModalInitialRole(t.role);
-                    setIsTaskModalOpen(true);
-                  }}
-                  className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition"
-                  title="Sửa task"
-                >
-                  <Edit2 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleDeleteTaskFromMilestone(t);
-                  }}
-                  className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition"
-                  title="Xóa task"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* MOBILE CARD VIEW */}
+        {/* MOBILE CARD VIEW (Saho Clean Card) */}
         <div
           onClick={() => handleTaskClick(t)}
-          className={`md:hidden p-3.5 transition-all space-y-2.5 cursor-pointer ${
-            isDone ? 'bg-[#E6F7F3]/50 border-l-4 border-[#0AB185]' : 'bg-white'
+          className={`md:hidden p-3.5 transition-colors space-y-2.5 cursor-pointer ${
+            isNestedSubtask
+              ? 'pl-7 bg-[#F8FAFB]/80 dark:bg-slate-900/50 border-l-2 border-l-[#1890FF]'
+              : isDone
+              ? 'bg-[#F8FAFB]/60 dark:bg-slate-900/50 border-l-2 border-l-[#0AB185]'
+              : 'bg-white dark:bg-slate-900'
           }`}
         >
           <div className="flex items-start justify-between gap-2">
@@ -1398,7 +1420,7 @@ export const MilestonesView: React.FC = () => {
                   !milestoneId
                     ? selectedAdhocTaskIds.has(t.id)
                       ? 'bg-[#1890FF] border-[1.5px] border-[#1890FF] text-white shadow-[0_1px_2px_rgba(24,144,255,0.28)]'
-                      : 'border-[1.5px] border-[#D0D5DF] hover:border-[#1890FF] hover:bg-[#E6F7FF] text-transparent hover:text-[#40A9FF] cursor-pointer active:scale-90'
+                      : 'border-[1.5px] border-[#C7CBD6] hover:border-[#1890FF] hover:bg-[#E6F7FF] text-transparent hover:text-[#40A9FF] cursor-pointer active:scale-90'
                     : !canToggle
                     ? 'cursor-not-allowed opacity-40 ' +
                       (isDone
@@ -1406,14 +1428,14 @@ export const MilestonesView: React.FC = () => {
                         : 'border-[1.5px] border-[#E8E9EF] bg-[#F8FAFB] text-transparent')
                     : 'active:scale-90 cursor-pointer ' +
                       (isDone
-                        ? 'bg-[#0AB185] border-[1.5px] border-[#088E6A] text-white shadow-xs'
-                        : 'border-[1.5px] border-[#D0D5DF] hover:border-[#0AB185] hover:bg-[#E6F7F3] text-transparent hover:text-[#0AB185]')
+                        ? 'bg-[#0AB185] border-[1.5px] border-[#088E6A] text-white shadow-2xs'
+                        : 'border-[1.5px] border-[#C7CBD6] hover:border-[#0AB185] hover:bg-[#E6F7F3] text-transparent hover:text-[#0AB185]')
                 }`}
                 title={
                   !milestoneId
                     ? selectedAdhocTaskIds.has(t.id)
                       ? 'Bỏ chọn task này'
-                      : 'Chọn task để thực hiện xóa nhanh'
+                      : 'Chọn task để chuyển nhanh vào thùng rác'
                     : !canToggle
                     ? 'Chỉ người được giao việc, hỗ trợ hoặc Leader/Admin/PM mới có quyền đánh dấu hoàn thành'
                     : isDone
@@ -1423,64 +1445,59 @@ export const MilestonesView: React.FC = () => {
               >
                 <Check className={`w-3 h-3 ${(!milestoneId ? selectedAdhocTaskIds.has(t.id) : isDone) ? 'stroke-[3]' : 'stroke-[2]'}`} />
               </button>
-              <span className="font-mono text-[#989FB0] font-bold text-xs">
+              <span className="font-mono text-[#A2A6B4] font-medium text-xs tabular-nums">
                 #{idx + 1}
               </span>
-              <span className="text-[10px] px-2 py-0.5 rounded-[6px] border bg-[#E6F7FF] text-[#096DD9] border-[#B7E1FF] dark:bg-[#1890FF]/15 dark:text-[#69C0FF] dark:border-[#1890FF]/30 font-bold">
+              <SahoStatusTag variant="info" shape="tag" size="sm">
                 {t.role}
-              </span>
+              </SahoStatusTag>
               {(() => {
                 const linkedTicket = getLinkedTicket(t);
                 const isTicketTask = Boolean(linkedTicket || t.ticketId || (t.title && t.title.startsWith('[REQ-')));
                 if (!isTicketTask) return null;
                 return (
-                  <span
-                    className="text-[10px] px-2 py-0.5 rounded border bg-purple-100 text-purple-700 border-purple-300 font-bold inline-flex items-center gap-1"
-                    title="Ticket yêu cầu liên team"
-                  >
-                    <TicketIcon className="w-3 h-3 text-purple-600" />
-                    Ticket yêu cầu
-                  </span>
+                  <SahoStatusTag variant="purple" shape="tag" size="sm">
+                    <TicketIcon className="w-2.5 h-2.5" />
+                    <span>Ticket</span>
+                  </SahoStatusTag>
                 );
               })()}
               {t.priority === 'High' && (
-                <span className="text-[10px] px-2 py-0.5 rounded border bg-red-100 text-red-700 border-red-200 font-bold inline-flex items-center gap-1">
-                  <Flame className="w-3 h-3 text-red-500 fill-red-500" />
-                  Ưu tiên cao
-                </span>
+                <SahoStatusTag variant="danger" shape="tag" size="sm">
+                  <Flame className="w-2.5 h-2.5" />
+                  <span>Ưu tiên cao</span>
+                </SahoStatusTag>
               )}
             </div>
 
-            <span
-              className={`px-2 py-0.5 text-[10px] font-bold rounded-full border shrink-0 ${
-                isEffectiveDone
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-                  : effStatus === 'In Progress' || displayPct > 0
-                  ? 'bg-blue-50 text-blue-700 border-blue-300'
-                  : 'bg-slate-100 text-slate-500 border-slate-300'
-              }`}
-            >
-              {isEffectiveDone
-                ? 'Done'
-                : displayPct > 0
-                ? `${displayPct}%`
-                : effStatus}
-            </span>
+            {isEffectiveDone ? (
+              <SahoStatusTag variant="success" showDot size="sm" className="shrink-0">
+                Done
+              </SahoStatusTag>
+            ) : effStatus === 'In Progress' || displayPct > 0 ? (
+              <SahoStatusTag variant="info" showDot size="sm" className="shrink-0">
+                {displayPct > 0 ? `${displayPct}%` : 'In Progress'}
+              </SahoStatusTag>
+            ) : (
+              <SahoStatusTag variant="neutral" showDot size="sm" className="shrink-0">
+                {effStatus}
+              </SahoStatusTag>
+            )}
           </div>
 
-          <h4 className={`text-xs font-bold leading-snug ${isDone ? 'line-through text-slate-400' : 'text-slate-800'}`}>
+          <h4 className={`text-[13px] font-semibold leading-snug ${isDone ? 'line-through text-[#A2A6B4]' : 'text-[#1D202A] dark:text-slate-100'}`}>
             <FormattedTaskTitle title={t.title} />
           </h4>
 
           {t.description && (
-            <p className="text-[11px] text-slate-500 line-clamp-1 italic truncate">
+            <p className="text-[11px] text-[#838899] line-clamp-1 truncate">
               {t.description.replace(/[-*#\r\n]+/g, ' ').trim()}
             </p>
           )}
 
           {!milestoneId && (currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser)) && (
-            <div className="bg-slate-50 p-2 rounded-xl border border-slate-200 flex items-center justify-between gap-2" onClick={(e) => e.stopPropagation()}>
-              <span className="text-[10px] text-slate-500 font-bold">Gán vào:</span>
+            <div className="bg-[#F8FAFB] dark:bg-slate-800/60 p-2 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 flex items-center justify-between gap-2" onClick={(e) => e.stopPropagation()}>
+              <span className="text-[11px] text-[#838899] font-medium shrink-0">Gán vào:</span>
               <Dropdown
                 value=""
                 onChange={(newMsId) => {
@@ -1488,48 +1505,40 @@ export const MilestonesView: React.FC = () => {
                     updateTask(t.id, { milestoneId: newMsId });
                   }
                 }}
-                placeholder="-- Chọn Milestone --"
+                placeholder="Chọn Milestone..."
                 options={filteredMilestones.map((m) => ({
                   value: m.id,
-                  label: `🚩 ${m.title}`,
+                  label: m.title,
                 }))}
                 size="sm"
                 className="flex-1"
-                buttonClassName="py-1 px-2 text-[10px] font-semibold text-indigo-700 bg-white border-slate-200"
+                buttonClassName="py-1 px-2 text-[11px] font-medium text-[#1D202A] bg-white border-[#E8E9EF]"
               />
             </div>
           )}
 
-          <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-100 gap-2 flex-wrap">
-            <div className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap">
-              <span>👤</span>
+          <div className="flex items-center justify-between text-xs pt-2 border-t border-[#E8E9EF]/80 dark:border-slate-800 gap-2 flex-wrap">
+            <div className="text-[11px] text-[#838899] flex items-center gap-2 flex-wrap">
               {isMyPendingRequest ? (
-                <span className="text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded text-[10px] font-bold">
-                  ✋ Bạn đã xin nhận
-                </span>
+                <SahoStatusTag variant="warning" size="sm">Bạn đã xin nhận</SahoStatusTag>
               ) : isOtherPendingRequest ? (
-                <span className="text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded text-[10px] font-bold">
-                  ✋ @{t.assignmentRequestedBy} xin nhận
-                </span>
+                <SahoStatusTag variant="warning" size="sm">@{t.assignmentRequestedBy} xin nhận</SahoStatusTag>
               ) : isUnassigned ? (
-                <strong className="text-slate-400 italic font-medium">Chưa gán</strong>
-              ) : (() => {
-                const assigneeUser = usersByAccountMap.get(t.assigneeAccount?.toLowerCase() || '');
-                return (
+                <span className="text-[#A2A6B4] italic">Chưa gán</span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5">
+                  <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
                   <strong className={getUserRoleColorClass(assigneeUser?.role)}>{t.assigneeAccount}</strong>
-                );
-              })()}
-              <span className="mx-1">•</span>
-              <span>Effort: <strong className="text-indigo-600 font-mono">{t.estimatedEffort}h</strong></span>
+                </span>
+              )}
+              <span className="text-[#D0D5DF]">•</span>
+              <span className="font-mono font-semibold text-[#1D202A] dark:text-slate-200">{displayEst}h</span>
             </div>
 
-            <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-              {/* Member quick request on mobile */}
+            <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
               {isUnassigned && !isDone && isMember && (
                 isMyPendingRequest ? (
-                  <span className="px-2 py-0.5 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-md shrink-0">
-                    Chờ duyệt
-                  </span>
+                  <SahoStatusTag variant="warning" size="sm">Chờ duyệt</SahoStatusTag>
                 ) : !isRequested ? (
                   <button
                     type="button"
@@ -1546,15 +1555,15 @@ export const MilestonesView: React.FC = () => {
                         },
                       });
                     }}
-                    className="px-2.5 py-1 bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold rounded-lg shadow-2xs transition active:scale-95 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                    className="h-[26px] px-2.5 bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[11px] font-medium rounded-[6px] transition active:scale-95 inline-flex items-center gap-1 shrink-0 cursor-pointer"
                   >
-                    <span>✋ Xin nhận</span>
+                    <Hand className="w-3 h-3" />
+                    <span>Xin nhận</span>
                   </button>
                 ) : null
               )}
 
-              {/* Quick Transfer to Current Week on mobile */}
-              {!isUnassigned && !isDone && ((t.assigneeAccount && currentUser?.account && t.assigneeAccount.toLowerCase() === currentUser.account.toLowerCase()) || (t.supporterAccounts && currentUser?.account && t.supporterAccounts.some(s => s.toLowerCase() === currentUser.account.toLowerCase())) || (currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser))) && ((t.weekNumber !== undefined && t.weekNumber < selectedWeek) || !t.weekNumber) && (
+              {canQuickTransfer && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -1573,82 +1582,31 @@ export const MilestonesView: React.FC = () => {
                       },
                     });
                   }}
-                  className="px-2 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 dark:bg-indigo-950/60 dark:hover:bg-indigo-900 dark:text-indigo-300 dark:border-indigo-800 text-[10px] font-bold rounded-md shadow-2xs transition active:scale-95 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  className="h-[26px] px-2 bg-[#E6F7FF] text-[#1890FF] border border-[#BAE7FF] text-[10px] font-medium rounded-[6px] transition active:scale-95 inline-flex items-center gap-1 shrink-0 cursor-pointer"
                   title={`Chuyển sang Tuần ${selectedWeek} để tiếp tục làm việc`}
                 >
-                  <span>⏩ Tuần {selectedWeek}</span>
+                  <ArrowRight className="w-3 h-3" />
+                  <span>Tuần {selectedWeek}</span>
                 </button>
               )}
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  markNoteAsRead(t.id, t.notes);
-                  setDiscussingTask(t);
-                }}
-                className={`p-1.5 rounded-lg text-xs font-semibold transition active:scale-95 flex items-center gap-1 ${
-                  isUnread
-                    ? 'bg-amber-400 text-amber-950 font-bold ring-2 ring-amber-300'
-                    : t.notes
-                    ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                    : 'bg-slate-100 text-slate-600'
-                }`}
-              >
-                <MessageSquare className="w-3.5 h-3.5" />
-              </button>
 
-              {(canEditTask(t) || isUserAdminOrPM(currentUser)) && (
-                <>
-                  {!isNestedSubtask && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setParentTaskForSubtask(t);
-                        setEditingTask(null);
-                        setTargetMilestoneId(t.milestoneId || milestoneId || '');
-                        setModalInitialRole(t.role);
-                        setIsTaskModalOpen(true);
-                      }}
-                      className="p-1.5 bg-slate-100 text-slate-600 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg active:scale-95"
-                      title="Thêm Subtask trực thuộc cho task này"
-                    >
-                      <CornerDownRight className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      duplicateTask(t.id);
-                    }}
-                    className="p-1.5 bg-slate-100 text-slate-600 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg active:scale-95"
-                    title="Nhân bản task này (Duplicate)"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setEditingTask(t);
-                      setTargetMilestoneId(t.milestoneId || milestoneId || '');
-                      setModalInitialRole(t.role);
-                      setIsTaskModalOpen(true);
-                    }}
-                    className="p-1.5 bg-slate-100 text-slate-600 rounded-lg active:scale-95"
-                    title="Sửa task"
-                  >
-                    <Edit2 className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleDeleteTaskFromMilestone(t);
-                    }}
-                    className="p-1.5 bg-slate-100 text-slate-400 hover:text-red-500 rounded-lg active:scale-95"
-                    title="Xóa task"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </>
-              )}
+              <button
+                type="button"
+                onClick={(e) => handleToggleTaskActionMenu(e, t, milestoneId, isNestedSubtask)}
+                className={`relative w-7 h-7 rounded-[6px] flex items-center justify-center transition active:scale-95 cursor-pointer ${
+                  openActionMenu?.task.id === t.id
+                    ? 'bg-[#E6F7FF] text-[#1890FF]'
+                    : isUnread
+                    ? 'bg-amber-100 text-amber-800'
+                    : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#838899]'
+                }`}
+                title="Thao tác"
+              >
+                <MoreVertical className="w-4 h-4" />
+                {isUnread && (
+                  <span className="absolute top-0.5 right-0.5 w-2 h-2 bg-[#FF4D4F] rounded-full ring-2 ring-white" />
+                )}
+              </button>
             </div>
           </div>
         </div>
@@ -1663,251 +1621,497 @@ export const MilestonesView: React.FC = () => {
     );
   };
 
-  return (
-    <div className="space-y-6">
-      {/* Header Banner */}
-      <div className="saho-hero-card border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] p-4 sm:p-5 space-y-3.5">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 md:gap-4">
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-base sm:text-xl font-bold text-[#1D202A] dark:text-slate-100 tracking-tight">
-                <span className="sm:hidden">Quản Lý Milestones</span>
-                <span className="hidden sm:inline">Quản Lý Milestones & Break Tasks</span>
-              </h2>
-              <span className="text-xs font-medium px-2.5 py-0.5 rounded-[12px] bg-[rgba(255,169,64,0.16)] text-[#D46B08]">
-                {canCreateMilestone ? 'PO, Admin & PM (Tạo Milestone)' : 'Leader & Thành viên (Break Task)'}
-              </span>
-            </div>
-            <p className="text-xs text-[#838899] dark:text-slate-400 mt-1">
-              Quản lý các cột mốc Milestone chung dự án, bẻ task từ milestone cho thành viên hoặc quản lý các đầu việc phát sinh.
-            </p>
-          </div>
+  const milestoneSummaryStats = useMemo(() => {
+    const msIdSet = new Set(filteredMilestones.map((m) => m.id));
+    const allMsTasks = deduplicateTasksForMilestoneView(
+      tasks.filter(
+        (t) =>
+          (t.weekNumber === undefined || t.weekNumber >= 95) &&
+          Boolean(t.milestoneId && msIdSet.has(t.milestoneId)) &&
+          isTaskRoleMatch(t.role) &&
+          isTaskAssigneeMatch(t) &&
+          isTaskSearchMatch(t)
+      )
+    );
+    const doneTasks = allMsTasks.filter((t) => isTaskDoneInMilestone(t));
+    const activeTasksCount = allMsTasks.length - doneTasks.length;
+    const totalEffort = allMsTasks.reduce((sum, t) => sum + (t.estimatedEffort || 0), 0);
+    const pctDone = allMsTasks.length > 0 ? Math.round((doneTasks.length / allMsTasks.length) * 100) : 0;
 
-          <div className="flex items-center gap-2">
-            {subTab === 'MILESTONES' ? (
-              canCreateMilestone && (
+    const adhocDone = filteredAdhocTasks.filter((t) => isTaskDoneInMilestone(t));
+    const adhocActiveCount = filteredAdhocTasks.length - adhocDone.length;
+    const adhocEffort = filteredAdhocTasks.reduce((sum, t) => sum + (t.estimatedEffort || 0), 0);
+    const adhocPctDone =
+      filteredAdhocTasks.length > 0 ? Math.round((adhocDone.length / filteredAdhocTasks.length) * 100) : 0;
+
+    return {
+      milestoneCount: filteredMilestones.length,
+      totalMsTasks: allMsTasks.length,
+      activeMsTasksCount: activeTasksCount,
+      doneMsTasksCount: doneTasks.length,
+      msPctDone: pctDone,
+      msTotalEffort: totalEffort,
+      adhocTotal: filteredAdhocTasks.length,
+      adhocActiveCount,
+      adhocDoneCount: adhocDone.length,
+      adhocPctDone,
+      adhocEffort,
+    };
+  }, [filteredMilestones, filteredAdhocTasks, tasks, adminSelectedRole, assigneeFilter, searchQuery]);
+
+  return (
+    <div className="space-y-4">
+      {/* Header Banner + Saho KPI Stat Strip (matching Figma Page-Employee-Profile & WorkScheduleTable) */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5 items-stretch">
+        {/* Left Hero Card (6 cols on xl) */}
+        <div className="xl:col-span-6 saho-hero-card border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] p-4 sm:p-5 flex flex-col justify-between gap-4">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-lg sm:text-xl font-bold text-[#1D202A] dark:text-slate-100 tracking-tight">
+                  <span className="sm:hidden">Milestones</span>
+                  <span className="hidden sm:inline">Milestones & Break Tasks</span>
+                </h2>
+                <SahoStatusTag variant="info">
+                  {canCreateMilestone ? 'PO, Admin & PM' : 'Leader & Thành viên'}
+                </SahoStatusTag>
+              </div>
+              <p className="text-[13px] text-[#838899] dark:text-slate-400 mt-1">
+                Quản lý cột mốc dự án, phân rã đầu việc và theo dõi tiến độ bàn giao.
+              </p>
+            </div>
+
+            {subTab === 'MILESTONES' && canCreateMilestone && (
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   onClick={() => setIsAddMsOpen(true)}
-                  className="flex items-center gap-2 h-[34px] px-4 bg-[#1890FF] hover:bg-[#40A9FF] text-white text-xs font-medium rounded-[8px] shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition active:scale-95 shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 h-[32px] px-3.5 bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[13px] font-medium rounded-[8px] shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition active:scale-95 shrink-0 cursor-pointer"
                 >
-                  <Plus className="w-4 h-4" />
-                  Tạo Milestone Mới
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Tạo Milestone</span>
                 </button>
-              )
-            ) : (
-              <button
-                onClick={handleOpenCreateAdhocTask}
-                className="flex items-center gap-2 h-[34px] px-4 bg-[#1890FF] hover:bg-[#40A9FF] text-white text-xs font-medium rounded-[8px] shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition active:scale-95 shrink-0 cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                Tạo Task Tự Do Mới
-              </button>
+              </div>
             )}
+          </div>
+
+          {/* Saho Tab Navigation Bar */}
+          <div className="flex items-center gap-1 bg-white/85 dark:bg-slate-900/80 p-1 rounded-[8px] border border-[#E8E9EF] dark:border-slate-800 w-full sm:w-fit overflow-x-auto no-scrollbar">
+            <button
+              onClick={() => setSubTab('MILESTONES')}
+              className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 h-[30px] px-3 rounded-[6px] text-[13px] font-medium transition-all active:scale-95 whitespace-nowrap cursor-pointer ${
+                subTab === 'MILESTONES'
+                  ? 'bg-[#1890FF] text-white shadow-xs'
+                  : 'text-[#838899] dark:text-slate-300 hover:text-[#1890FF] hover:bg-[rgba(64,169,255,0.08)]'
+              }`}
+            >
+              <Flag className="w-3.5 h-3.5" />
+              <span className="sm:hidden">Milestones</span>
+              <span className="hidden sm:inline">Cột Mốc Milestone</span>
+              <span
+                className={`text-[11px] px-1.5 py-0.2 rounded-full font-semibold tabular-nums ${
+                  subTab === 'MILESTONES'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#838899]'
+                }`}
+              >
+                {filteredMilestones.length}
+              </span>
+            </button>
+            <button
+              onClick={() => setSubTab('ADHOC')}
+              className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 h-[30px] px-3 rounded-[6px] text-[13px] font-medium transition-all active:scale-95 whitespace-nowrap cursor-pointer ${
+                subTab === 'ADHOC'
+                  ? 'bg-[#1890FF] text-white shadow-xs'
+                  : 'text-[#838899] dark:text-slate-300 hover:text-[#1890FF] hover:bg-[rgba(64,169,255,0.08)]'
+              }`}
+            >
+              <Inbox className="w-3.5 h-3.5" />
+              <span className="sm:hidden">Task Tự Do</span>
+              <span className="hidden sm:inline">Task Tự Do & Phát Sinh</span>
+              <span
+                className={`text-[11px] px-1.5 py-0.2 rounded-full font-semibold tabular-nums ${
+                  subTab === 'ADHOC'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#838899]'
+                }`}
+              >
+                {filteredAdhocTasks.length}
+              </span>
+            </button>
           </div>
         </div>
 
-        {/* Navigation Sub-Tabs Switcher & Search & Role Filter */}
-        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 pt-2.5 border-t border-[#E8E9EF] dark:border-slate-800">
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-            {/* Saho Tab Underline Style */}
-            <div className="flex items-center gap-1 border-b border-[#E8E9EF] dark:border-slate-800 sm:border-b-0 sm:bg-white/85 dark:sm:bg-slate-900/80 sm:p-1 sm:rounded-[8px] sm:border sm:border-[#E8E9EF] w-full sm:w-fit">
-              <button
-                onClick={() => setSubTab('MILESTONES')}
-                className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 h-[30px] px-3 rounded-[6px] text-xs font-medium transition-all active:scale-95 cursor-pointer ${
-                  subTab === 'MILESTONES'
-                    ? 'bg-[#1890FF] text-white shadow-xs'
-                    : 'text-[#838899] hover:text-[#1890FF] hover:bg-[rgba(64,169,255,0.08)]'
-                }`}
-              >
-                <Flag className="w-3.5 h-3.5" />
-                <span className="sm:hidden">Milestones ({filteredMilestones.length})</span>
-                <span className="hidden sm:inline">Cột Mốc Milestone ({filteredMilestones.length})</span>
-              </button>
-              <button
-                onClick={() => setSubTab('ADHOC')}
-                className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 h-[30px] px-3 rounded-[6px] text-xs font-medium transition-all active:scale-95 cursor-pointer ${
-                  subTab === 'ADHOC'
-                    ? 'bg-[#1890FF] text-white shadow-xs'
-                    : 'text-[#838899] hover:text-[#1890FF] hover:bg-[rgba(64,169,255,0.08)]'
-                }`}
-              >
-                <Inbox className="w-3.5 h-3.5" />
-                <span className="sm:hidden">Task Tự Do ({filteredAdhocTasks.length})</span>
-                <span className="hidden sm:inline">Task Tự Do & Phát Sinh ({filteredAdhocTasks.length})</span>
-              </button>
-            </div>
+        {/* Right KPI Cards (4 Saho Stat Cards matching Figma Card-Analyze-EmployeeProfile) */}
+        <div className="xl:col-span-6 grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-2 2xl:grid-cols-4 gap-3">
+          {subTab === 'MILESTONES' ? (
+            <>
+              <div className="bg-[#F8FAFB] dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[8px] p-3 flex flex-col justify-between min-h-[104px]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[13px] font-medium text-[#1D202A] dark:text-slate-200 truncate">
+                    Tổng cột mốc
+                  </span>
+                  <Flag className="w-4 h-4 text-[#1890FF] shrink-0" />
+                </div>
+                <div>
+                  <p className="text-[26px] font-bold text-[#1D202A] dark:text-white leading-tight tabular-nums">
+                    {milestoneSummaryStats.milestoneCount}
+                  </p>
+                  <p className="text-[11px] text-[#A2A6B4] mt-0.5">Theo bộ lọc</p>
+                </div>
+              </div>
 
-            {/* Search Input Box (Figma 32px height) */}
-            <div className="relative w-full sm:w-64">
-              <Search className="w-4 h-4 text-[#838899] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                placeholder="Tìm kiếm task, mã task..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full h-[32px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] pl-9 pr-8 text-[13px] text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] transition font-medium"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#A2A6B4] hover:text-[#1D202A] p-0.5 cursor-pointer"
-                  title="Xóa tìm kiếm"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-          </div>
+              <div className="bg-[#F8FAFB] dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[8px] p-3 flex flex-col justify-between min-h-[104px]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[13px] font-medium text-[#1D202A] dark:text-slate-200 truncate">
+                    Đầu việc
+                  </span>
+                  <Layers className="w-4 h-4 text-[#1890FF] shrink-0" />
+                </div>
+                <div>
+                  <p className="text-[26px] font-bold text-[#1D202A] dark:text-white leading-tight tabular-nums">
+                    {milestoneSummaryStats.totalMsTasks}
+                  </p>
+                  <p className="text-[11px] text-[#1890FF] font-medium mt-0.5">
+                    {milestoneSummaryStats.activeMsTasksCount} đang mở
+                  </p>
+                </div>
+              </div>
 
-          {/* Role & Member Filter Controls */}
-          <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2.5 sm:gap-3">
-            {/* Unassigned Team Members Warning Tag */}
-            {(() => {
-              const { unassignedMembers, unassignedTasks } = getRoleUnassignedData(adminSelectedRole);
-              if (unassignedMembers.length === 0) return null;
-              const roleObj = roles.find((r) => isSpecializationMatchingRole(r.code, adminSelectedRole));
-              return (
-                <RoleUnassignedMembersTag
-                  roleCode={adminSelectedRole}
-                  roleLabel={roleObj?.name || adminSelectedRole}
-                  unassignedUsers={unassignedMembers}
-                  unassignedTasksCount={unassignedTasks.length}
-                  selectedWeek={selectedWeek}
-                  selectedYear={selectedYear}
-                  canManage={canManageRoleGroup(adminSelectedRole)}
-                  onOpenAssignModal={(targetUser) => {
-                    setAssigningMember({
-                      user: targetUser,
-                      roleCode: adminSelectedRole,
-                      roleLabel: roleObj?.name || adminSelectedRole,
-                      unassignedTasks,
-                    });
-                  }}
-                />
-              );
-            })()}
+              <div className="bg-[#F8FAFB] dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[8px] p-3 flex flex-col justify-between min-h-[104px]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[13px] font-medium text-[#1D202A] dark:text-slate-200 truncate">
+                    Hoàn thành
+                  </span>
+                  <ShieldCheck className="w-4 h-4 text-[#0AB185] shrink-0" />
+                </div>
+                <div>
+                  <p className="text-[26px] font-bold text-[#1D202A] dark:text-white leading-tight tabular-nums">
+                    {milestoneSummaryStats.doneMsTasksCount}
+                  </p>
+                  <p className="text-[11px] text-[#0AB185] font-bold mt-0.5">
+                    {milestoneSummaryStats.msPctDone}% hoàn tất
+                  </p>
+                </div>
+              </div>
 
-            {/* Member / Assignee Filter Dropdown */}
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs font-semibold text-slate-600 shrink-0 flex items-center gap-1">
-                <UserCheck className="w-3.5 h-3.5 text-indigo-500" />
-                Lọc Thành Viên:
-              </span>
-              <Dropdown
-                value={assigneeFilter}
-                onChange={setAssigneeFilter}
-                options={[
-                  { value: 'ALL', label: 'Tất cả thành viên' },
-                  { value: 'UNASSIGNED', label: 'Chưa phân công' },
-                  ...users
-                    .filter((u) => isMemberInRole(u, adminSelectedRole))
-                    .map((u) => ({
-                      value: u.account,
-                      label: u.name ? `${u.name} (@${u.account})` : `@${u.account}`,
-                    })),
-                ]}
-                size="sm"
-                buttonClassName="py-1.5 px-3 text-xs font-bold bg-white border-slate-300 text-indigo-700 shadow-2xs hover:border-indigo-400"
-              />
-            </div>
+              <div className="bg-[#F8FAFB] dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[8px] p-3 flex flex-col justify-between min-h-[104px]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[13px] font-medium text-[#1D202A] dark:text-slate-200 truncate">
+                    Tổng Effort
+                  </span>
+                  <Clock className="w-4 h-4 text-[#0AB185] shrink-0" />
+                </div>
+                <div>
+                  <p className="text-[26px] font-bold text-[#1890FF] dark:text-sky-400 leading-tight tabular-nums font-mono">
+                    {milestoneSummaryStats.msTotalEffort}h
+                  </p>
+                  <p className="text-[11px] text-[#A2A6B4] mt-0.5">Ước tính (Est)</p>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="bg-[#F8FAFB] dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[8px] p-3 flex flex-col justify-between min-h-[104px]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[13px] font-medium text-[#1D202A] dark:text-slate-200 truncate">
+                    Task tự do
+                  </span>
+                  <Inbox className="w-4 h-4 text-[#1890FF] shrink-0" />
+                </div>
+                <div>
+                  <p className="text-[26px] font-bold text-[#1D202A] dark:text-white leading-tight tabular-nums">
+                    {milestoneSummaryStats.adhocTotal}
+                  </p>
+                  <p className="text-[11px] text-[#A2A6B4] mt-0.5">Ngoài milestone</p>
+                </div>
+              </div>
 
-            {/* Role Selector Dropdown */}
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs font-semibold text-slate-600 shrink-0">
-                Lọc Role:
-              </span>
-              <Dropdown
-                value={adminSelectedRole}
-                onChange={(val) => {
-                  setAdminSelectedRole(val);
-                  setAssigneeFilter('ALL');
-                }}
-                options={roles.map((r) => ({
-                  value: r.code,
-                  label: `Role ${r.code}`,
-                }))}
-                size="sm"
-                buttonClassName="py-1.5 px-3 text-xs font-bold bg-white border-slate-300 text-indigo-700 shadow-2xs hover:border-indigo-400"
-              />
-            </div>
-          </div>
+              <div className="bg-[#F8FAFB] dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[8px] p-3 flex flex-col justify-between min-h-[104px]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[13px] font-medium text-[#1D202A] dark:text-slate-200 truncate">
+                    Đang mở
+                  </span>
+                  <Layers className="w-4 h-4 text-[#FFA940] shrink-0" />
+                </div>
+                <div>
+                  <p className="text-[26px] font-bold text-[#1D202A] dark:text-white leading-tight tabular-nums">
+                    {milestoneSummaryStats.adhocActiveCount}
+                  </p>
+                  <p className="text-[11px] text-[#1890FF] font-medium mt-0.5">Chưa hoàn thành</p>
+                </div>
+              </div>
+
+              <div className="bg-[#F8FAFB] dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[8px] p-3 flex flex-col justify-between min-h-[104px]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[13px] font-medium text-[#1D202A] dark:text-slate-200 truncate">
+                    Hoàn thành
+                  </span>
+                  <ShieldCheck className="w-4 h-4 text-[#0AB185] shrink-0" />
+                </div>
+                <div>
+                  <p className="text-[26px] font-bold text-[#1D202A] dark:text-white leading-tight tabular-nums">
+                    {milestoneSummaryStats.adhocDoneCount}
+                  </p>
+                  <p className="text-[11px] text-[#0AB185] font-bold mt-0.5">
+                    {milestoneSummaryStats.adhocPctDone}% hoàn tất
+                  </p>
+                </div>
+              </div>
+
+              <div className="bg-[#F8FAFB] dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[8px] p-3 flex flex-col justify-between min-h-[104px]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[13px] font-medium text-[#1D202A] dark:text-slate-200 truncate">
+                    Tổng Effort
+                  </span>
+                  <Clock className="w-4 h-4 text-[#0AB185] shrink-0" />
+                </div>
+                <div>
+                  <p className="text-[26px] font-bold text-[#1890FF] dark:text-sky-400 leading-tight tabular-nums font-mono">
+                    {milestoneSummaryStats.adhocEffort}h
+                  </p>
+                  <p className="text-[11px] text-[#A2A6B4] mt-0.5">Ước tính (Est)</p>
+                </div>
+              </div>
+            </>
+          )}
         </div>
       </div>
 
-      {/* Add Milestone Form */}
+      {/* Standalone Filter Toolbar (matching Figma 182571:13904 & WorkScheduleTable) */}
+      <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 flex-1 min-w-0">
+          {/* Search Input (34px height) */}
+          <div className="relative w-full sm:w-72">
+            <Search className="w-4 h-4 text-[#838899] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              placeholder="Tìm kiếm task, mã task, milestone..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full h-[34px] bg-[#F8FAFB] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] pl-9 pr-8 text-[13px] text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:bg-white dark:focus:bg-slate-900 focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] transition"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#A2A6B4] hover:text-[#1D202A] p-0.5 cursor-pointer"
+                title="Xóa tìm kiếm"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          {/* Unassigned Team Members Tag */}
+          {(() => {
+            const { unassignedMembers, unassignedTasks } = getRoleUnassignedData(adminSelectedRole);
+            if (unassignedMembers.length === 0) return null;
+            const roleObj = roles.find((r) => isSpecializationMatchingRole(r.code, adminSelectedRole));
+            return (
+              <RoleUnassignedMembersTag
+                roleCode={adminSelectedRole}
+                roleLabel={roleObj?.name || adminSelectedRole}
+                unassignedUsers={unassignedMembers}
+                unassignedTasksCount={unassignedTasks.length}
+                selectedWeek={selectedWeek}
+                selectedYear={selectedYear}
+                canManage={canManageRoleGroup(adminSelectedRole)}
+                onOpenAssignModal={(targetUser) => {
+                  setAssigningMember({
+                    user: targetUser,
+                    roleCode: adminSelectedRole,
+                    roleLabel: roleObj?.name || adminSelectedRole,
+                    unassignedTasks,
+                  });
+                }}
+              />
+            );
+          })()}
+        </div>
+
+        {/* Right Filter Dropdowns & Collapse Controls */}
+        <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2">
+          {/* Member / Assignee Filter Dropdown */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs font-medium text-[#838899] shrink-0 hidden sm:inline">
+              Thành viên:
+            </span>
+            <Dropdown
+              value={assigneeFilter}
+              onChange={setAssigneeFilter}
+              options={[
+                { value: 'ALL', label: 'Tất cả thành viên' },
+                { value: 'UNASSIGNED', label: 'Chưa phân công' },
+                ...users
+                  .filter((u) => isMemberInRole(u, adminSelectedRole))
+                  .map((u) => ({
+                    value: u.account,
+                    label: u.name ? `${u.name} (@${u.account})` : `@${u.account}`,
+                  })),
+              ]}
+              size="sm"
+              buttonClassName="h-[34px] py-0 px-3 text-xs font-medium bg-white dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF]"
+            />
+          </div>
+
+          {/* Role Selector Dropdown */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs font-medium text-[#838899] shrink-0 hidden sm:inline">
+              Role:
+            </span>
+            <Dropdown
+              value={adminSelectedRole}
+              onChange={(val) => {
+                setAdminSelectedRole(val);
+                setAssigneeFilter('ALL');
+              }}
+              options={roles.map((r) => ({
+                value: r.code,
+                label: `Role ${r.code}`,
+              }))}
+              size="sm"
+              buttonClassName="h-[34px] py-0 px-3 text-xs font-medium bg-white dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF]"
+            />
+          </div>
+
+          {/* Create Adhoc Task Button placed right beside Role filter */}
+          {subTab === 'ADHOC' && (
+            <>
+              <div className="h-5 w-px bg-[#E8E9EF] dark:bg-slate-800 hidden sm:block mx-0.5" />
+              <button
+                type="button"
+                onClick={handleOpenCreateAdhocTask}
+                className="inline-flex items-center gap-1.5 h-[34px] px-3.5 bg-[#1890FF] hover:bg-[#40A9FF] text-white text-xs font-medium rounded-[8px] shadow-[0_2px_6px_rgba(24,144,255,0.28)] transition active:scale-95 shrink-0 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Tạo Task Tự Do</span>
+              </button>
+            </>
+          )}
+
+          {/* Collapse / Expand All Controls (Milestones Tab) */}
+          {subTab === 'MILESTONES' && filteredMilestones.length > 0 && (
+            <>
+              <div className="h-5 w-px bg-[#E8E9EF] dark:bg-slate-800 hidden sm:block mx-0.5" />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleCollapseAll}
+                  className="h-[34px] px-2.5 text-xs font-medium text-[#838899] hover:text-[#1890FF] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.06)] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF]/40 rounded-[8px] transition active:scale-95 cursor-pointer inline-flex items-center gap-1"
+                  title="Thu gọn tất cả các Milestone"
+                >
+                  <ChevronUp className="w-3.5 h-3.5" />
+                  <span className="hidden xl:inline">Thu gọn</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExpandAll}
+                  className="h-[34px] px-2.5 text-xs font-medium text-[#838899] hover:text-[#1890FF] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.06)] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF]/40 rounded-[8px] transition active:scale-95 cursor-pointer inline-flex items-center gap-1"
+                  title="Mở rộng tất cả các Milestone"
+                >
+                  <ChevronDown className="w-3.5 h-3.5" />
+                  <span className="hidden xl:inline">Mở rộng</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Add Milestone Form (Saho Card) */}
       {subTab === 'MILESTONES' && isAddMsOpen && (
         <form
           onSubmit={handleCreateMilestone}
-          className="bg-white border border-amber-200/90 rounded-2xl p-5 shadow-sm space-y-4 tab-content-animate"
+          className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] p-5 shadow-xs space-y-4 tab-content-animate"
         >
-          <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2">
-            <Layers className="w-4 h-4 text-amber-500" />
-            Tạo Cột Mốc Milestone Mới (Đồng Bộ Theo Sheet)
-          </h3>
+          <div className="flex items-center justify-between border-b border-[#E8E9EF] dark:border-slate-800 pb-3">
+            <h3 className="text-sm font-bold text-[#1D202A] dark:text-slate-100 flex items-center gap-2">
+              <span className="w-7 h-7 rounded-[8px] bg-[#E6F7FF] dark:bg-sky-950/60 text-[#1890FF] flex items-center justify-center">
+                <Flag className="w-3.5 h-3.5" />
+              </span>
+              Tạo Cột Mốc Milestone Mới
+            </h3>
+            <button
+              type="button"
+              onClick={() => setIsAddMsOpen(false)}
+              className="w-7 h-7 rounded-[6px] flex items-center justify-center text-[#838899] hover:text-[#1D202A] hover:bg-[#F3F4F7] transition cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div>
-              <label className="text-xs font-semibold text-slate-700 block mb-1">Milestone (Tên cột mốc *):</label>
+              <label className="text-xs font-medium text-[#49526A] dark:text-slate-300 block mb-1">
+                Tên cột mốc <span className="text-[#FF4D4F]">*</span>
+              </label>
               <input
                 type="text"
                 placeholder="VD: 1. Foundation"
                 value={msTitle}
                 onChange={(e) => setMsTitle(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 focus:outline-none focus:border-amber-400 focus:ring-2 focus:ring-amber-100"
+                className="w-full h-[34px] bg-[#F8FAFB] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] px-3 text-xs font-semibold text-[#1D202A] dark:text-slate-100 focus:bg-white focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF]"
                 required
               />
             </div>
             <div>
-              <label className="text-xs font-semibold text-slate-700 block mb-1">Timeline (Thời gian dự kiến):</label>
+              <label className="text-xs font-medium text-[#49526A] dark:text-slate-300 block mb-1">
+                Timeline (Thời gian dự kiến)
+              </label>
               <input
                 type="text"
                 placeholder="VD: (2-3 tuần) hoặc Tuần 1-3"
                 value={msTimeline}
                 onChange={(e) => setMsTimeline(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-700 focus:outline-none focus:border-amber-400 focus:ring-2 focus:ring-amber-100"
+                className="w-full h-[34px] bg-[#F8FAFB] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] px-3 text-xs text-[#1D202A] dark:text-slate-200 focus:bg-white focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF]"
               />
             </div>
-              <DatePicker
-                label="Deadline (Hạn chót xong):"
-                value={msDeadline}
-                onChange={(dateStr) => setMsDeadline(dateStr)}
-                placeholder="Chọn hạn chót..."
-                size="md"
-              />
+            <DatePicker
+              label="Deadline (Hạn chót xong)"
+              value={msDeadline}
+              onChange={(dateStr) => setMsDeadline(dateStr)}
+              placeholder="Chọn hạn chót..."
+              size="md"
+            />
             <div>
-              <label className="text-xs font-semibold text-slate-700 block mb-1">Module Code (Mã module):</label>
+              <label className="text-xs font-medium text-[#49526A] dark:text-slate-300 block mb-1">
+                Module Code (Mã module)
+              </label>
               <input
                 type="text"
                 placeholder="VD: HR_001, SC_002, FA_005"
                 value={msModuleCode}
                 onChange={(e) => setMsModuleCode(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-mono text-slate-700 focus:outline-none focus:border-amber-400 focus:ring-2 focus:ring-amber-100"
+                className="w-full h-[34px] bg-[#F8FAFB] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] px-3 text-xs font-mono text-[#1D202A] dark:text-slate-200 focus:bg-white focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF]"
               />
             </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
-              <label className="text-xs font-semibold text-slate-700 block mb-1">Goal (Mục tiêu của Milestone):</label>
+              <label className="text-xs font-medium text-[#49526A] dark:text-slate-300 block mb-1">
+                Goal (Mục tiêu của Milestone)
+              </label>
               <textarea
                 rows={3}
                 placeholder="VD: Xây dựng nền tảng dùng chung cho toàn bộ ERP..."
                 value={msGoal}
                 onChange={(e) => setMsGoal(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-700 focus:outline-none focus:border-amber-400 focus:ring-2 focus:ring-amber-100 resize-none"
+                className="w-full bg-[#F8FAFB] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] px-3 py-2 text-xs text-[#1D202A] dark:text-slate-200 focus:bg-white focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] resize-none"
               />
             </div>
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="text-xs font-semibold text-slate-700">Deliverable (Sản phẩm bàn giao):</label>
-                <span className="text-[10px] text-slate-400 font-normal">Xuống dòng cho mỗi sản phẩm</span>
+                <label className="text-xs font-medium text-[#49526A] dark:text-slate-300">
+                  Deliverable (Sản phẩm bàn giao)
+                </label>
+                <span className="text-[11px] text-[#A2A6B4]">Xuống dòng cho mỗi sản phẩm</span>
               </div>
               <textarea
                 rows={3}
                 placeholder={`VD:\nLogin\nPhân quyền\nUpload file\nGửi email...`}
                 value={msDeliverable}
                 onChange={(e) => setMsDeliverable(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-700 focus:outline-none focus:border-amber-400 focus:ring-2 focus:ring-amber-100 resize-none"
+                className="w-full bg-[#F8FAFB] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] px-3 py-2 text-xs text-[#1D202A] dark:text-slate-200 focus:bg-white focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] resize-none"
               />
             </div>
           </div>
@@ -1916,13 +2120,13 @@ export const MilestonesView: React.FC = () => {
             <button
               type="button"
               onClick={() => setIsAddMsOpen(false)}
-              className="px-4 py-2 bg-slate-100 text-slate-600 text-xs font-semibold rounded-xl hover:bg-slate-200 transition active:scale-95 cursor-pointer"
+              className="h-[32px] px-3.5 bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 text-[#49526A] dark:text-slate-300 text-xs font-medium rounded-[8px] hover:bg-[#F3F4F7] transition active:scale-95 cursor-pointer"
             >
               Hủy
             </button>
             <button
               type="submit"
-              className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-white text-xs font-semibold rounded-xl shadow-md transition active:scale-95 cursor-pointer"
+              className="h-[32px] px-4 bg-[#1890FF] hover:bg-[#40A9FF] text-white text-xs font-medium rounded-[8px] shadow-[0_2px_6px_rgba(24,144,255,0.28)] transition active:scale-95 cursor-pointer"
             >
               Lưu Milestone
             </button>
@@ -1932,53 +2136,27 @@ export const MilestonesView: React.FC = () => {
 
       {/* TAB 1: MILESTONES LIST */}
       {subTab === 'MILESTONES' && (
-        <div className="space-y-4 tab-content-animate">
-          {filteredMilestones.length > 0 && (
-            <div className="flex items-center justify-between text-xs text-slate-500 pb-0.5 px-0.5">
-              <span className="font-semibold text-slate-700">
-                Hiển thị {filteredMilestones.length} cột mốc ({tasks.filter((t) => (t.weekNumber === undefined || t.weekNumber >= 95) && t.milestoneId && isTaskRoleMatch(t.role)).length} đầu việc)
-              </span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleCollapseAll}
-                  className="px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:text-amber-800 bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 rounded-lg transition active:scale-95 shadow-2xs cursor-pointer flex items-center gap-1"
-                  title="Thu gọn tất cả các Milestone"
-                >
-                  <ChevronUp className="w-3.5 h-3.5" />
-                  <span>Thu gọn tất cả</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleExpandAll}
-                  className="px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:text-amber-800 bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 rounded-lg transition active:scale-95 shadow-2xs cursor-pointer flex items-center gap-1"
-                  title="Mở rộng tất cả các Milestone"
-                >
-                  <ChevronDown className="w-3.5 h-3.5" />
-                  <span>Mở rộng tất cả</span>
-                </button>
-              </div>
-            </div>
-          )}
-
+        <div className="space-y-3.5 tab-content-animate">
           {filteredMilestones.length === 0 ? (
-            <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center text-slate-400 text-xs flex flex-col items-center gap-2">
-              <FolderOpen className="w-8 h-8 text-slate-300" />
-              <span className="font-semibold text-slate-600">
+            <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] p-12 text-center text-[#838899] text-xs flex flex-col items-center gap-2">
+              <div className="w-11 h-11 rounded-[12px] bg-[#F3F4F7] dark:bg-slate-800 flex items-center justify-center mb-1">
+                <FolderOpen className="w-5 h-5 text-[#A2A6B4]" />
+              </div>
+              <span className="text-[13px] font-semibold text-[#1D202A] dark:text-slate-200">
                 {searchQuery.trim()
-                  ? `Không tìm thấy cột mốc hoặc đầu việc nào phù hợp với từ khóa "${searchQuery}".`
+                  ? `Không tìm thấy cột mốc hoặc đầu việc nào phù hợp với "${searchQuery}".`
                   : 'Chưa có cột mốc Milestone nào thuộc chuyên môn / bộ lọc này.'}
               </span>
-              <span className="text-slate-400">
+              <span className="text-[#838899]">
                 {searchQuery.trim() ? (
                   <button
                     onClick={() => setSearchQuery('')}
-                    className="mt-1 text-indigo-600 hover:text-indigo-700 font-bold underline cursor-pointer"
+                    className="mt-1 text-[#1890FF] hover:text-[#40A9FF] font-semibold underline cursor-pointer"
                   >
                     Xóa từ khóa tìm kiếm
                   </button>
                 ) : currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser) ? (
-                  'Hãy bấm "Tạo Milestone Mới" để thiết lập cột mốc và break task.'
+                  'Hãy bấm "Tạo Milestone" để thiết lập cột mốc và phân rã đầu việc.'
                 ) : (
                   'Cột mốc và đầu việc của chuyên môn này sẽ xuất hiện khi Leader phân bổ.'
                 )}
@@ -2009,60 +2187,68 @@ export const MilestonesView: React.FC = () => {
               const isDoneCollapsed = searchQuery.trim() ? false : !expandedDoneSections.has(ms.id);
               const deliverableItems = parseDeliverables(ms.deliverable);
               const isDeliverableExpanded = expandedDeliverables.has(ms.id);
-              const visibleDeliverables = isDeliverableExpanded ? deliverableItems : deliverableItems.slice(0, 3);
-              const hasMoreDeliverables = deliverableItems.length > 3;
+              const visibleDeliverables = isDeliverableExpanded ? deliverableItems : deliverableItems.slice(0, 4);
+              const hasMoreDeliverables = deliverableItems.length > 4;
               const deadlineInfo = formatDeadlineBadge(ms.deadline || ms.targetDate);
+              const visibleActiveRootTasks = activeMsTasks.filter(
+                (t) => !t.subtaskParentId || !activeMsTasks.some((p) => p.id === t.subtaskParentId)
+              );
 
               return (
                 <div
                   key={ms.id}
-                  className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm"
+                  className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] overflow-hidden shadow-[0_1px_2px_rgba(29,32,42,0.03)] transition-shadow hover:shadow-[0_4px_12px_rgba(29,32,42,0.05)]"
                 >
-                  {/* Milestone Header Bar (Click to Collapse / Expand) */}
+                  {/* Milestone Header Bar (Clean Saho Surface) */}
                   <div
                     onClick={() => {
                       if (!isEditing) {
                         toggleCollapseMilestone(ms.id);
                       }
                     }}
-                    className={`bg-amber-50/70 p-3.5 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 transition-colors cursor-pointer select-none hover:bg-amber-100/60 ${
-                      isCollapsed ? '' : 'border-b border-amber-100'
+                    className={`bg-white dark:bg-slate-900 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40 p-4 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5 transition-colors cursor-pointer select-none ${
+                      isCollapsed ? '' : 'border-b border-[#E8E9EF] dark:border-slate-800'
                     }`}
                     title={isCollapsed ? 'Bấm để mở rộng danh sách task trong Milestone' : 'Bấm để thu gọn Milestone'}
                   >
-                    <div className="flex items-start gap-2.5 sm:gap-3 flex-1 min-w-0">
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <div className="w-8 h-8 rounded-xl bg-amber-100 border border-amber-300 flex items-center justify-center text-amber-700 font-bold text-sm shadow-2xs">
+                    <div className="flex items-start gap-3 flex-1 min-w-0">
+                      <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
+                        <div className="w-7 h-7 rounded-[8px] bg-[#E6F7FF] dark:bg-sky-950/60 border border-[#BAE7FF] dark:border-sky-800/60 flex items-center justify-center text-[#1890FF] font-bold text-xs tabular-nums">
                           {msOrderNumber}
                         </div>
-                        <div className="w-6 h-6 rounded-lg text-amber-700 hover:bg-amber-200/60 flex items-center justify-center transition">
+                        <div className="w-6 h-6 rounded-[6px] text-[#838899] hover:text-[#1D202A] hover:bg-[#F3F4F7] dark:hover:bg-slate-800 flex items-center justify-center transition">
                           <ChevronDown
-                            className={`w-4 h-4 transition-transform duration-300 ease-in-out ${
-                              isCollapsed ? '-rotate-90 text-amber-600' : 'rotate-0 text-amber-800'
+                            className={`w-4 h-4 transition-transform duration-200 ${
+                              isCollapsed ? '-rotate-90' : 'rotate-0'
                             }`}
                           />
                         </div>
                       </div>
+
                       <div className="flex-1 min-w-0" onClick={(e) => isEditing && e.stopPropagation()}>
                         {isEditing ? (
-                          <div className="space-y-2.5 bg-white p-3.5 rounded-xl border border-amber-300 shadow-2xs">
-                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                          <div className="space-y-2.5 bg-[#F8FAFB] dark:bg-slate-800/60 p-3.5 rounded-[10px] border border-[#E8E9EF] dark:border-slate-700">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                               <div>
-                                <label className="text-[11px] font-semibold text-slate-600 block mb-0.5">Tên cột mốc:</label>
+                                <label className="text-[11px] font-medium text-[#49526A] dark:text-slate-300 block mb-1">
+                                  Tên cột mốc:
+                                </label>
                                 <input
                                   value={editMsTitle}
                                   onChange={(e) => setEditMsTitle(e.target.value)}
                                   placeholder="Milestone (Tên cột mốc)..."
-                                  className="w-full bg-slate-50 border border-amber-300 rounded-lg px-2.5 py-1.5 text-xs font-bold text-slate-700 focus:outline-none focus:border-amber-400"
+                                  className="w-full h-[32px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] px-2.5 text-xs font-semibold text-[#1D202A] dark:text-slate-100 focus:outline-none focus:border-[#1890FF]"
                                 />
                               </div>
                               <div>
-                                <label className="text-[11px] font-semibold text-slate-600 block mb-0.5">Thời gian dự kiến:</label>
+                                <label className="text-[11px] font-medium text-[#49526A] dark:text-slate-300 block mb-1">
+                                  Thời gian dự kiến:
+                                </label>
                                 <input
                                   value={editMsTimeline}
                                   onChange={(e) => setEditMsTimeline(e.target.value)}
                                   placeholder="Timeline (VD: (2-3 tuần))..."
-                                  className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-600 focus:outline-none focus:border-amber-400"
+                                  className="w-full h-[32px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] px-2.5 text-xs text-[#1D202A] dark:text-slate-200 focus:outline-none focus:border-[#1890FF]"
                                 />
                               </div>
                               <DatePicker
@@ -2073,50 +2259,56 @@ export const MilestonesView: React.FC = () => {
                                 size="sm"
                               />
                               <div>
-                                <label className="text-[11px] font-semibold text-slate-600 block mb-0.5">Mã module:</label>
+                                <label className="text-[11px] font-medium text-[#49526A] dark:text-slate-300 block mb-1">
+                                  Mã module:
+                                </label>
                                 <input
                                   value={editMsModuleCode}
                                   onChange={(e) => setEditMsModuleCode(e.target.value)}
                                   placeholder="Module Code (VD: HR_001)..."
-                                  className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-600 focus:outline-none focus:border-amber-400"
+                                  className="w-full h-[32px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] px-2.5 text-xs font-mono text-[#1D202A] dark:text-slate-200 focus:outline-none focus:border-[#1890FF]"
                                 />
                               </div>
                             </div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                               <div>
-                                <label className="text-[11px] font-semibold text-slate-600 block mb-0.5">Mục tiêu (Goal):</label>
+                                <label className="text-[11px] font-medium text-[#49526A] dark:text-slate-300 block mb-1">
+                                  Mục tiêu (Goal):
+                                </label>
                                 <textarea
                                   rows={2}
                                   value={editMsGoal}
                                   onChange={(e) => setEditMsGoal(e.target.value)}
                                   placeholder="Goal (Mục tiêu của Milestone)..."
-                                  className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-600 focus:outline-none focus:border-amber-400 resize-none"
+                                  className="w-full bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] px-2.5 py-1.5 text-xs text-[#1D202A] dark:text-slate-200 focus:outline-none focus:border-[#1890FF] resize-none"
                                 />
                               </div>
                               <div>
-                                <div className="flex items-center justify-between mb-0.5">
-                                  <label className="text-[11px] font-semibold text-slate-600">Sản phẩm bàn giao (Deliverable):</label>
-                                  <span className="text-[10px] text-slate-400 font-normal">Xuống dòng mỗi mục</span>
+                                <div className="flex items-center justify-between mb-1">
+                                  <label className="text-[11px] font-medium text-[#49526A] dark:text-slate-300">
+                                    Sản phẩm bàn giao (Deliverable):
+                                  </label>
+                                  <span className="text-[10px] text-[#A2A6B4]">Xuống dòng mỗi mục</span>
                                 </div>
                                 <textarea
                                   rows={2}
                                   value={editMsDeliverable}
                                   onChange={(e) => setEditMsDeliverable(e.target.value)}
                                   placeholder="Deliverable (Sản phẩm bàn giao - mỗi dòng 1 mục)..."
-                                  className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-600 focus:outline-none focus:border-amber-400 resize-none"
+                                  className="w-full bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] px-2.5 py-1.5 text-xs text-[#1D202A] dark:text-slate-200 focus:outline-none focus:border-[#1890FF] resize-none"
                                 />
                               </div>
                             </div>
                             <div className="flex justify-end gap-2 pt-1">
                               <button
                                 onClick={() => setEditingMilestoneId(null)}
-                                className="px-3 py-1 bg-slate-100 text-slate-600 text-xs rounded-lg hover:bg-slate-200 transition cursor-pointer"
+                                className="h-[30px] px-3 bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 text-[#49526A] dark:text-slate-300 text-xs font-medium rounded-[8px] hover:bg-[#F3F4F7] transition cursor-pointer"
                               >
                                 Hủy
                               </button>
                               <button
                                 onClick={() => handleSaveMilestone(ms.id)}
-                                className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-white text-xs font-semibold rounded-lg shadow-2xs transition cursor-pointer"
+                                className="h-[30px] px-3.5 bg-[#1890FF] hover:bg-[#40A9FF] text-white text-xs font-medium rounded-[8px] transition cursor-pointer"
                               >
                                 Lưu thay đổi
                               </button>
@@ -2125,79 +2317,89 @@ export const MilestonesView: React.FC = () => {
                         ) : (
                           <div className="space-y-1.5 min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <h3 className="text-base font-bold text-slate-800 tracking-tight">
+                              <h3 className="text-[15px] font-bold text-[#1D202A] dark:text-slate-100 tracking-tight">
                                 {displayTitle}
                               </h3>
                               {ms.timeline && (
-                                <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-100/90 text-amber-800 border border-amber-300 font-bold flex items-center gap-1">
-                                  ⏱️ {ms.timeline}
+                                <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-[6px] bg-[#F3F4F7] dark:bg-slate-800 text-[#49526A] dark:text-slate-300">
+                                  <Clock className="w-3 h-3 text-[#838899]" />
+                                  <span>{ms.timeline}</span>
                                 </span>
                               )}
                               {deadlineInfo && (
-                                <span
-                                  className={`text-[11px] px-2 py-0.5 rounded-full font-bold flex items-center gap-1 border shadow-2xs ${
+                                <SahoStatusTag
+                                  variant={
                                     deadlineInfo.isOverdue
-                                      ? 'bg-rose-50 text-rose-700 border-rose-300'
+                                      ? 'danger'
                                       : deadlineInfo.isUrgent
-                                      ? 'bg-amber-50 text-amber-800 border-amber-300'
-                                      : 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                                  }`}
-                                  title={deadlineInfo.isOverdue ? 'Milestone đã quá hạn' : 'Hạn chót hoàn thành'}
+                                      ? 'warning'
+                                      : 'info'
+                                  }
+                                  size="sm"
+                                  shape="pill"
                                 >
                                   <Calendar className="w-3 h-3 shrink-0" />
                                   <span>{deadlineInfo.text}</span>
-                                </span>
+                                </SahoStatusTag>
                               )}
                               {ms.moduleCode && (
-                                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-300 font-mono font-medium">
-                                  📦 {ms.moduleCode}
+                                <span className="inline-flex items-center gap-1 text-[11px] font-mono font-medium px-2 py-0.5 rounded-[6px] bg-[#F8FAFB] dark:bg-slate-800/80 text-[#49526A] dark:text-slate-300 border border-[#E8E9EF] dark:border-slate-700">
+                                  <Package className="w-3 h-3 text-[#838899]" />
+                                  <span>{ms.moduleCode}</span>
                                 </span>
                               )}
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-white text-slate-500 border border-slate-200 font-medium">
-                                {msTasksAll.length} đầu việc
+                              <span className="text-[11px] font-medium text-[#838899]">
+                                • {msTasksAll.length} đầu việc
                               </span>
                               {isCollapsed && (
-                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 font-bold">
+                                <SahoStatusTag variant="neutral" size="sm">
                                   Đã thu gọn
-                                </span>
+                                </SahoStatusTag>
                               )}
                             </div>
 
                             {/* Goal */}
                             {(ms.goal || ms.description) && (
-                              <p className="text-xs text-slate-600 font-medium leading-relaxed">
-                                🎯 <strong className="text-slate-700">Goal:</strong> {ms.goal || ms.description}
+                              <p className="text-xs text-[#838899] dark:text-slate-400 flex items-start gap-1.5 leading-relaxed">
+                                <Target className="w-3.5 h-3.5 text-[#1890FF] shrink-0 mt-0.5" />
+                                <span>
+                                  <span className="font-semibold text-[#49526A] dark:text-slate-300">Goal:</span>{' '}
+                                  {ms.goal || ms.description}
+                                </span>
                               </p>
                             )}
 
-                            {/* Deliverables parsed as clean chips */}
+                            {/* Deliverables as subtle Saho chips */}
                             {deliverableItems.length > 0 ? (
                               <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-900 bg-emerald-100/90 border border-emerald-300 px-2 py-0.5 rounded-md shrink-0">
-                                  🚀 Deliverable:
+                                <span className="text-[11px] font-medium text-[#838899] mr-0.5">
+                                  Deliverable:
                                 </span>
                                 {visibleDeliverables.map((item, idx) => (
                                   <span
                                     key={idx}
-                                    className="inline-flex items-center text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200/90 px-2 py-0.5 rounded-md shadow-2xs"
+                                    className="inline-flex items-center gap-1.5 text-[11px] font-medium bg-[#F8FAFB] dark:bg-slate-800/80 text-[#1D202A] dark:text-slate-200 border border-[#E8E9EF] dark:border-slate-700 px-2 py-0.5 rounded-[6px]"
                                   >
-                                    {item}
+                                    <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185] shrink-0" />
+                                    <span>{item}</span>
                                   </span>
                                 ))}
                                 {hasMoreDeliverables && (
                                   <button
                                     type="button"
                                     onClick={(e) => toggleExpandDeliverable(ms.id, e)}
-                                    className="inline-flex items-center gap-0.5 text-[10px] font-bold text-emerald-700 hover:text-emerald-900 bg-white hover:bg-emerald-50 border border-emerald-300 px-1.5 py-0.5 rounded-md transition active:scale-95 shadow-2xs cursor-pointer"
+                                    className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[#1890FF] hover:text-[#40A9FF] bg-[#E6F7FF]/70 dark:bg-sky-950/50 hover:bg-[#E6F7FF] px-2 py-0.5 rounded-[6px] transition active:scale-95 cursor-pointer"
                                     title={isDeliverableExpanded ? 'Thu gọn bớt danh sách sản phẩm bàn giao' : 'Xem toàn bộ sản phẩm bàn giao'}
                                   >
-                                    {isDeliverableExpanded ? 'Thu gọn' : `+${deliverableItems.length - 3} mục khác`}
+                                    {isDeliverableExpanded ? 'Thu gọn' : `+${deliverableItems.length - 4} mục khác`}
                                   </button>
                                 )}
                               </div>
                             ) : ms.deliverable ? (
-                              <p className="text-xs text-emerald-800 font-medium bg-emerald-50/70 px-2.5 py-1 rounded-lg border border-emerald-200/80 inline-block">
-                                🚀 <strong className="text-emerald-900">Deliverable:</strong> {ms.deliverable}
+                              <p className="text-xs text-[#49526A] dark:text-slate-300 flex items-center gap-1.5">
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185] shrink-0" />
+                                <span className="font-medium text-[#838899]">Deliverable:</span>
+                                <span>{ms.deliverable}</span>
                               </p>
                             ) : null}
                           </div>
@@ -2205,14 +2407,37 @@ export const MilestonesView: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-3 text-xs shrink-0" onClick={(e) => e.stopPropagation()}>
-                      <div className="text-right">
-                        <span className="text-slate-400 block text-[10px]">Tiến độ Milestone</span>
-                        <span className="font-bold text-emerald-600">{progress}% hoàn thành</span>
-                      </div>
-                      <div className="text-right">
-                        <span className="text-slate-400 block text-[10px]">Tổng Effort</span>
-                        <span className="font-bold text-indigo-600 font-mono">{totalHours}h</span>
+                    {/* Right Metrics + Actions Cluster */}
+                    <div className="flex items-center justify-between lg:justify-end gap-4 text-xs shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-[#E8E9EF] dark:border-slate-800" onClick={(e) => e.stopPropagation()}>
+                      <div className="flex items-center gap-4">
+                        {/* Progress bar (Figma SahoProgressLine) */}
+                        <div className="w-28 sm:w-32">
+                          <div className="flex items-center justify-between text-[11px] mb-1">
+                            <span className="text-[#838899]">Tiến độ</span>
+                            <span
+                              className={`font-semibold tabular-nums ${
+                                progress >= 100
+                                  ? 'text-[#0AB185]'
+                                  : progress > 0
+                                  ? 'text-[#1890FF]'
+                                  : 'text-[#838899]'
+                              }`}
+                            >
+                              {progress}%
+                            </span>
+                          </div>
+                          <SahoProgressLine value={progress} showLabel={false} size="sm" />
+                        </div>
+
+                        <div className="h-7 w-px bg-[#E8E9EF] dark:bg-slate-800 hidden sm:block" />
+
+                        {/* Effort summary */}
+                        <div className="text-right min-w-[52px]">
+                          <span className="text-[#838899] block text-[10px]">Effort</span>
+                          <span className="font-bold text-[13px] text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                            {totalHours}h
+                          </span>
+                        </div>
                       </div>
 
                       {!isEditing && (
@@ -2221,7 +2446,7 @@ export const MilestonesView: React.FC = () => {
                             <>
                               <button
                                 onClick={() => handleStartEditMilestone(ms)}
-                                className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-100 rounded-lg transition cursor-pointer"
+                                className="w-8 h-8 rounded-[8px] flex items-center justify-center text-[#838899] hover:text-[#1890FF] hover:bg-[rgba(24,144,255,0.08)] transition cursor-pointer"
                                 title="Sửa milestone"
                               >
                                 <Edit2 className="w-3.5 h-3.5" />
@@ -2236,7 +2461,7 @@ export const MilestonesView: React.FC = () => {
                                     onConfirm: () => deleteMilestone(ms.id),
                                   });
                                 }}
-                                className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition cursor-pointer"
+                                className="w-8 h-8 rounded-[8px] flex items-center justify-center text-[#838899] hover:text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.08)] transition cursor-pointer"
                                 title="Xóa milestone"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
@@ -2245,11 +2470,11 @@ export const MilestonesView: React.FC = () => {
                           )}
                           <button
                             onClick={() => handleOpenBreakTaskForMilestone(ms.id, ms.role)}
-                            className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-semibold transition flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer text-xs"
+                            className="h-[32px] px-3 bg-[#1890FF] hover:bg-[#40A9FF] text-white rounded-[8px] font-medium transition inline-flex items-center gap-1.5 shadow-[0_1px_4px_rgba(24,144,255,0.28)] active:scale-95 cursor-pointer text-xs whitespace-nowrap"
                             title={`Tạo và break task trực tiếp vào ${ms.title}`}
                           >
                             <Plus className="w-3.5 h-3.5" />
-                            Break Task
+                            <span>Break Task</span>
                           </button>
                         </div>
                       )}
@@ -2263,54 +2488,64 @@ export const MilestonesView: React.FC = () => {
                     }`}
                   >
                     <div className="accordion-content">
-                      <div className="divide-y divide-slate-100">
+                      {/* Slim Table Column Header (Desktop) */}
+                      {visibleActiveRootTasks.length > 0 && (
+                        <div className="hidden md:flex items-center justify-between gap-4 px-4 h-8 bg-[#F8FAFB] dark:bg-slate-800/50 border-b border-[#E8E9EF] dark:border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-[#838899]">
+                          <span>Đầu việc ({activeMsTasks.length})</span>
+                          <div className="flex items-center gap-3 shrink-0">
+                            <span className="w-[144px]">Phụ trách</span>
+                            <span className="w-[56px] text-right">Effort</span>
+                            <span className="w-[120px] text-right">Trạng thái</span>
+                            <span className="w-[132px] text-right">Thao tác</span>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="divide-y divide-[#E8E9EF]/80 dark:divide-slate-800">
                         {msTasksAll.length === 0 ? (
-                          <div className="py-8 text-center text-slate-400 text-xs">
+                          <div className="py-8 text-center text-[#A2A6B4] text-xs">
                             Chưa có đầu việc nào được break trong cột mốc này cho bộ lọc hiện tại.
                           </div>
                         ) : activeMsTasks.length === 0 && doneMsTasks.length > 0 ? (
-                          <div className="py-6 text-center text-emerald-600 font-semibold text-xs bg-emerald-50/30">
-                            🎉 Tất cả các đầu việc trong cột mốc này đã hoàn thành! (xem ở phần bên dưới)
+                          <div className="py-5 text-center text-[#0AB185] font-medium text-xs bg-[rgba(10,177,133,0.04)] flex items-center justify-center gap-1.5">
+                            <CheckCircle2 className="w-4 h-4" />
+                            <span>Tất cả các đầu việc trong cột mốc này đã hoàn thành</span>
                           </div>
                         ) : (
-                          activeMsTasks
-                            .filter((t) => !t.subtaskParentId || !activeMsTasks.some((p) => p.id === t.subtaskParentId))
-                            .map((t, idx) => renderTaskRow(t, idx, false, ms.id))
+                          visibleActiveRootTasks.map((t, idx) => renderTaskRow(t, idx, false, ms.id))
                         )}
                       </div>
 
-                      {/* Separate Collapsable Done Tasks Card */}
+                      {/* Sleek Integrated Completed Tasks Footer Accordion */}
                       {doneMsTasks.length > 0 && (
-                        <div className="m-3 border border-emerald-200 bg-emerald-50/40 rounded-xl overflow-hidden shadow-2xs">
-                          {/* Card Toggle Header */}
+                        <div className="border-t border-[#E8E9EF] dark:border-slate-800 bg-[#F8FAFB] dark:bg-slate-800/40">
                           <div
                             onClick={() => toggleExpandDoneSection(ms.id)}
-                            className="bg-emerald-100/70 hover:bg-emerald-200/70 p-3 flex items-center justify-between cursor-pointer select-none transition"
+                            className="px-4 py-2.5 flex items-center justify-between cursor-pointer select-none hover:bg-[#F3F4F7] dark:hover:bg-slate-800/70 transition-colors"
                             title={isDoneCollapsed ? 'Bấm để mở rộng các công việc đã hoàn thành' : 'Bấm để thu gọn'}
                           >
                             <div className="flex items-center gap-2">
-                              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                              <span className="text-xs font-bold text-emerald-900">
-                                Các công việc đã hoàn thành ({doneMsTasks.length})
+                              <CheckCircle2 className="w-4 h-4 text-[#0AB185] shrink-0" />
+                              <span className="text-xs font-semibold text-[#1D202A] dark:text-slate-200">
+                                Đã hoàn thành ({doneMsTasks.length})
                               </span>
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-200 text-emerald-800 font-bold">
+                              <SahoStatusTag variant="success" size="sm">
                                 {doneMsTasks.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0)}h effort
-                              </span>
+                              </SahoStatusTag>
                             </div>
 
-                            <div className="flex items-center gap-1.5 text-xs text-emerald-800 font-bold">
+                            <div className="flex items-center gap-1 text-xs font-medium text-[#838899] hover:text-[#1D202A]">
                               <span>{isDoneCollapsed ? 'Mở rộng' : 'Thu gọn'}</span>
                               <ChevronDown
                                 className={`w-4 h-4 transition-transform duration-200 ${
-                                  isDoneCollapsed ? '-rotate-90 text-emerald-600' : 'rotate-0 text-emerald-800'
+                                  isDoneCollapsed ? '-rotate-90' : 'rotate-0'
                                 }`}
                               />
                             </div>
                           </div>
 
-                          {/* Card Tasks Content */}
                           {!isDoneCollapsed && (
-                            <div className="divide-y divide-emerald-100/80 bg-white/80">
+                            <div className="divide-y divide-[#E8E9EF]/70 dark:divide-slate-800 bg-white dark:bg-slate-900 border-t border-[#E8E9EF] dark:border-slate-800">
                               {doneMsTasks
                                 .filter((t) => !t.subtaskParentId || !doneMsTasks.some((p) => p.id === t.subtaskParentId))
                                 .map((t, idx) => renderTaskRow(t, idx, true, ms.id))}
@@ -2332,53 +2567,83 @@ export const MilestonesView: React.FC = () => {
         const adhocActiveTasks = sortActiveTasks(filteredAdhocTasks.filter((t) => !isTaskDoneInMilestone(t)));
         const adhocDoneTasks = filteredAdhocTasks.filter((t) => isTaskDoneInMilestone(t));
         const isAdhocDoneCollapsed = searchQuery.trim() ? false : !expandedDoneSections.has('adhoc');
+        const adhocProgress =
+          filteredAdhocTasks.length > 0
+            ? Math.round((adhocDoneTasks.length / filteredAdhocTasks.length) * 100)
+            : 0;
+        const adhocTotalEffort = filteredAdhocTasks.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0);
+        const visibleAdhocActiveRoot = adhocActiveTasks.filter(
+          (t) => !t.subtaskParentId || !adhocActiveTasks.some((p) => p.id === t.subtaskParentId)
+        );
 
         return (
-          <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] overflow-hidden shadow-xs tab-content-animate">
-            {/* Adhoc Section Header (Click to Collapse / Expand) */}
+          <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] overflow-hidden shadow-[0_1px_2px_rgba(29,32,42,0.03)] tab-content-animate">
+            {/* Adhoc Section Header (Unified with Milestone Cards) */}
             <div
               onClick={() => setIsAdhocCollapsed(!isAdhocCollapsed)}
-              className={`bg-[rgba(24,144,255,0.06)] dark:bg-sky-950/30 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 transition-colors cursor-pointer select-none hover:bg-[rgba(24,144,255,0.10)] ${
+              className={`bg-white dark:bg-slate-900 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40 p-4 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5 transition-colors cursor-pointer select-none ${
                 isAdhocCollapsed ? '' : 'border-b border-[#E8E9EF] dark:border-slate-800'
               }`}
               title={isAdhocCollapsed ? 'Bấm để mở rộng' : 'Bấm để thu gọn'}
             >
               <div className="flex items-start gap-3">
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <div className="w-8 h-8 rounded-[8px] bg-[rgba(24,144,255,0.16)] flex items-center justify-center text-[#1890FF] font-bold">
+                <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
+                  <div className="w-7 h-7 rounded-[8px] bg-[#E6F7FF] dark:bg-sky-950/60 border border-[#BAE7FF] dark:border-sky-800/60 flex items-center justify-center text-[#1890FF]">
                     <Inbox className="w-4 h-4" />
                   </div>
-                  <div className="w-6 h-6 rounded-[6px] text-[#1890FF] hover:bg-[rgba(24,144,255,0.14)] flex items-center justify-center transition">
+                  <div className="w-6 h-6 rounded-[6px] text-[#838899] hover:text-[#1D202A] hover:bg-[#F3F4F7] dark:hover:bg-slate-800 flex items-center justify-center transition">
                     <ChevronDown
-                      className={`w-4 h-4 transition-transform duration-300 ease-in-out ${
-                        isAdhocCollapsed ? '-rotate-90 text-[#40A9FF]' : 'rotate-0 text-[#1890FF]'
+                      className={`w-4 h-4 transition-transform duration-200 ${
+                        isAdhocCollapsed ? '-rotate-90' : 'rotate-0'
                       }`}
                     />
                   </div>
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-[#1D202A] dark:text-slate-100 flex items-center gap-2">
-                    Task Tự Do & Phát Sinh (Ngoài Milestone)
-                    <span className="text-[11px] px-2.5 py-0.5 rounded-[12px] bg-white dark:bg-slate-800 text-[#1890FF] border border-[#E8E9EF] dark:border-slate-700 font-semibold">
-                      {filteredAdhocTasks.length} đầu việc
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-[15px] font-bold text-[#1D202A] dark:text-slate-100 tracking-tight">
+                      Task Tự Do & Phát Sinh (Ngoài Milestone)
+                    </h3>
+                    <span className="text-[11px] font-medium text-[#838899]">
+                      • {filteredAdhocTasks.length} đầu việc
                     </span>
                     {isAdhocCollapsed && (
-                      <span className="text-[11px] px-2 py-0.5 rounded-[12px] bg-[rgba(24,144,255,0.14)] text-[#1890FF] font-semibold">
+                      <SahoStatusTag variant="neutral" size="sm">
                         Đã thu gọn
-                      </span>
+                      </SahoStatusTag>
                     )}
-                  </h3>
+                  </div>
                   <p className="text-xs text-[#838899] mt-0.5">
-                    Các task phát sinh độc lập, chưa gắn vào cột mốc cụ thể nào. Leader có thể gán nhanh vào Milestone bất kỳ hoặc quản lý/xoá tại đây.
+                    Các task phát sinh độc lập, chưa gắn vào cột mốc cụ thể. Leader có thể gán nhanh vào Milestone bất kỳ tại đây.
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-3 text-xs shrink-0" onClick={(e) => e.stopPropagation()}>
-                <div className="text-right">
-                  <span className="text-[#A2A6B4] block text-[10px]">Tổng Effort</span>
-                  <span className="font-bold text-[#1890FF] font-mono">
-                    {filteredAdhocTasks.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0)}h
+              <div className="flex items-center justify-between lg:justify-end gap-4 text-xs shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-[#E8E9EF] dark:border-slate-800" onClick={(e) => e.stopPropagation()}>
+                <div className="w-28 sm:w-32">
+                  <div className="flex items-center justify-between text-[11px] mb-1">
+                    <span className="text-[#838899]">Tiến độ</span>
+                    <span
+                      className={`font-semibold tabular-nums ${
+                        adhocProgress >= 100
+                          ? 'text-[#0AB185]'
+                          : adhocProgress > 0
+                          ? 'text-[#1890FF]'
+                          : 'text-[#838899]'
+                      }`}
+                    >
+                      {adhocProgress}%
+                    </span>
+                  </div>
+                  <SahoProgressLine value={adhocProgress} showLabel={false} size="sm" />
+                </div>
+
+                <div className="h-7 w-px bg-[#E8E9EF] dark:bg-slate-800 hidden sm:block" />
+
+                <div className="text-right min-w-[52px]">
+                  <span className="text-[#838899] block text-[10px]">Effort</span>
+                  <span className="font-bold text-[13px] text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                    {adhocTotalEffort}h
                   </span>
                 </div>
               </div>
@@ -2394,7 +2659,7 @@ export const MilestonesView: React.FC = () => {
                 {/* Quick Bulk Delete Toolbar */}
                 {filteredAdhocTasks.length > 0 && (
                   <div className="px-4 py-2.5 bg-[#F8FAFB] dark:bg-slate-800/50 border-b border-[#E8E9EF] dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2.5">
                       {(() => {
                         const isAllSelected =
                           filteredAdhocTasks.length > 0 &&
@@ -2409,9 +2674,9 @@ export const MilestonesView: React.FC = () => {
                         );
                       })()}
                       {selectedAdhocTaskIds.size > 0 && (
-                        <span className="text-xs font-semibold text-[#1890FF] bg-[rgba(24,144,255,0.12)] px-2.5 py-0.5 rounded-[12px]">
+                        <SahoStatusTag variant="info" size="sm">
                           Đã chọn {selectedAdhocTaskIds.size}
-                        </span>
+                        </SahoStatusTag>
                       )}
                     </div>
 
@@ -2420,81 +2685,96 @@ export const MilestonesView: React.FC = () => {
                         <button
                           type="button"
                           onClick={handleDeleteSelectedAdhoc}
-                          className="flex items-center gap-1.5 h-[30px] px-3 bg-[#FF4D4F] hover:bg-[#ff7875] text-white rounded-[8px] font-medium text-xs transition active:scale-95 cursor-pointer"
+                          className="inline-flex items-center gap-1.5 h-[30px] px-3 bg-[#FF4D4F] hover:bg-[#ff7875] text-white rounded-[8px] font-medium text-xs transition active:scale-95 cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                          Xóa {selectedAdhocTaskIds.size} task đã chọn
+                          Chuyển vào thùng rác ({selectedAdhocTaskIds.size})
                         </button>
                       )}
                     </div>
                   </div>
                 )}
 
-                <div className="divide-y divide-slate-100">
+                {/* Slim Table Column Header (Desktop) for Adhoc */}
+                {visibleAdhocActiveRoot.length > 0 && (
+                  <div className="hidden md:flex items-center justify-between gap-4 px-4 h-8 bg-[#F8FAFB]/60 dark:bg-slate-800/40 border-b border-[#E8E9EF] dark:border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-[#838899]">
+                    <span>Đầu việc ({adhocActiveTasks.length})</span>
+                    <div className="flex items-center gap-3 shrink-0">
+                      {(currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser)) && (
+                        <span className="w-[168px]">Gán Milestone</span>
+                      )}
+                      <span className="w-[144px]">Phụ trách</span>
+                      <span className="w-[56px] text-right">Effort</span>
+                      <span className="w-[120px] text-right">Trạng thái</span>
+                      <span className="w-[132px] text-right">Thao tác</span>
+                    </div>
+                  </div>
+                )}
+
+                <div className="divide-y divide-[#E8E9EF]/80 dark:divide-slate-800">
                   {filteredAdhocTasks.length === 0 ? (
-                    <div className="py-12 text-center text-slate-400 text-xs flex flex-col items-center justify-center gap-2">
-                      <FolderOpen className="w-8 h-8 text-slate-300" />
-                      <span className="font-medium text-slate-600">
+                    <div className="py-12 text-center text-[#838899] text-xs flex flex-col items-center justify-center gap-2">
+                      <div className="w-11 h-11 rounded-[12px] bg-[#F3F4F7] dark:bg-slate-800 flex items-center justify-center mb-1">
+                        <FolderOpen className="w-5 h-5 text-[#A2A6B4]" />
+                      </div>
+                      <span className="text-[13px] font-semibold text-[#1D202A] dark:text-slate-200">
                         {searchQuery.trim()
-                          ? `Không tìm thấy task tự do nào phù hợp với từ khóa "${searchQuery}".`
+                          ? `Không tìm thấy task tự do nào phù hợp với "${searchQuery}".`
                           : 'Hiện không có task phát sinh ngoài milestone nào phù hợp.'}
                       </span>
-                      <span className="text-slate-400">
+                      <span className="text-[#838899]">
                         {searchQuery.trim() ? (
                           <button
                             onClick={() => setSearchQuery('')}
-                            className="mt-1 text-indigo-600 hover:text-indigo-700 font-bold underline cursor-pointer"
+                            className="mt-1 text-[#1890FF] hover:text-[#40A9FF] font-semibold underline cursor-pointer"
                           >
                             Xóa từ khóa tìm kiếm
                           </button>
                         ) : (
-                          'Tất cả các đầu việc hiện tại đều đã được gán vào các Cột Mốc Milestone hoặc thuộc bộ lọc khác.'
+                          'Tất cả các đầu việc hiện tại đều đã được gán vào Cột Mốc Milestone hoặc thuộc bộ lọc khác.'
                         )}
                       </span>
                     </div>
                   ) : adhocActiveTasks.length === 0 && adhocDoneTasks.length > 0 ? (
-                    <div className="py-6 text-center text-emerald-600 font-semibold text-xs bg-emerald-50/30">
-                      🎉 Tất cả các task tự do & phát sinh đã hoàn thành! (xem ở phần bên dưới)
+                    <div className="py-5 text-center text-[#0AB185] font-medium text-xs bg-[rgba(10,177,133,0.04)] flex items-center justify-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>Tất cả các task tự do & phát sinh đã hoàn thành</span>
                     </div>
                   ) : (
-                    adhocActiveTasks
-                      .filter((t) => !t.subtaskParentId || !adhocActiveTasks.some((p) => p.id === t.subtaskParentId))
-                      .map((t, idx) => renderTaskRow(t, idx, false))
+                    visibleAdhocActiveRoot.map((t, idx) => renderTaskRow(t, idx, false))
                   )}
                 </div>
 
-                {/* Separate Collapsable Done Tasks Card */}
+                {/* Sleek Integrated Completed Tasks Footer Accordion */}
                 {adhocDoneTasks.length > 0 && (
-                  <div className="m-3 border border-emerald-200 bg-emerald-50/40 rounded-xl overflow-hidden shadow-2xs">
-                    {/* Card Toggle Header */}
+                  <div className="border-t border-[#E8E9EF] dark:border-slate-800 bg-[#F8FAFB] dark:bg-slate-800/40">
                     <div
                       onClick={() => toggleExpandDoneSection('adhoc')}
-                      className="bg-emerald-100/70 hover:bg-emerald-200/70 p-3 flex items-center justify-between cursor-pointer select-none transition"
+                      className="px-4 py-2.5 flex items-center justify-between cursor-pointer select-none hover:bg-[#F3F4F7] dark:hover:bg-slate-800/70 transition-colors"
                       title={isAdhocDoneCollapsed ? 'Bấm để mở rộng các công việc đã hoàn thành' : 'Bấm để thu gọn'}
                     >
                       <div className="flex items-center gap-2">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                        <span className="text-xs font-bold text-emerald-900">
-                          Các công việc đã hoàn thành ({adhocDoneTasks.length})
+                        <CheckCircle2 className="w-4 h-4 text-[#0AB185] shrink-0" />
+                        <span className="text-xs font-semibold text-[#1D202A] dark:text-slate-200">
+                          Đã hoàn thành ({adhocDoneTasks.length})
                         </span>
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-200 text-emerald-800 font-bold">
+                        <SahoStatusTag variant="success" size="sm">
                           {adhocDoneTasks.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0)}h effort
-                        </span>
+                        </SahoStatusTag>
                       </div>
 
-                      <div className="flex items-center gap-1.5 text-xs text-emerald-800 font-bold">
+                      <div className="flex items-center gap-1 text-xs font-medium text-[#838899] hover:text-[#1D202A]">
                         <span>{isAdhocDoneCollapsed ? 'Mở rộng' : 'Thu gọn'}</span>
                         <ChevronDown
                           className={`w-4 h-4 transition-transform duration-200 ${
-                            isAdhocDoneCollapsed ? '-rotate-90 text-emerald-600' : 'rotate-0 text-emerald-800'
+                            isAdhocDoneCollapsed ? '-rotate-90' : 'rotate-0'
                           }`}
                         />
                       </div>
                     </div>
 
-                    {/* Card Tasks Content */}
                     {!isAdhocDoneCollapsed && (
-                      <div className="divide-y divide-emerald-100/80 bg-white/80">
+                      <div className="divide-y divide-[#E8E9EF]/70 dark:divide-slate-800 bg-white dark:bg-slate-900 border-t border-[#E8E9EF] dark:border-slate-800">
                         {adhocDoneTasks
                           .filter((t) => !t.subtaskParentId || !adhocDoneTasks.some((p) => p.id === t.subtaskParentId))
                           .map((t, idx) => renderTaskRow(t, idx, true))}
@@ -2507,6 +2787,113 @@ export const MilestonesView: React.FC = () => {
           </div>
         );
       })()}
+
+      {/* Floating 3-Dots Task Action Menu (Portal) */}
+      {openActionMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const { task: menuTask, milestoneId: menuMsId, isNestedSubtask: menuIsSub, top, left } = openActionMenu;
+            const menuUnread = hasUnreadNote(menuTask);
+            const menuCanEdit = canEditTask(menuTask) || isUserAdminOrPM(currentUser);
+
+            return (
+              <div
+                ref={actionMenuRef}
+                style={{ top, left }}
+                onClick={(e) => e.stopPropagation()}
+                className="fixed z-[9999] w-52 bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[10px] shadow-[0_8px_24px_rgba(29,32,42,0.12)] py-1.5 text-xs select-none"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    markNoteAsRead(menuTask.id, menuTask.notes);
+                    setDiscussingTask(menuTask);
+                    setOpenActionMenu(null);
+                  }}
+                  className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-[#1D202A] dark:text-slate-200 hover:bg-[#F8FAFB] dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <MessageSquare className={`w-3.5 h-3.5 ${menuUnread ? 'text-amber-500' : menuTask.notes ? 'text-[#1890FF]' : 'text-[#838899]'}`} />
+                    <span className="font-medium">Ghi chú & Trao đổi</span>
+                  </span>
+                  {menuUnread ? (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">
+                      Mới
+                    </span>
+                  ) : menuTask.notes ? (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#1890FF]" />
+                  ) : null}
+                </button>
+
+                {menuCanEdit && (
+                  <>
+                    {!menuIsSub && (
+                      <button
+                        type="button"
+                        data-tour="quick-add-subtask-btn"
+                        onClick={() => {
+                          setParentTaskForSubtask(menuTask);
+                          setEditingTask(null);
+                          setTargetMilestoneId(menuTask.milestoneId || menuMsId || '');
+                          setModalInitialRole(menuTask.role);
+                          setIsTaskModalOpen(true);
+                          setOpenActionMenu(null);
+                        }}
+                        className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-[#1D202A] dark:text-slate-200 hover:bg-[#F8FAFB] dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                      >
+                        <CornerDownRight className="w-3.5 h-3.5 text-[#838899]" />
+                        <span className="font-medium">Thêm Subtask</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        duplicateTask(menuTask.id);
+                        setOpenActionMenu(null);
+                      }}
+                      className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-[#1D202A] dark:text-slate-200 hover:bg-[#F8FAFB] dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5 text-[#838899]" />
+                      <span className="font-medium">Nhân bản task</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingTask(menuTask);
+                        setTargetMilestoneId(menuTask.milestoneId || menuMsId || '');
+                        setModalInitialRole(menuTask.role);
+                        setIsTaskModalOpen(true);
+                        setOpenActionMenu(null);
+                      }}
+                      className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-[#1D202A] dark:text-slate-200 hover:bg-[#F8FAFB] dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                    >
+                      <Edit2 className="w-3.5 h-3.5 text-[#838899]" />
+                      <span className="font-medium">Chỉnh sửa task</span>
+                    </button>
+
+                    <div className="my-1 border-t border-[#E8E9EF] dark:border-slate-800" />
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenActionMenu(null);
+                        handleDeleteTaskFromMilestone(menuTask);
+                      }}
+                      className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.08)] transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span className="font-medium">Chuyển vào thùng rác</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            );
+          })(),
+          document.body
+        )}
 
       {/* Task Discussion Modal (Only Notes & Stream) */}
       <TaskDiscussionModal

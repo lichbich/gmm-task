@@ -11,6 +11,7 @@ import {
   Columns3,
   Trophy,
   History,
+  Trash2,
   FolderGit2,
   Users,
   Shield,
@@ -31,6 +32,7 @@ export type TaskTabType =
   | 'kanban'
   | 'awards'
   | 'history'
+  | 'trash'
   | 'nextweek';
 
 interface SidebarProps {
@@ -120,6 +122,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: 'history',
       label: 'Lịch Sử Công Việc',
       Icon: History,
+    },
+    {
+      id: 'trash',
+      label: 'Thùng rác',
+      Icon: Trash2,
     },
   ];
 

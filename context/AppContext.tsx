@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { User, Milestone, Task, TaskStatus, TaskWeeklyHistoryEntry, WeeklyAwardSummary, WeeklyHistoryArchive, RoleItem, ProjectResource, TaskActivityLog, TicketActivityLog, UserRole, Specialization, isTaskUnworked, Ticket, TicketComment, TicketPriority, TicketStatus, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, getMemberTaskEffort, isRoleMatched, getUserLevelRank } from '../types/task';
+import { User, Milestone, Task, TaskStatus, TaskWeeklyHistoryEntry, WeeklyAwardSummary, WeeklyHistoryArchive, RoleItem, ProjectResource, TaskActivityLog, TicketActivityLog, UserRole, Specialization, isTaskUnworked, Ticket, TicketComment, TicketPriority, TicketStatus, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, getMemberTaskEffort, isRoleMatched, getUserLevelRank, isUserDisabled, DeletedTaskRecord, TRASH_RETENTION_DAYS } from '../types/task';
 import { sahoToast } from '../components/common/SahoToast';
 import {
   getWeeklyHistoryKey,
@@ -290,6 +290,14 @@ interface AppContextType {
   undoTransferTaskToNextWeek: (taskId: string, backToWeek: number, year?: number) => void;
   adminUpdateTaskWeeklyHistory: (taskId: string, weekKey: string, updates: Partial<TaskWeeklyHistoryEntry>) => void;
   adminDeleteTaskWeeklyHistory: (taskId: string, weekKey: string) => void;
+  releaseTasksOfDisabledUsers: (taskIds?: string[]) => number;
+
+  // Task Trash (Soft-delete 30 days)
+  deletedTasks: DeletedTaskRecord[];
+  restoreDeletedTask: (taskId: string) => Promise<void>;
+  restoreDeletedTasks: (taskIds: string[]) => Promise<void>;
+  permanentlyDeleteTask: (taskId: string) => Promise<void>;
+  emptyTrash: (taskIds?: string[]) => Promise<void>;
   
   resetToDefaultData: () => void;
   isFirebaseConnected: boolean;
@@ -365,6 +373,17 @@ export const addDeletedTaskId = (id: string) => {
     localStorage.setItem(LOCAL_STORAGE_DELETED_TASKS, JSON.stringify(Array.from(current)));
   } catch (e) {
     console.error('Failed to save deleted task ID', e);
+  }
+};
+
+export const removeDeletedTaskIds = (ids: string[]) => {
+  if (typeof window === 'undefined' || !ids || ids.length === 0) return;
+  try {
+    const current = getLocalDeletedTaskIds();
+    ids.forEach((id) => current.delete(id));
+    localStorage.setItem(LOCAL_STORAGE_DELETED_TASKS, JSON.stringify(Array.from(current)));
+  } catch (e) {
+    console.error('Failed to remove restored task IDs', e);
   }
 };
 
@@ -559,10 +578,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return cached.length > 0 ? cached : INITIAL_TASKS;
   });
   const [weeklyArchives, setWeeklyArchives] = useState<WeeklyHistoryArchive[]>([]);
+  const [deletedTasks, setDeletedTasks] = useState<DeletedTaskRecord[]>([]);
   const [authSession, setAuthSession] = useState<User | null>(null);
   const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(false);
   const [confirmState, setConfirmState] = useState<ConfirmDialogOptions | null>(null);
   const hasConsolidatedClonesRef = useRef<boolean>(false);
+  const purgedExpiredTrashRef = useRef<Set<string>>(new Set());
 
   // Cross-Role Request Tickets State
   const [tickets, setTickets] = useState<Ticket[]>([]);
@@ -777,10 +798,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setWeeklyArchives([]);
           }
 
-          // 1. Process explicit deletion tombstones from Firebase
+          // 1. Process explicit deletion tombstones & Trash (30-day retention with auto-purge)
           const remoteDeletedTasks: Record<string, any> = data.deletedTasks || {};
           const localDeletedSet = getLocalDeletedTaskIds();
-          Object.keys(remoteDeletedTasks).forEach((id) => localDeletedSet.add(id));
+          const retentionMs = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+          const nowMs = Date.now();
+          const expiredPurgeUpdates: Record<string, null> = {};
+          const activeTrashRecords: DeletedTaskRecord[] = [];
+
+          Object.entries(remoteDeletedTasks).forEach(([id, rawRec]) => {
+            if (!rawRec || typeof rawRec !== 'object') return;
+            const deletedMs = rawRec.deletedAt ? new Date(rawRec.deletedAt).getTime() : 0;
+            const isExpired =
+              deletedMs > 0 && !Number.isNaN(deletedMs) && nowMs - deletedMs >= retentionMs;
+
+            if (isExpired) {
+              if (!purgedExpiredTrashRef.current.has(id)) {
+                purgedExpiredTrashRef.current.add(id);
+                expiredPurgeUpdates[`${DB_ROOT_NODE}/deletedTasks/${id}`] = null;
+              }
+              localDeletedSet.delete(id);
+              return;
+            }
+
+            localDeletedSet.add(id);
+            if (rawRec.taskSnapshot && typeof rawRec.taskSnapshot === 'object') {
+              activeTrashRecords.push({
+                id: rawRec.id || id,
+                deletedAt: rawRec.deletedAt || new Date().toISOString(),
+                deletedBy: rawRec.deletedBy || 'user',
+                deletedByName: rawRec.deletedByName,
+                expiresAt:
+                  rawRec.expiresAt ||
+                  new Date((deletedMs || nowMs) + retentionMs).toISOString(),
+                taskSnapshot: rawRec.taskSnapshot as Task,
+              });
+            }
+          });
+
+          if (Object.keys(expiredPurgeUpdates).length > 0) {
+            update(ref(database), expiredPurgeUpdates).catch((err) =>
+              console.warn('Auto-purge expired trash entries failed:', err)
+            );
+          }
+
+          activeTrashRecords.sort(
+            (a, b) => new Date(b.deletedAt).getTime() - new Date(a.deletedAt).getTime()
+          );
+          setDeletedTasks(activeTrashRecords);
+
           if (typeof window !== 'undefined') {
             try {
               localStorage.setItem(LOCAL_STORAGE_DELETED_TASKS, JSON.stringify(Array.from(localDeletedSet)));
@@ -1553,30 +1619,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await update(ref(database, `${DB_ROOT_NODE}/tasks/${taskId}`), clean);
   };
 
-  const deleteTaskFromFirebase = async (taskId: string, deletedBy?: string) => {
+  const deleteTaskFromFirebase = async (
+    taskId: string,
+    deletedBy?: string,
+    taskSnapshot?: Task,
+    deletedByName?: string
+  ) => {
     const author = deletedBy || authSession?.account || 'user';
-    const tombstone = {
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(
+      Date.now() + TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000
+    ).toISOString();
+    const record: DeletedTaskRecord = {
       id: taskId,
-      deletedAt: new Date().toISOString(),
+      deletedAt: nowIso,
       deletedBy: author,
+      ...(deletedByName || authSession?.name ? { deletedByName: deletedByName || authSession?.name } : {}),
+      expiresAt,
+      ...(taskSnapshot ? { taskSnapshot: sanitizeForFirebase(taskSnapshot) } : {}),
     };
     addDeletedTaskId(taskId);
-    await set(ref(database, `${DB_ROOT_NODE}/deletedTasks/${taskId}`), tombstone);
-    await remove(ref(database, `${DB_ROOT_NODE}/tasks/${taskId}`));
+    const updatesObj: Record<string, any> = {
+      [`${DB_ROOT_NODE}/tasks/${taskId}`]: null,
+      [`${DB_ROOT_NODE}/deletedTasks/${taskId}`]: sanitizeForFirebase(record),
+    };
+    await update(ref(database), updatesObj);
   };
 
-  const deleteMultipleTasksFromFirebase = async (taskIds: string[], deletedBy?: string) => {
+  const deleteMultipleTasksFromFirebase = async (
+    taskIds: string[],
+    deletedBy?: string,
+    snapshotsMap?: Map<string, Task>,
+    deletedByName?: string
+  ) => {
     if (!taskIds || taskIds.length === 0) return;
     const author = deletedBy || authSession?.account || 'user';
     const nowIso = new Date().toISOString();
+    const expiresAt = new Date(
+      Date.now() + TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000
+    ).toISOString();
     const updatesObj: Record<string, any> = {};
     taskIds.forEach((id) => {
-      updatesObj[`${DB_ROOT_NODE}/tasks/${id}`] = null;
-      updatesObj[`${DB_ROOT_NODE}/deletedTasks/${id}`] = {
+      const snap = snapshotsMap?.get(id);
+      const record: DeletedTaskRecord = {
         id,
         deletedAt: nowIso,
         deletedBy: author,
+        ...(deletedByName || authSession?.name ? { deletedByName: deletedByName || authSession?.name } : {}),
+        expiresAt,
+        ...(snap ? { taskSnapshot: sanitizeForFirebase(snap) } : {}),
       };
+      updatesObj[`${DB_ROOT_NODE}/tasks/${id}`] = null;
+      updatesObj[`${DB_ROOT_NODE}/deletedTasks/${id}`] = sanitizeForFirebase(record);
       addDeletedTaskId(id);
     });
     await update(ref(database), updatesObj);
@@ -1713,12 +1807,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateUser = (id: string, userData: Partial<User>) => {
-    const updated = users.map((u) => (u.id === id ? { ...u, ...userData } : u));
+    const nowIso = new Date().toISOString();
+    const updated = users.map((u) => {
+      if (u.id !== id) return u;
+      const merged: User = { ...u, ...userData };
+      if (userData.disabled === false || userData.status === 'active') {
+        delete merged.disabledAt;
+      } else if (
+        (userData.disabled === true || userData.status === 'disabled') &&
+        !merged.disabledAt
+      ) {
+        merged.disabledAt = nowIso;
+      }
+      return merged;
+    });
     setUsers(updated);
     if (authSession?.id === id) {
-      const newAuth = { ...authSession, ...userData };
-      setAuthSession(newAuth);
-      localStorage.setItem(LOCAL_STORAGE_AUTH, JSON.stringify(newAuth));
+      const nextSelf = updated.find((u) => u.id === id);
+      if (nextSelf) {
+        setAuthSession(nextSelf);
+        localStorage.setItem(LOCAL_STORAGE_AUTH, JSON.stringify(nextSelf));
+      }
     }
     syncUsersToFirebase(updated);
   };
@@ -1831,36 +1940,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Delete User & Unassign User Tasks (Soft-delete: set disabled status in DB, hide from UI)
+  // Soft-disable User (preserve current week & past task history; unfinished tasks auto-unassign on next week rollover)
   const deleteUser = (id: string) => {
     const targetUser = users.find((u) => u.id === id);
     if (!targetUser) return;
 
+    const nowIso = new Date().toISOString();
     const updatedUsers = users.map((u) =>
-      u.id === id ? { ...u, disabled: true, status: 'disabled' as const } : u
+      u.id === id
+        ? { ...u, disabled: true, status: 'disabled' as const, disabledAt: u.disabledAt || nowIso }
+        : u
     );
     setUsers(updatedUsers);
     syncUsersToFirebase(updatedUsers);
 
-    // Unassign tasks assigned to deleted user (set assigneeAccount = "" -> Task trống)
-    const updatedTasks = tasks.map((t) => {
-      if (t.assigneeAccount.toLowerCase() === targetUser.account.toLowerCase()) {
-        return {
-          ...t,
-          assigneeAccount: '',
-          updatedAt: new Date().toISOString(),
-        };
-      }
-      return t;
-    });
-    setTasks(updatedTasks);
-    saveLocalTasksCache(updatedTasks);
-    const affectedTasks = updatedTasks.filter((t) => t.assigneeAccount === '' && tasks.find(ot => ot.id === t.id)?.assigneeAccount !== '');
-    if (affectedTasks.length > 0) {
-      syncTasksToFirebase(affectedTasks).catch(console.error);
-    }
-
-    // If deleting currently logged in user, log out
+    // If disabling currently logged in user, log out
     if (authSession?.id === id) {
       logout();
     }
@@ -2639,9 +2733,123 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return newTask;
   };
 
+  const restoreTaskSnapshotsInternal = async (snapshots: Task[], silentToast: boolean = false) => {
+    if (!snapshots || snapshots.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const authorName = authSession?.name || 'Người dùng';
+    const authorAccount = authSession?.account || 'user';
+    const authorRole = authSession?.role || 'Member';
+
+    const restoredList: Task[] = snapshots.map((snap) => {
+      const logEntry: TaskActivityLog = {
+        id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: nowIso,
+        authorName,
+        authorAccount,
+        authorRole,
+        actionType: 'GENERAL_UPDATE',
+        summary: 'Khôi phục đầu việc từ Thùng rác',
+      };
+      return {
+        ...snap,
+        updatedAt: nowIso,
+        updatedBy: `${authorName} (@${authorAccount})`,
+        activityLogs: [logEntry, ...(snap.activityLogs || [])],
+      };
+    });
+
+    const restoredIds = restoredList.map((t) => t.id);
+    const restoredIdSet = new Set(restoredIds);
+    removeDeletedTaskIds(restoredIds);
+
+    let parentsToSyncList: Task[] = [];
+    setTasks((prev) => {
+      const existingIds = new Set(prev.map((t) => t.id));
+      let next = [...prev, ...restoredList.filter((t) => !existingIds.has(t.id))];
+      const parentIds = new Set<string>();
+      restoredList.forEach((t) => {
+        if (t.subtaskParentId) parentIds.add(t.subtaskParentId);
+      });
+      parentIds.forEach((pid) => {
+        const res = syncParentTaskMetricsInList(next, pid, simulatedTime);
+        next = res.updatedList;
+        if (res.parentTaskUpdated) parentsToSyncList.push(res.parentTaskUpdated);
+      });
+      saveLocalTasksCache(next);
+      return next;
+    });
+
+    setDeletedTasks((prev) => prev.filter((r) => !restoredIdSet.has(r.id)));
+
+    const updatesObj: Record<string, any> = {};
+    restoredList.forEach((t) => {
+      updatesObj[`${DB_ROOT_NODE}/tasks/${t.id}`] = sanitizeForFirebase(t);
+      updatesObj[`${DB_ROOT_NODE}/deletedTasks/${t.id}`] = null;
+    });
+    parentsToSyncList.forEach((p) => {
+      updatesObj[`${DB_ROOT_NODE}/tasks/${p.id}`] = sanitizeForFirebase(p);
+    });
+    await update(ref(database), updatesObj);
+
+    if (!silentToast) {
+      sahoToast.success(
+        restoredList.length === 1
+          ? 'Đã khôi phục đầu việc'
+          : `Đã khôi phục ${restoredList.length} đầu việc`,
+        restoredList.length === 1
+          ? restoredList[0].title
+          : 'Các đầu việc đã được đưa trở lại danh sách làm việc.'
+      );
+    }
+  };
+
+  const restoreDeletedTask = async (taskId: string) => {
+    const rec = deletedTasks.find((r) => r.id === taskId);
+    if (!rec?.taskSnapshot) return;
+    await restoreTaskSnapshotsInternal([rec.taskSnapshot]);
+  };
+
+  const restoreDeletedTasks = async (taskIds: string[]) => {
+    if (!taskIds || taskIds.length === 0) return;
+    const idSet = new Set(taskIds);
+    const snaps = deletedTasks
+      .filter((r) => idSet.has(r.id) && r.taskSnapshot)
+      .map((r) => r.taskSnapshot!);
+    if (snaps.length === 0) return;
+    await restoreTaskSnapshotsInternal(snaps);
+  };
+
+  const permanentlyDeleteTask = async (taskId: string) => {
+    setDeletedTasks((prev) => prev.filter((r) => r.id !== taskId));
+    removeDeletedTaskIds([taskId]);
+    await remove(ref(database, `${DB_ROOT_NODE}/deletedTasks/${taskId}`));
+    sahoToast.info('Đã xóa vĩnh viễn đầu việc khỏi Thùng rác');
+  };
+
+  const emptyTrash = async (taskIds?: string[]) => {
+    const targetRecords =
+      taskIds && taskIds.length > 0
+        ? deletedTasks.filter((r) => taskIds.includes(r.id))
+        : deletedTasks;
+    if (targetRecords.length === 0) return;
+
+    const targetIds = targetRecords.map((r) => r.id);
+    const idSet = new Set(targetIds);
+    setDeletedTasks((prev) => prev.filter((r) => !idSet.has(r.id)));
+    removeDeletedTaskIds(targetIds);
+
+    const updatesObj: Record<string, null> = {};
+    targetIds.forEach((id) => {
+      updatesObj[`${DB_ROOT_NODE}/deletedTasks/${id}`] = null;
+    });
+    await update(ref(database), updatesObj);
+    sahoToast.info(`Đã dọn sạch ${targetIds.length} đầu việc khỏi Thùng rác`);
+  };
+
   const deleteTask = (id: string) => {
     const taskToDelete = tasks.find((t) => t.id === id);
     if (!taskToDelete) return;
+    const snapshotCopy: Task = JSON.parse(JSON.stringify(taskToDelete));
 
     // Rule 3: Detach & Promote subtasks when deleting a parent task
     const promotedSubtasks = promoteSubtasksToStandalone(
@@ -2667,24 +2875,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updated = res.updatedList;
       parentToSync = res.parentTaskUpdated;
     }
+
+    const nowIso = new Date().toISOString();
+    const trashRecord: DeletedTaskRecord = {
+      id,
+      deletedAt: nowIso,
+      deletedBy: authSession?.account || 'user',
+      deletedByName: authSession?.name,
+      expiresAt: new Date(
+        Date.now() + TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000
+      ).toISOString(),
+      taskSnapshot: snapshotCopy,
+    };
+
     setTasks(updated);
     saveLocalTasksCache(updated);
-    deleteTaskFromFirebase(id, authSession?.account).catch(console.error);
+    setDeletedTasks((prev) => [trashRecord, ...prev.filter((r) => r.id !== id)]);
+    deleteTaskFromFirebase(id, authSession?.account, snapshotCopy, authSession?.name).catch(console.error);
     if (parentToSync) {
       saveTaskToFirebase(parentToSync).catch(console.error);
     }
     promotedSubtasks.forEach((p) => saveTaskToFirebase(p).catch(console.error));
+
+    sahoToast.show({
+      variant: 'warning',
+      title: 'Đã chuyển vào Thùng rác',
+      description: `"${taskToDelete.title}" • Tự xóa sau ${TRASH_RETENTION_DAYS} ngày`,
+      duration: 15000,
+      action: {
+        label: 'Hoàn tác',
+        onClick: () => {
+          restoreTaskSnapshotsInternal([snapshotCopy]).catch(console.error);
+        },
+      },
+    });
   };
 
   const deleteTasks = (ids: string[]) => {
     if (!ids || ids.length === 0) return;
     const idSet = new Set(ids);
+    const snapshotsMap = new Map<string, Task>();
+    const snapshotsList: Task[] = [];
     const parentsToSync = new Set<string>();
     tasks.forEach((t) => {
-      if (idSet.has(t.id) && t.subtaskParentId) {
-        parentsToSync.add(t.subtaskParentId);
+      if (idSet.has(t.id)) {
+        const copy: Task = JSON.parse(JSON.stringify(t));
+        snapshotsMap.set(t.id, copy);
+        snapshotsList.push(copy);
+        if (t.subtaskParentId) {
+          parentsToSync.add(t.subtaskParentId);
+        }
       }
     });
+    if (snapshotsList.length === 0) return;
 
     // Rule 3: Detach & Promote subtasks for all deleted parents
     let promotedSubtasksTotal: Task[] = [];
@@ -2718,11 +2961,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (res.parentTaskUpdated) parentsUpdated.push(res.parentTaskUpdated);
       }
     });
+
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(
+      Date.now() + TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000
+    ).toISOString();
+    const newTrashRecords: DeletedTaskRecord[] = snapshotsList.map((snap) => ({
+      id: snap.id,
+      deletedAt: nowIso,
+      deletedBy: authSession?.account || 'user',
+      deletedByName: authSession?.name,
+      expiresAt,
+      taskSnapshot: snap,
+    }));
+
     setTasks(updated);
     saveLocalTasksCache(updated);
-    deleteMultipleTasksFromFirebase(ids, authSession?.account).catch(console.error);
+    setDeletedTasks((prev) => [
+      ...newTrashRecords,
+      ...prev.filter((r) => !idSet.has(r.id)),
+    ]);
+    deleteMultipleTasksFromFirebase(ids, authSession?.account, snapshotsMap, authSession?.name).catch(console.error);
     parentsUpdated.forEach((p) => saveTaskToFirebase(p).catch(console.error));
     promotedSubtasksTotal.forEach((p) => saveTaskToFirebase(p).catch(console.error));
+
+    sahoToast.show({
+      variant: 'warning',
+      title: `Đã chuyển ${snapshotsList.length} task vào Thùng rác`,
+      description: `Tự xóa vĩnh viễn sau ${TRASH_RETENTION_DAYS} ngày`,
+      duration: 15000,
+      action: {
+        label: 'Hoàn tác',
+        onClick: () => {
+          restoreTaskSnapshotsInternal(snapshotsList).catch(console.error);
+        },
+      },
+    });
   };
 
   const reorderTasksInMilestone = (milestoneId: string, orderedTaskIds: string[]) => {
@@ -3165,8 +3439,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Single unique Task rollover:
     // - Freeze selectedWeek's metrics into `task.weeklyHistory[weekKey]` (immutable once archived).
     // - Unfinished tasks advance IN PLACE (same `id`, same `code`, preserving all `subtaskParentId` links).
+    // - If an unfinished task's assignee is disabled, keep selectedWeek history intact,
+    //   unassign the disabled user for nextWeek, and return it to unassigned Backlog (preserving status & progress).
     // - Finished tasks remain at selectedWeek with their frozen `weeklyHistory` entry recorded.
     // - Unassigned tasks in selectedWeek return to Backlog in place.
+    const disabledAccountSet = new Set(
+      users
+        .filter((u) => isUserDisabled(u))
+        .map((u) => u.account.trim().toLowerCase())
+    );
+
     const changedTasks: Task[] = [];
     const newTasksList = tasks.map((t) => {
       const taskYear = t.year || selectedYear;
@@ -3211,26 +3493,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return updatedDone;
       }
 
+      const isPrimaryDisabled = Boolean(
+        t.assigneeAccount &&
+          disabledAccountSet.has(t.assigneeAccount.trim().toLowerCase())
+      );
+      const existingSupporters = t.supporterAccounts || [];
+      const activeSupporters = existingSupporters.filter(
+        (acc) => !disabledAccountSet.has(acc.trim().toLowerCase())
+      );
+      const removedDisabledSupporters = existingSupporters.filter((acc) =>
+        disabledAccountSet.has(acc.trim().toLowerCase())
+      );
+
+      const nextAssignee = isPrimaryDisabled ? '' : t.assigneeAccount;
+      const hasRemainingOwner = Boolean(
+        (nextAssignee && nextAssignee.trim() !== '') || activeSupporters.length > 0
+      );
+
       const isProgress =
         (t.completionPercentage !== undefined && t.completionPercentage > 0) ||
         (t.actualEffort || 0) > 0;
+
+      let rolloverSummary: string;
+      if (isPrimaryDisabled && !hasRemainingOwner) {
+        rolloverSummary = `Chốt Tuần ${selectedWeek}: Tài khoản phụ trách @${t.assigneeAccount} đã bị khóa — hủy phụ trách từ Tuần ${nextWeek} và trả về danh sách chưa phân công (giữ nguyên trạng thái & tiến độ ${t.completionPercentage || 0}%)`;
+      } else if (isPrimaryDisabled && hasRemainingOwner) {
+        rolloverSummary = `Chốt Tuần ${selectedWeek}: Tài khoản phụ trách @${t.assigneeAccount} đã bị khóa — gỡ phụ trách chính và chuyển tiếp sang Tuần ${nextWeek} cùng thành viên Collab còn lại (Tiến độ: ${t.completionPercentage || 0}%)`;
+      } else if (removedDisabledSupporters.length > 0) {
+        rolloverSummary = `Chốt Tuần ${selectedWeek} & chuyển tiếp sang Tuần ${nextWeek} (Tiến độ: ${t.completionPercentage || 0}%; đã gỡ Collab bị khóa: ${removedDisabledSupporters.map((a) => `@${a}`).join(', ')})`;
+      } else {
+        rolloverSummary = isProgress
+          ? `Chốt Tuần ${selectedWeek} & chuyển tiếp trên cùng 1 task [${t.code || t.id}] sang Tuần ${nextWeek} (Tiến độ kế thừa: ${t.completionPercentage || 0}%)`
+          : `Chốt Tuần ${selectedWeek} & chuyển task [${t.code || t.id}] sang Tuần ${nextWeek} (Chưa thực hiện - To do)`;
+      }
+
       const rolloverLog: TaskActivityLog = {
         id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
         timestamp: nowIso,
         authorName,
         authorAccount,
         authorRole,
-        actionType: 'GENERAL_UPDATE',
-        summary: isProgress
-          ? `Chốt Tuần ${selectedWeek} & chuyển tiếp trên cùng 1 task [${t.code || t.id}] sang Tuần ${nextWeek} (Tiến độ kế thừa: ${t.completionPercentage || 0}%)`
-          : `Chốt Tuần ${selectedWeek} & chuyển task [${t.code || t.id}] sang Tuần ${nextWeek} (Chưa thực hiện - To do)`,
+        actionType: isPrimaryDisabled ? 'ASSIGNEE_CHANGE' : 'GENERAL_UPDATE',
+        summary: rolloverSummary,
       };
 
       const rolledTask: Task = {
         ...t,
         parentTaskId: undefined,
-        weekNumber: nextWeek,
-        year: selectedYear,
+        assigneeAccount: nextAssignee,
+        supporterAccounts: activeSupporters.length > 0 ? activeSupporters : undefined,
+        ...(hasRemainingOwner ? { weekNumber: nextWeek, year: selectedYear } : {}),
         actualEffort: 0,
         memberEfforts: undefined,
         status: (t.completionPercentage || 0) > 0 ? 'In Progress' : 'To do',
@@ -3243,6 +3555,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updatedBy: `${authorName} (@${authorAccount})`,
         activityLogs: [rolloverLog, ...(t.activityLogs || [])],
       };
+
+      if (!hasRemainingOwner) {
+        delete (rolledTask as any).weekNumber;
+      }
+
       changedTasks.push(rolledTask);
       return rolledTask;
     });
@@ -3294,14 +3611,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
+    const disabledAccountSet = new Set(
+      users
+        .filter((u) => isUserDisabled(u))
+        .map((u) => u.account.trim().toLowerCase())
+    );
+    const isPrimaryDisabled = Boolean(
+      t.assigneeAccount &&
+        disabledAccountSet.has(t.assigneeAccount.trim().toLowerCase())
+    );
+    const existingSupporters = t.supporterAccounts || [];
+    const activeSupporters = existingSupporters.filter(
+      (acc) => !disabledAccountSet.has(acc.trim().toLowerCase())
+    );
+    const nextAssignee = isPrimaryDisabled ? '' : t.assigneeAccount;
+    const hasRemainingOwner = Boolean(
+      (nextAssignee && nextAssignee.trim() !== '') || activeSupporters.length > 0
+    );
+
     const logEntry: TaskActivityLog = {
       id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       timestamp: nowIso,
       authorName,
       authorAccount,
       authorRole,
-      actionType: 'GENERAL_UPDATE',
-      summary: hasWork
+      actionType: isPrimaryDisabled ? 'ASSIGNEE_CHANGE' : 'GENERAL_UPDATE',
+      summary: isPrimaryDisabled
+        ? hasRemainingOwner
+          ? `Tài khoản phụ trách @${t.assigneeAccount} đã bị khóa — gỡ phụ trách chính khi chuyển từ Tuần ${fromWeek} sang Tuần ${toWeek} (giữ nguyên tiến độ ${t.completionPercentage || 0}%)`
+          : `Tài khoản phụ trách @${t.assigneeAccount} đã bị khóa — hủy phụ trách từ Tuần ${toWeek} và trả về danh sách chưa phân công (giữ nguyên trạng thái & tiến độ ${t.completionPercentage || 0}%)`
+        : hasWork
         ? `Tiếp nối trên cùng 1 task từ Tuần ${fromWeek} sang Tuần ${toWeek} (Tiến độ: ${t.completionPercentage || 0}%, giữ nguyên bảng map Tuần ${fromWeek})`
         : `Chuyển công việc (0% tiến độ, 0h) từ Tuần ${fromWeek} sang Tuần ${toWeek} (To do)`,
     };
@@ -3309,8 +3648,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const updatedTask: Task = {
       ...t,
       parentTaskId: undefined,
-      weekNumber: toWeek,
-      year,
+      assigneeAccount: nextAssignee,
+      supporterAccounts: activeSupporters.length > 0 ? activeSupporters : undefined,
+      ...(hasRemainingOwner ? { weekNumber: toWeek, year } : {}),
       actualEffort: 0,
       memberEfforts: undefined,
       status: (t.completionPercentage || 0) > 0 ? 'In Progress' : 'To do',
@@ -3323,10 +3663,112 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       activityLogs: [logEntry, ...(t.activityLogs || [])],
     };
 
+    if (!hasRemainingOwner) {
+      delete (updatedTask as any).weekNumber;
+    }
+
     const nextList = tasks.map((item) => (item.id === taskId ? updatedTask : item));
     setTasks(nextList);
     saveLocalTasksCache(nextList);
     saveTaskToFirebase(updatedTask).catch(console.error);
+
+    if (isPrimaryDisabled && !hasRemainingOwner) {
+      sahoToast.info(
+        'Đã hủy phụ trách tài khoản bị khóa',
+        `Task "${t.title}" đã trở về danh sách chưa phân công và giữ nguyên tiến độ ${t.completionPercentage || 0}%.`
+      );
+    }
+  };
+
+  // Release unfinished tasks currently still assigned to disabled accounts (keeps all status, progress & history intact)
+  const releaseTasksOfDisabledUsers = (taskIds?: string[]): number => {
+    const disabledAccountSet = new Set(
+      users
+        .filter((u) => isUserDisabled(u))
+        .map((u) => u.account.trim().toLowerCase())
+    );
+    if (disabledAccountSet.size === 0) return 0;
+
+    const filterSet = taskIds && taskIds.length > 0 ? new Set(taskIds) : null;
+    const nowIso = new Date().toISOString();
+    const authorName = authSession?.name || 'Admin';
+    const authorAccount = authSession?.account || 'admin';
+    const authorRole = authSession?.role || 'Admin';
+
+    const changedTasks: Task[] = [];
+    const nextList = tasks.map((t) => {
+      if (filterSet && !filterSet.has(t.id)) return t;
+      const isFinished =
+        (t.completionPercentage !== undefined && t.completionPercentage >= 100) ||
+        t.status === 'Done';
+      if (isFinished) return t;
+
+      const isPrimaryDisabled = Boolean(
+        t.assigneeAccount &&
+          disabledAccountSet.has(t.assigneeAccount.trim().toLowerCase())
+      );
+      const existingSupporters = t.supporterAccounts || [];
+      const removedSupporters = existingSupporters.filter((acc) =>
+        disabledAccountSet.has(acc.trim().toLowerCase())
+      );
+
+      if (!isPrimaryDisabled && removedSupporters.length === 0) return t;
+
+      const activeSupporters = existingSupporters.filter(
+        (acc) => !disabledAccountSet.has(acc.trim().toLowerCase())
+      );
+      const nextAssignee = isPrimaryDisabled ? '' : t.assigneeAccount;
+      const hasRemainingOwner = Boolean(
+        (nextAssignee && nextAssignee.trim() !== '') || activeSupporters.length > 0
+      );
+
+      const removedAccountsList = [
+        ...(isPrimaryDisabled && t.assigneeAccount ? [`@${t.assigneeAccount}`] : []),
+        ...removedSupporters.map((a) => `@${a}`),
+      ];
+
+      const logEntry: TaskActivityLog = {
+        id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: nowIso,
+        authorName,
+        authorAccount,
+        authorRole,
+        actionType: 'ASSIGNEE_CHANGE',
+        summary: hasRemainingOwner
+          ? `Gỡ phụ trách tài khoản đã khóa (${removedAccountsList.join(', ')}) — giữ nguyên trạng thái, tiến độ ${t.completionPercentage || 0}% & toàn bộ lịch sử`
+          : `Gỡ phụ trách tài khoản đã khóa (${removedAccountsList.join(', ')}) — trả về task chưa có người phụ trách (giữ nguyên trạng thái, tiến độ ${t.completionPercentage || 0}% & lịch sử)`,
+      };
+
+      const updatedTask: Task = {
+        ...t,
+        assigneeAccount: nextAssignee,
+        supporterAccounts: activeSupporters.length > 0 ? activeSupporters : undefined,
+        updatedAt: nowIso,
+        updatedBy: `${authorName} (@${authorAccount})`,
+        activityLogs: [logEntry, ...(t.activityLogs || [])],
+      };
+
+      if (!hasRemainingOwner) {
+        delete (updatedTask as any).weekNumber;
+      }
+
+      changedTasks.push(updatedTask);
+      return updatedTask;
+    });
+
+    if (changedTasks.length === 0) {
+      sahoToast.info('Không có task nào đang gắn với tài khoản đã khóa.');
+      return 0;
+    }
+
+    setTasks(nextList);
+    saveLocalTasksCache(nextList);
+    syncTasksToFirebase(changedTasks).catch(console.error);
+    sahoToast.success(
+      `Đã gỡ phụ trách ${changedTasks.length} task`,
+      'Các task đã chuyển về trạng thái chưa có người phụ trách và giữ nguyên toàn bộ trạng thái, tiến độ & lịch sử.'
+    );
+    return changedTasks.length;
   };
 
   // Single-task undo transfer back to previous week
@@ -4552,6 +4994,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         undoTransferTaskToNextWeek,
         adminUpdateTaskWeeklyHistory,
         adminDeleteTaskWeeklyHistory,
+        releaseTasksOfDisabledUsers,
+        deletedTasks,
+        restoreDeletedTask,
+        restoreDeletedTasks,
+        permanentlyDeleteTask,
+        emptyTrash,
         resetToDefaultData,
         isFirebaseConnected,
         confirmDialog,

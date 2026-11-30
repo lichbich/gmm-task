@@ -877,9 +877,9 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
   const handleDelete = () => {
     if (!task) return;
     confirmDialog({
-      title: 'Xác nhận xóa đầu việc',
-      message: `Bạn có chắc chắn muốn xóa đầu việc "${task.title}"? Thao tác này không thể hoàn tác.`,
-      confirmText: 'Xác nhận xóa',
+      title: 'Chuyển đầu việc vào Thùng rác',
+      message: `Bạn có chắc chắn muốn chuyển đầu việc "${task.title}" vào Thùng rác? Đầu việc sẽ được lưu trữ trong 30 ngày và có thể khôi phục bất cứ lúc nào.`,
+      confirmText: 'Chuyển vào thùng rác',
       type: 'danger',
       onConfirm: () => {
         deleteTask(task.id);
@@ -1015,7 +1015,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                 className="px-3.5 h-[36px] text-[#FF4D4F] dark:text-rose-400 bg-[rgba(255,77,79,0.08)] hover:bg-[rgba(255,77,79,0.16)] border border-[rgba(255,77,79,0.28)] dark:border-rose-800/80 rounded-[8px] text-xs font-semibold transition flex items-center gap-1.5 active:scale-95 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                Xóa Task
+                Chuyển vào thùng rác
               </button>
             </div>
           ) : (
@@ -1971,10 +1971,23 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                 />
                 {(() => {
                   const assigneeRoleInTask = assigneeUser ? getUserRoleInSpec(assigneeUser, task.role) : 'Member';
+                  const isAssigneeDisabled = Boolean(
+                    assigneeUser && (assigneeUser.disabled || assigneeUser.status === 'disabled')
+                  );
                   return (
                     <div className="min-w-0 flex-1">
-                      <div className={`font-bold text-xs leading-snug break-words ${getUserRoleColorClass(assigneeRoleInTask)}`}>
-                        {assigneeUser?.name || task.assigneeAccount || 'Chưa gán'}
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className={`font-bold text-xs leading-snug break-words ${getUserRoleColorClass(assigneeRoleInTask)}`}>
+                          {assigneeUser?.name || task.assigneeAccount || 'Chưa gán'}
+                        </span>
+                        {isAssigneeDisabled && (
+                          <span
+                            className="px-1.5 py-0.2 rounded bg-rose-50 dark:bg-rose-950/80 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[9.5px] font-bold shrink-0"
+                            title="Tài khoản này đã bị khóa — task chưa hoàn thành sẽ tự động hủy phụ trách từ tuần tiếp theo"
+                          >
+                            Đã khóa
+                          </span>
+                        )}
                       </div>
                       {task.assigneeAccount && (
                         <div className={`text-[11px] font-medium font-mono ${getUserRoleColorClass(assigneeRoleInTask)}`}>

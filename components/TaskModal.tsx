@@ -1261,9 +1261,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const handleDelete = () => {
     if (!task) return;
     confirmDialog({
-      title: 'Xác nhận xóa đầu việc',
-      message: `Bạn có chắc chắn muốn xóa đầu việc "${task.title}"? Thao tác này không thể hoàn tác.`,
-      confirmText: 'Xác nhận xóa',
+      title: 'Chuyển đầu việc vào Thùng rác',
+      message: `Bạn có chắc chắn muốn chuyển đầu việc "${task.title}" vào Thùng rác? Đầu việc sẽ được lưu trữ trong 30 ngày và có thể khôi phục bất cứ lúc nào.`,
+      confirmText: 'Chuyển vào thùng rác',
       type: 'danger',
       onConfirm: () => {
         deleteTask(task.id);
@@ -2366,7 +2366,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     className="h-[36px] px-3.5 text-[#FF4D4F] dark:text-rose-400 hover:bg-[rgba(255,77,79,0.12)] border border-[#FF4D4F]/35 rounded-[8px] text-xs font-medium transition flex items-center gap-1.5 active:scale-95 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>Xóa Task</span>
+                    <span>Chuyển vào thùng rác</span>
                   </button>
                 ) : (
                   <div />

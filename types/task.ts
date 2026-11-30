@@ -34,7 +34,11 @@ export interface User {
   firstLoginCompleted?: boolean;
   disabled?: boolean; // Set to true when user account is disabled/hidden
   status?: 'active' | 'disabled';
+  disabledAt?: string; // ISO date string ghi nhận thời điểm tài khoản bị vô hiệu hóa
 }
+
+export const isUserDisabled = (user?: User | null): boolean =>
+  Boolean(user && (user.disabled || user.status === 'disabled'));
 
 /**
  * Standardize role name or specialization string to a canonical token (prevent substring false positives like "Back Office" matching "BA")
@@ -335,6 +339,17 @@ export interface TaskActivityLog {
     | 'TASK_CODE_CHANGE'
     | 'GENERAL_UPDATE';
   summary: string; // Tóm tắt nội dung thay đổi
+}
+
+export const TRASH_RETENTION_DAYS = 30;
+
+export interface DeletedTaskRecord {
+  id: string;
+  deletedAt: string; // ISO timestamp when moved to trash
+  deletedBy: string; // Staff code (account) who deleted the task
+  deletedByName?: string; // Display name of deleter
+  expiresAt?: string; // ISO timestamp when automatically purged (deletedAt + 30 days)
+  taskSnapshot?: Task; // Full original Task object preserved for restore
 }
 
 export interface TaskWeeklyHistoryEntry {

@@ -50,6 +50,7 @@ export const TASK_TAB_TO_PATH: Record<string, string> = {
   kanban: '/kanban',
   awards: '/awards',
   history: '/history',
+  trash: '/trash',
   nextweek: '/next-week',
 };
 
@@ -253,6 +254,11 @@ export function parseSahoRoute(pathname: string, search = ''): ParsedSahoRoute {
   // /history
   if (lowerFirst === 'history') {
     return { section: 'tasks', taskTab: 'history' };
+  }
+
+  // /trash
+  if (lowerFirst === 'trash') {
+    return { section: 'tasks', taskTab: 'trash' };
   }
 
   // /next-week

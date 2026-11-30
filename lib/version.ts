@@ -1,7 +1,7 @@
 // Application Version & Build Identification
 
-export const APP_VERSION = '3.0.3';
-export const APP_RELEASE_NOTE = 'Đồng bộ ngay tiến độ/effort/trạng thái khi Admin sửa tuần hiện tại trong Bảng Map lịch sử';
+export const APP_VERSION = '3.0.4';
+export const APP_RELEASE_NOTE = 'Tự động hủy phụ trách task tài khoản đã khóa khi sang tuần mới (giữ nguyên trạng thái & lịch sử) và bổ sung cột Ngày khóa';
 
 export const BUILD_ID = `saho-v${APP_VERSION}`;
 

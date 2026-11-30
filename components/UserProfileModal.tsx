@@ -385,7 +385,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
           <div className="flex items-center gap-2 text-[11px] text-slate-400 font-mono">
             <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-200/60 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-sans font-medium text-[10px]">
               <Sparkles className="w-3 h-3 text-[#1890FF]" />
-              v{appVersion || '3.0.3'}
+              v{appVersion || '3.0.4'}
             </span>
 
             <button

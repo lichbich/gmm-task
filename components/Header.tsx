@@ -60,6 +60,7 @@ const TASK_TAB_LABELS: Record<string, string> = {
   kanban: 'Bảng Kanban',
   awards: 'Thưởng & Cảnh Báo',
   history: 'Lịch Sử Công Việc',
+  trash: 'Thùng Rác',
   nextweek: 'Định Nghĩa Tuần Sau',
 };
 

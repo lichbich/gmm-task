@@ -819,6 +819,15 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
   transform: translateX(-50%) rotate(45deg);
 }
 
+@keyframes sahoToastCountdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
 /* ==========================================================================
    ROLE SWITCH BLUR & REVEAL TRANSITION
    ========================================================================== */

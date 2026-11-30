@@ -8,6 +8,7 @@ import {
   Specialization,
   User,
   RoleItem,
+  Task,
   validateRoleQuota,
   getUserRoleColorClass,
   getUserRoleInSpec,
@@ -44,6 +45,8 @@ import {
   GripVertical,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Loader2,
   Lock,
   Mail,
@@ -52,6 +55,7 @@ import {
 import { Dropdown } from './common/Dropdown';
 import { Modal } from './common/Modal';
 import { UserDetailModal } from './UserDetailModal';
+import { TaskDetailModal } from './TaskDetailModal';
 import { TelegramSettingsModal } from './TelegramSettingsModal';
 import { UserAvatar } from './common/UserAvatar';
 import { SystemPermissionsMatrixView } from './SystemPermissionsMatrixView';
@@ -328,6 +332,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     tasks,
     currentUser,
     confirmDialog,
+    releaseTasksOfDisabledUsers,
   } = useApp();
 
   // SUB-TAB & SEARCH STATE (controlled by Sidebar/MainAppClient when props provided)
@@ -1228,11 +1233,85 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
   const [isLockedUsersModalOpen, setIsLockedUsersModalOpen] = useState(false);
   const [lockedUsersSearchQuery, setLockedUsersSearchQuery] = useState('');
+  const [showGhostTasksList, setShowGhostTasksList] = useState(true);
+  const [selectedGhostTaskForDetail, setSelectedGhostTaskForDetail] = useState<Task | null>(null);
+
+  const disabledUsersList = useMemo(
+    () => users.filter((u) => u.disabled || u.status === 'disabled'),
+    [users]
+  );
+
+  const pendingGhostTasks = useMemo(() => {
+    if (disabledUsersList.length === 0) return [];
+    const disabledByAcc = new Map<string, User>();
+    disabledUsersList.forEach((u) => {
+      disabledByAcc.set(u.account.trim().toLowerCase(), u);
+    });
+
+    const result: {
+      task: Task;
+      disabledOwners: { account: string; name: string; isPrimary: boolean }[];
+    }[] = [];
+
+    tasks.forEach((t) => {
+      const isFinished =
+        (t.completionPercentage !== undefined && t.completionPercentage >= 100) ||
+        t.status === 'Done';
+      if (isFinished) return;
+
+      const owners: { account: string; name: string; isPrimary: boolean }[] = [];
+      if (t.assigneeAccount) {
+        const u = disabledByAcc.get(t.assigneeAccount.trim().toLowerCase());
+        if (u) {
+          owners.push({ account: u.account, name: u.name, isPrimary: true });
+        }
+      }
+      (t.supporterAccounts || []).forEach((acc) => {
+        const u = disabledByAcc.get(acc.trim().toLowerCase());
+        if (u && !owners.some((o) => o.account.toLowerCase() === u.account.toLowerCase())) {
+          owners.push({ account: u.account, name: u.name, isPrimary: false });
+        }
+      });
+
+      if (owners.length > 0) {
+        result.push({ task: t, disabledOwners: owners });
+      }
+    });
+
+    return result;
+  }, [disabledUsersList, tasks]);
+
+  const ghostTaskCountByAccount = useMemo(() => {
+    const counts = new Map<string, number>();
+    pendingGhostTasks.forEach(({ disabledOwners }) => {
+      disabledOwners.forEach((o) => {
+        const key = o.account.trim().toLowerCase();
+        counts.set(key, (counts.get(key) || 0) + 1);
+      });
+    });
+    return counts;
+  }, [pendingGhostTasks]);
+
+  const pendingGhostTasksCount = pendingGhostTasks.length;
+
+  const formatDisabledDate = (iso?: string): { date: string; time: string } | null => {
+    if (!iso) return null;
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return null;
+      return {
+        date: d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' }),
+        time: d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+      };
+    } catch {
+      return null;
+    }
+  };
 
   const handleDeleteUser = (user: User) => {
     confirmDialog({
       title: 'Xác nhận vô hiệu hóa tài khoản',
-      message: `Bạn có chắc chắn muốn vô hiệu hóa tài khoản ${user.name} (${user.account})? Tài khoản sẽ bị ẩn khỏi giao diện và ngưng hoạt động nhưng dữ liệu vẫn được bảo lưu an toàn trong Database. Tất cả task của thành viên này sẽ chuyển thành Task Trống để Leader giao cho người khác.`,
+      message: `Bạn có chắc chắn muốn vô hiệu hóa tài khoản ${user.name} (${user.account})? Tài khoản sẽ bị ẩn khỏi danh sách hoạt động, nhưng toàn bộ lịch sử công việc và các task trong tuần hiện tại vẫn được giữ nguyên. Từ tuần tiếp theo, các task chưa hoàn thành sẽ tự động hủy phụ trách để giao cho người khác.`,
       confirmText: 'Vô hiệu hóa',
       type: 'danger',
       onConfirm: () => deleteUser(user.id),
@@ -1245,7 +1324,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       message: `Bạn có chắc chắn muốn khôi phục và kích hoạt lại tài khoản ${user.name} (${user.account})?`,
       confirmText: 'Kích hoạt lại',
       type: 'warning',
-      onConfirm: () => updateUser(user.id, { disabled: false, status: 'active' }),
+      onConfirm: () =>
+        updateUser(user.id, { disabled: false, status: 'active', disabledAt: undefined }),
     });
   };
 
@@ -2328,6 +2408,132 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
           </span>
         </div>
 
+        {/* Pending unfinished tasks assigned to disabled accounts banner + expandable detail list */}
+        {isAdmin && pendingGhostTasksCount > 0 && (
+          <div className="mb-3 rounded-xl bg-amber-50/90 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/80 overflow-hidden text-xs">
+            <div className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="text-amber-900 dark:text-amber-200 min-w-0">
+                <span className="font-bold">
+                  Phát hiện {pendingGhostTasksCount} task chưa hoàn thành
+                </span>{' '}
+                vẫn đang gắn với tài khoản đã khóa. Bạn có thể xem chi tiết hoặc gỡ phụ trách ngay (giữ nguyên trạng thái, tiến độ & lịch sử).
+              </div>
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setShowGhostTasksList((prev) => !prev)}
+                  className="px-2.5 py-1.5 bg-white dark:bg-slate-800 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 rounded-lg text-xs font-semibold transition flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <span>{showGhostTasksList ? 'Thu gọn' : 'Xem chi tiết'}</span>
+                  {showGhostTasksList ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    confirmDialog({
+                      title: `Gỡ phụ trách ${pendingGhostTasksCount} task của tài khoản đã khóa?`,
+                      message: `Hệ thống sẽ hủy phụ trách trên ${pendingGhostTasksCount} task chưa hoàn thành đang gắn tài khoản đã khóa để đưa về trạng thái chưa có người phụ trách. Toàn bộ trạng thái, tiến độ và lịch sử các tuần trước vẫn được giữ nguyên.`,
+                      confirmText: 'Gỡ phụ trách tất cả',
+                      type: 'warning',
+                      onConfirm: () => releaseTasksOfDisabledUsers(),
+                    });
+                  }}
+                  className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold transition active:scale-95 cursor-pointer whitespace-nowrap"
+                >
+                  Gỡ tất cả ({pendingGhostTasksCount} task)
+                </button>
+              </div>
+            </div>
+
+            {showGhostTasksList && (
+              <div className="border-t border-amber-200/80 dark:border-amber-800/70 bg-white/85 dark:bg-slate-900/60 max-h-56 overflow-y-auto custom-scrollbar divide-y divide-amber-100 dark:divide-slate-800">
+                {pendingGhostTasks.map(({ task: gt, disabledOwners }) => (
+                  <div
+                    key={gt.id}
+                    className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-amber-50/50 dark:hover:bg-slate-800/50 transition"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {gt.code && (
+                          <span className="px-1.5 py-0.2 rounded bg-sky-50 dark:bg-sky-950/70 text-[#1890FF] dark:text-sky-300 border border-sky-200/80 dark:border-sky-800 font-mono text-[10px] font-bold shrink-0">
+                            {gt.code}
+                          </span>
+                        )}
+                        <span className="px-1.5 py-0.2 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800 text-[10px] font-bold shrink-0">
+                          {gt.role}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedGhostTaskForDetail(gt)}
+                          className="font-semibold text-slate-800 dark:text-slate-100 hover:text-[#1890FF] hover:underline text-left truncate cursor-pointer"
+                          title="Bấm để xem chi tiết task"
+                        >
+                          {gt.title}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap text-[11px] text-slate-500 dark:text-slate-400">
+                        <div className="flex items-center gap-1 flex-wrap">
+                          <span>Người bị khóa:</span>
+                          {disabledOwners.map((owner) => (
+                            <span
+                              key={owner.account}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-semibold text-[10.5px]"
+                            >
+                              <span>{owner.name}</span>
+                              <span className="font-mono opacity-80">(@{owner.account})</span>
+                              <span className="text-[9.5px] opacity-75">
+                                • {owner.isPrimary ? 'Phụ trách chính' : 'Collab'}
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                        <span>•</span>
+                        <span className="font-mono font-semibold text-slate-600 dark:text-slate-300">
+                          {gt.weekNumber ? `Tuần ${gt.weekNumber}` : 'Backlog'}
+                        </span>
+                        <span>•</span>
+                        <span>
+                          {gt.status} ({gt.completionPercentage || 0}%)
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedGhostTaskForDetail(gt)}
+                        className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
+                      >
+                        Xem task
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          confirmDialog({
+                            title: 'Gỡ phụ trách tài khoản đã khóa',
+                            message: `Gỡ phụ trách tài khoản đã khóa khỏi task "${gt.title}" và chuyển về danh sách chờ phân công? Trạng thái, tiến độ và lịch sử vẫn giữ nguyên.`,
+                            confirmText: 'Gỡ phụ trách',
+                            type: 'warning',
+                            onConfirm: () => releaseTasksOfDisabledUsers([gt.id]),
+                          });
+                        }}
+                        className="px-2.5 py-1 bg-amber-100 dark:bg-amber-950/70 hover:bg-amber-200 dark:hover:bg-amber-900/70 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 rounded-lg text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
+                      >
+                        Gỡ
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Content Body */}
         {users.filter((u) => u.disabled || u.status === 'disabled').length === 0 ? (
           <div className="py-10 text-center flex flex-col items-center justify-center space-y-2">
@@ -2376,6 +2582,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                     <th className="py-2.5 px-3 text-center whitespace-nowrap">ROLE</th>
                     <th className="py-2.5 px-3 text-center whitespace-nowrap">LEVEL</th>
                     <th className="py-2.5 px-3 whitespace-nowrap">CÔNG NGHỆ</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">NGÀY KHÓA</th>
                     <th className="py-2.5 px-3 text-right whitespace-nowrap">THAO TÁC</th>
                   </tr>
                 </thead>
@@ -2412,6 +2619,16 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                             <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[9px] font-bold border border-rose-200">
                               Đã khóa
                             </span>
+                            {(ghostTaskCountByAccount.get(u.account.trim().toLowerCase()) || 0) > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setShowGhostTasksList(true)}
+                                className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-bold border border-amber-300 hover:bg-amber-200 transition cursor-pointer"
+                                title="Bấm để xem các task chưa hoàn thành đang gắn với tài khoản này"
+                              >
+                                {ghostTaskCountByAccount.get(u.account.trim().toLowerCase())} task chưa xong
+                              </button>
+                            )}
                           </div>
                         </td>
                         <td className="py-2.5 px-4 font-bold text-slate-800">
@@ -2460,6 +2677,24 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                         </td>
                         <td className="py-2.5 px-3 text-[11px] text-slate-600 font-semibold">
                           {u.technologies || '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-[11px] whitespace-nowrap">
+                          {(() => {
+                            const formatted = formatDisabledDate(u.disabledAt);
+                            if (!formatted) {
+                              return <span className="text-slate-400 font-mono">—</span>;
+                            }
+                            return (
+                              <div className="leading-tight">
+                                <div className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                                  {formatted.date}
+                                </div>
+                                <div className="font-mono text-[10px] text-slate-400">
+                                  {formatted.time}
+                                </div>
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="py-2.5 px-3 text-right whitespace-nowrap">
                           <button
@@ -2519,9 +2754,16 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                       </span>
                     </div>
 
-                    <div className="flex items-center justify-between pt-2 border-t border-rose-100 text-xs">
-                      <div className="text-slate-500 text-[11px]">
-                        {u.email || u.phone || 'Chưa cập nhật email'}
+                    <div className="flex items-center justify-between pt-2 border-t border-rose-100 text-xs gap-2">
+                      <div className="text-slate-500 text-[11px] min-w-0">
+                        <div className="truncate">{u.email || u.phone || 'Chưa cập nhật email'}</div>
+                        <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                          Ngày khóa:{' '}
+                          {(() => {
+                            const formatted = formatDisabledDate(u.disabledAt);
+                            return formatted ? `${formatted.date} ${formatted.time}` : '—';
+                          })()}
+                        </div>
                       </div>
                       <button
                         type="button"
@@ -4055,6 +4297,13 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
           setSelectedUserForDetail(null);
           setUserDetailEditMode(false);
         }}
+      />
+
+      {/* Task Detail Modal (from locked accounts ghost-task inspection list) */}
+      <TaskDetailModal
+        task={selectedGhostTaskForDetail}
+        isOpen={!!selectedGhostTaskForDetail}
+        onClose={() => setSelectedGhostTaskForDetail(null)}
       />
 
       {/* Telegram Bot Settings Modal (Strict Root Admin: staff code 'admin' only) */}
