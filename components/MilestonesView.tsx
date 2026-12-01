@@ -1747,18 +1747,6 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
                 Quản lý cột mốc dự án, phân rã đầu việc và theo dõi tiến độ bàn giao.
               </p>
             </div>
-
-            {subTab === 'MILESTONES' && canCreateMilestone && (
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  onClick={() => setIsAddMsOpen(true)}
-                  className="inline-flex items-center gap-1.5 h-[32px] px-3.5 bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[13px] font-medium rounded-[8px] shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition active:scale-95 shrink-0 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Tạo Milestone</span>
-                </button>
-              </div>
-            )}
           </div>
 
           {/* Saho Tab Navigation Bar */}
@@ -2056,29 +2044,43 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
             </>
           )}
 
-          {/* Collapse / Expand All Controls (Milestones Tab) */}
-          {subTab === 'MILESTONES' && filteredMilestones.length > 0 && (
+          {/* Collapse / Expand All Controls & Create Milestone CTA (Milestones Tab) */}
+          {subTab === 'MILESTONES' && (filteredMilestones.length > 0 || canCreateMilestone) && (
             <>
               <div className="h-5 w-px bg-[#E8E9EF] dark:bg-slate-800 hidden sm:block mx-0.5" />
               <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleCollapseAll}
-                  className="h-[34px] px-2.5 text-xs font-medium text-[#838899] hover:text-[#1890FF] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.06)] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF]/40 rounded-[8px] transition active:scale-95 cursor-pointer inline-flex items-center gap-1"
-                  title="Thu gọn tất cả các Milestone"
-                >
-                  <ChevronUp className="w-3.5 h-3.5" />
-                  <span className="hidden xl:inline">Thu gọn</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleExpandAll}
-                  className="h-[34px] px-2.5 text-xs font-medium text-[#838899] hover:text-[#1890FF] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.06)] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF]/40 rounded-[8px] transition active:scale-95 cursor-pointer inline-flex items-center gap-1"
-                  title="Mở rộng tất cả các Milestone"
-                >
-                  <ChevronDown className="w-3.5 h-3.5" />
-                  <span className="hidden xl:inline">Mở rộng</span>
-                </button>
+                {filteredMilestones.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleCollapseAll}
+                      className="h-[34px] px-2.5 text-xs font-medium text-[#838899] hover:text-[#1890FF] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.06)] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF]/40 rounded-[8px] transition active:scale-95 cursor-pointer inline-flex items-center gap-1"
+                      title="Thu gọn tất cả các Milestone"
+                    >
+                      <ChevronUp className="w-3.5 h-3.5" />
+                      <span className="hidden xl:inline">Thu gọn</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExpandAll}
+                      className="h-[34px] px-2.5 text-xs font-medium text-[#838899] hover:text-[#1890FF] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.06)] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF]/40 rounded-[8px] transition active:scale-95 cursor-pointer inline-flex items-center gap-1"
+                      title="Mở rộng tất cả các Milestone"
+                    >
+                      <ChevronDown className="w-3.5 h-3.5" />
+                      <span className="hidden xl:inline">Mở rộng</span>
+                    </button>
+                  </>
+                )}
+                {canCreateMilestone && (
+                  <button
+                    type="button"
+                    onClick={() => setIsAddMsOpen(true)}
+                    className="inline-flex items-center gap-1.5 h-[34px] px-3.5 bg-[#1890FF] hover:bg-[#40A9FF] text-white text-xs font-medium rounded-[8px] shadow-[0_2px_6px_rgba(24,144,255,0.28)] transition active:scale-95 shrink-0 cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Tạo Milestone</span>
+                  </button>
+                )}
               </div>
             </>
           )}
