@@ -42,6 +42,8 @@ interface HeaderProps {
   setActiveTaskTab: (tab: string) => void;
   activeUserSubTab?: UserSubTabType;
   setActiveUserSubTab?: (tab: UserSubTabType) => void;
+  activeAwardsSubTab?: 'LEADERBOARD' | 'BONUS_MINUS';
+  onChangeAwardsSubTab?: (sub: 'LEADERBOARD' | 'BONUS_MINUS') => void;
   onSelectTask?: (taskId: string, notification?: AppNotification) => void;
   onCreateTask?: () => void;
   onOpenMobileMenu?: () => void;
@@ -79,6 +81,8 @@ export const Header: React.FC<HeaderProps> = ({
   setActiveTaskTab,
   activeUserSubTab = 'USERS',
   setActiveUserSubTab,
+  activeAwardsSubTab = 'LEADERBOARD',
+  onChangeAwardsSubTab,
   onSelectTask,
   onCreateTask,
   onOpenMobileMenu,
@@ -231,9 +235,29 @@ export const Header: React.FC<HeaderProps> = ({
                   <span className="px-2 text-[#A2A6B4] select-none shrink-0 hidden sm:inline">
                     /
                   </span>
-                  <span className="font-medium text-[#1D202A] dark:text-slate-100 truncate">
-                    {subTabLabel}
-                  </span>
+                  {activeMainSection === 'tasks' &&
+                  activeTaskTab === 'awards' &&
+                  activeAwardsSubTab === 'BONUS_MINUS' ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onChangeAwardsSubTab?.('LEADERBOARD')}
+                        className="text-[#838899] hover:text-[#1890FF] font-normal truncate cursor-pointer transition hidden sm:inline"
+                      >
+                        {subTabLabel}
+                      </button>
+                      <span className="px-2 text-[#A2A6B4] select-none shrink-0 hidden sm:inline">
+                        /
+                      </span>
+                      <span className="font-medium text-[#1D202A] dark:text-slate-100 truncate">
+                        Bonus &amp; Minus
+                      </span>
+                    </>
+                  ) : (
+                    <span className="font-medium text-[#1D202A] dark:text-slate-100 truncate">
+                      {subTabLabel}
+                    </span>
+                  )}
                 </>
               )}
             </nav>

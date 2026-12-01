@@ -13,6 +13,7 @@ export const PAGE_TITLES: Record<string, string> = {
   '/requests/create': 'Tạo Request Mới — Saho Task',
   '/kanban': 'Bảng Kanban — Saho Task',
   '/awards': 'Thưởng & Cảnh Báo — Saho Task',
+  '/awards/bonus-minus': 'Bonus & Minus — Saho Task',
   '/awards/ai-summary': 'Báo Cáo AI Tuần — Saho Task',
   '/history': 'Lịch Sử Công Việc — Saho Task',
   '/trash': 'Thùng Rác — Saho Task',

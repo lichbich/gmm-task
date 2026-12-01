@@ -85,11 +85,23 @@ function getInitialUserSubTab(): UserSubTabType {
   return 'USERS';
 }
 
+function getInitialAwardsSubTab(): 'LEADERBOARD' | 'BONUS_MINUS' {
+  if (typeof window === 'undefined') return 'LEADERBOARD';
+  try {
+    const parsed = parseSahoRoute(window.location.pathname, window.location.search);
+    if (parsed.awardsSubTab === 'BONUS_MINUS') return 'BONUS_MINUS';
+  } catch {}
+  return 'LEADERBOARD';
+}
+
 function MainApp() {
   const { authSession, tasks, weeklyArchives } = useApp();
   const [activeMainSection, setActiveMainSection] = useState<MainSectionType>(getInitialMainSection);
   const [activeTaskTab, setActiveTaskTab] = useState<string>(getInitialTaskTab);
   const [activeUserSubTab, setActiveUserSubTab] = useState<UserSubTabType>(getInitialUserSubTab);
+  const [activeAwardsSubTab, setActiveAwardsSubTab] = useState<'LEADERBOARD' | 'BONUS_MINUS'>(
+    getInitialAwardsSubTab
+  );
   const effectiveUserSubTab: UserSubTabType =
     authSession?.role === 'Admin' ? activeUserSubTab : 'USERS';
   const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set([getInitialTaskTab()]));
@@ -324,12 +336,28 @@ function MainApp() {
     if (tab !== 'tickets') {
       setSelectedTicketIdForView(null);
     }
+    if (tab === 'awards') {
+      setActiveAwardsSubTab('LEADERBOARD');
+    }
     setActiveTaskTab(tab);
     if (typeof window !== 'undefined') {
       try {
         sessionStorage.setItem('saho_active_task_tab', tab);
       } catch { }
       pushPageUrl(getPagePath('tasks', tab));
+    }
+  };
+
+  const handleSetAwardsSubTab = (sub: 'LEADERBOARD' | 'BONUS_MINUS') => {
+    setActiveMainSection('tasks');
+    setActiveTaskTab('awards');
+    setActiveAwardsSubTab(sub);
+    if (typeof window !== 'undefined') {
+      try {
+        sessionStorage.setItem('saho_active_main_section', 'tasks');
+        sessionStorage.setItem('saho_active_task_tab', 'awards');
+      } catch { }
+      pushPageUrl(getPagePath('tasks', 'awards', sub));
     }
   };
 
@@ -440,6 +468,9 @@ function MainApp() {
       }
       if (parsed.userSubTab) {
         setActiveUserSubTab(authSession.role === 'Admin' ? parsed.userSubTab : 'USERS');
+      }
+      if (parsed.taskTab === 'awards') {
+        setActiveAwardsSubTab(parsed.awardsSubTab === 'BONUS_MINUS' ? 'BONUS_MINUS' : 'LEADERBOARD');
       }
       const nextPath = window.location.pathname + window.location.search;
       setCurrentBasePath(nextPath, getPageTitleForPath(window.location.pathname));
@@ -561,6 +592,8 @@ function MainApp() {
               setActiveTaskTab={handleSetActiveTaskTab}
               activeUserSubTab={effectiveUserSubTab}
               setActiveUserSubTab={handleSetActiveUserSubTab}
+              activeAwardsSubTab={activeAwardsSubTab}
+              onChangeAwardsSubTab={handleSetAwardsSubTab}
               onSelectTask={handleSelectTaskFromNotification}
               onCreateTask={() => handleOpenTaskModal()}
               onOpenMobileMenu={() => setMobileSidebarOpen(true)}
@@ -611,12 +644,19 @@ function MainApp() {
                   )}
                   {visitedTabs.has('awards') && (
                     <div className={activeTaskTab === 'awards' ? 'block' : 'hidden'}>
-                      <AwardLeaderboard />
+                      <AwardLeaderboard
+                        isActive={activeMainSection === 'tasks' && activeTaskTab === 'awards'}
+                        activeSubTab={activeAwardsSubTab}
+                        onChangeSubTab={handleSetAwardsSubTab}
+                      />
                     </div>
                   )}
                   {visitedTabs.has('history') && (
                     <div className={activeTaskTab === 'history' ? 'block' : 'hidden'}>
-                      <WorkHistoryView onOpenTaskModal={handleOpenTaskModal} />
+                      <WorkHistoryView
+                        onOpenTaskModal={handleOpenTaskModal}
+                        isActive={activeTaskTab === 'history'}
+                      />
                     </div>
                   )}
                   {visitedTabs.has('trash') && (

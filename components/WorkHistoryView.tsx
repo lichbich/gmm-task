@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
-import { Task, WeeklyHistoryArchive, TaskStatus, isTaskUnworked, Ticket, getUserRoleColorClass, isUserAdminOrPM, getUserLevelRank, isSpecializationMatchingRole, getMemberTaskEffort } from '../types/task';
+import { Task, WeeklyHistoryArchive, WeeklyAwardSummary, TaskStatus, isTaskUnworked, Ticket, getUserRoleColorClass, isUserAdminOrPM, getUserLevelRank, isSpecializationMatchingRole, getMemberTaskEffort } from '../types/task';
 import { TaskDetailModal } from './TaskDetailModal';
 import { TaskDiscussionModal } from './TaskDiscussionModal';
 import { TicketDetailModal } from './TicketDetailModal';
@@ -12,6 +12,7 @@ import { FormattedTaskTitle } from './common/FormattedTaskTitle';
 import { stripMarkdownForSearch } from '../lib/textFormattingHelper';
 import { calculateTaskAccumulatedEffort, getTaskForWeekView, getWeeklyHistoryKey } from '../lib/taskEffortHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
+import { readUrlFilterParam, useSyncFilterUrl } from '../lib/sahoUrl';
 import {
   History,
   FolderArchive,
@@ -34,26 +35,22 @@ import {
   Info,
   RotateCcw,
   Ticket as TicketIcon,
+  X,
 } from 'lucide-react';
 
 interface WorkHistoryViewProps {
   onOpenTaskModal?: (task?: Task, defaultWeek?: number, defaultAssignee?: string) => void;
+  isActive?: boolean;
 }
 
-const getRoleOrderRank = (roleCode?: string): number => {
-  if (!roleCode) return 999;
-  const normalized = roleCode.trim().toLowerCase();
-  if (normalized === 'ba') return 1;
-  if (normalized === 'designer' || normalized === 'design') return 2;
-  if (normalized === 'fe' || normalized === 'frontend') return 3;
-  if (normalized === 'be' || normalized === 'backend') return 4;
-  if (normalized === 'devops') return 5;
-  if (normalized === 'ai') return 6;
-  if (normalized === 'po') return 7;
-  if (normalized === 'sa') return 8;
-  if (normalized === 'qa' || normalized === 'qc') return 9;
-  return 100;
-};
+const normalizeSearchText = (value: string): string =>
+  value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'd')
+    .toLowerCase()
+    .trim();
 
 const getPriorityRank = (priority?: string): number => {
   if (priority === 'High') return 1;
@@ -139,11 +136,15 @@ export const getWeekDeadline = (weekNo: number, year: number = 2026): Date => {
   return deadline;
 };
 
-export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModal }) => {
+export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
+  onOpenTaskModal,
+  isActive = true,
+}) => {
   const {
     tasks,
     users,
     weeklyArchives,
+    getWeeklyAwardsForWeek,
     selectedWeek,
     selectedYear,
     finishWeekAndRollover,
@@ -156,9 +157,22 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
     tickets,
   } = useApp();
 
+  const [initialUrlWeek] = useState<number | null>(() => {
+    const raw = readUrlFilterParam('/history', 'week');
+    if (!raw) return null;
+    const parsed = parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  });
   const [selectedArchiveId, setSelectedArchiveId] = useState<string>('');
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [roleFilter, setRoleFilter] = useState<string>('ALL');
+  const [searchQuery, setSearchQuery] = useState<string>(
+    () => readUrlFilterParam('/history', 'q') || ''
+  );
+  const [roleFilter, setRoleFilter] = useState<string>(
+    () => readUrlFilterParam('/history', 'role') || 'ALL'
+  );
+  const [memberFilter, setMemberFilter] = useState<string>(
+    () => readUrlFilterParam('/history', 'member') || 'ALL'
+  );
   const [viewingDetailTask, setViewingDetailTask] = useState<Task | null>(null);
   const [viewingTicket, setViewingTicket] = useState<Ticket | null>(null);
   const [discussingTask, setDiscussingTask] = useState<Task | null>(null);
@@ -198,10 +212,50 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
     return Array.from(map.values()).sort((a, b) => a.weekNumber - b.weekNumber);
   }, [weeklyArchives]);
 
-  // If archives exist and no selection, pick the latest archive
+  // If archives exist and no manual selection yet, prefer URL ?week=N or fall back to latest archive
   const activeArchive =
     uniqueArchives.find((a) => a.id === selectedArchiveId) ||
+    (initialUrlWeek ? uniqueArchives.find((a) => a.weekNumber === initialUrlWeek) : undefined) ||
     (uniqueArchives.length > 0 ? uniqueArchives[uniqueArchives.length - 1] : null);
+
+  const latestArchiveWeek =
+    uniqueArchives.length > 0 ? uniqueArchives[uniqueArchives.length - 1].weekNumber : undefined;
+
+  // Sync filters to /history URL query string so filtered links can be shared or reloaded cleanly
+  useSyncFilterUrl(
+    isActive,
+    '/history',
+    {
+      week:
+        activeArchive && activeArchive.weekNumber !== latestArchiveWeek
+          ? String(activeArchive.weekNumber)
+          : undefined,
+      role: roleFilter !== 'ALL' ? roleFilter : undefined,
+      member: memberFilter !== 'ALL' ? memberFilter : undefined,
+      q: searchQuery.trim() || undefined,
+    },
+    { debounceKeys: ['q'], debounceMs: 300 }
+  );
+
+  // Use the same canonical award/penalty evaluation as AwardLeaderboard (Top 3 + Chưa báo cáo / Báo cáo muộn)
+  const activeWeekAwardByAccountMap = React.useMemo(() => {
+    const map = new Map<string, WeeklyAwardSummary>();
+    if (!activeArchive) return map;
+    const list = getWeeklyAwardsForWeek(activeArchive.weekNumber, activeArchive.year || 2026);
+    list.forEach((a) => {
+      map.set(a.account.trim().toLowerCase(), a);
+    });
+    return map;
+  }, [activeArchive, getWeeklyAwardsForWeek]);
+
+  const formatAwardBonus = (award?: WeeklyAwardSummary): string => {
+    if (!award) return '';
+    if (award.bonusAmount && award.bonusAmount > 0) return `+${Math.round(award.bonusAmount / 1000)}K`;
+    if (award.topEffortRank === 1) return '+100K';
+    if (award.topEffortRank === 2) return '+50K';
+    if (award.topEffortRank === 3) return '+20K';
+    return '';
+  };
 
   // PO & Admin & PM check: PO, Admin, PM can finalize week & create archives
   const isPOOrAdmin = (u?: any): boolean => {
@@ -320,21 +374,156 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
     );
   }, [activeArchive, tasks]);
 
-  // Filter archived tasks by search & role
+  // Identify parent tasks that have subtasks in this archived week so we never double-count their effort
+  const archivedParentIdsWithSubtasks = React.useMemo(() => {
+    const set = new Set<string>();
+    archivedTasksSnapshot.forEach((t) => {
+      if (t.subtaskParentId) set.add(t.subtaskParentId);
+    });
+    return set;
+  }, [archivedTasksSnapshot]);
+
+  // Dynamic role order synced 100% with Admin's configured role order in AppContext (identical to WorkScheduleTable)
+  const sortedRoles = React.useMemo(() => {
+    return [...roles].sort((a, b) => {
+      const orderA = typeof a.order === 'number' ? a.order : 999;
+      const orderB = typeof b.order === 'number' ? b.order : 999;
+      return orderA - orderB;
+    });
+  }, [roles]);
+
+  const getRoleOrderRank = React.useCallback(
+    (roleCode?: string): number => {
+      if (!roleCode) return 999;
+      const rNorm = roleCode.trim().toLowerCase();
+      const idx = sortedRoles.findIndex(
+        (r) =>
+          r.code.toLowerCase() === rNorm ||
+          isSpecializationMatchingRole(r.code, roleCode)
+      );
+      if (idx !== -1) {
+        return typeof sortedRoles[idx].order === 'number'
+          ? (sortedRoles[idx].order as number)
+          : idx + 1;
+      }
+      return 999;
+    },
+    [sortedRoles]
+  );
+
+  // Fast lookup map: lowercase account -> User object (for name search & member dropdown)
+  const userByAccLowerMap = React.useMemo(() => {
+    const map = new Map<string, (typeof users)[number]>();
+    users.forEach((u) => {
+      if (u.account) {
+        map.set(u.account.trim().toLowerCase(), u);
+      }
+    });
+    return map;
+  }, [users]);
+
+  // Build searchable Member dropdown options from members active in the selected archived week
+  const memberDropdownOptions = React.useMemo(() => {
+    const participantMap = new Map<string, { account: string; name: string; specs: string[]; role?: string }>();
+
+    const registerAccount = (rawAcc?: string) => {
+      const clean = (rawAcc || '').trim();
+      if (!clean || clean.toLowerCase() === 'unassigned') return;
+      const key = clean.toLowerCase();
+      if (participantMap.has(key)) return;
+      const u = userByAccLowerMap.get(key);
+      participantMap.set(key, {
+        account: u?.account || clean,
+        name: u?.name || clean,
+        specs: u?.specializations && u.specializations.length > 0 ? u.specializations : [],
+        role: u?.role,
+      });
+    };
+
+    archivedTasksSnapshot.forEach((t) => {
+      if (roleFilter !== 'ALL' && !isSpecializationMatchingRole(t.role, roleFilter)) {
+        // Still allow supporters matching roleFilter
+        (t.supporterAccounts || []).forEach((sp) => {
+          const u = userByAccLowerMap.get(sp.trim().toLowerCase());
+          if (u?.specializations?.some((s) => isSpecializationMatchingRole(s, roleFilter))) {
+            registerAccount(sp);
+          }
+        });
+        return;
+      }
+      registerAccount(t.assigneeAccount);
+      (t.supporterAccounts || []).forEach((sp) => registerAccount(sp));
+    });
+
+    // Keep currently selected member visible even if switching weeks/roles
+    if (memberFilter !== 'ALL' && !participantMap.has(memberFilter.toLowerCase())) {
+      registerAccount(memberFilter);
+    }
+
+    const sortedMembers = Array.from(participantMap.values()).sort((a, b) =>
+      a.name.localeCompare(b.name, 'vi')
+    );
+
+    return [
+      { value: 'ALL', label: 'Tất cả Thành viên' },
+      ...sortedMembers.map((m) => ({
+        value: m.account,
+        label: `${m.name} (${m.account})`,
+        subLabel: m.specs.length > 0 ? `@${m.account} · ${m.specs.join(', ')}` : `@${m.account}`,
+      })),
+    ];
+  }, [archivedTasksSnapshot, roleFilter, memberFilter, userByAccLowerMap]);
+
+  // Filter archived tasks by search (title, code, role, account & full Vietnamese name), role & member
   const filteredArchivedTasks = React.useMemo(() => {
+    const qRaw = searchQuery.trim().toLowerCase();
+    const qNorm = normalizeSearchText(searchQuery);
+    const memberFilterLower = memberFilter !== 'ALL' ? memberFilter.trim().toLowerCase() : '';
+
+    const matchesMemberText = (acc?: string): boolean => {
+      if (!acc) return false;
+      const accLower = acc.trim().toLowerCase();
+      if (accLower.includes(qRaw) || normalizeSearchText(acc).includes(qNorm)) return true;
+      const u = userByAccLowerMap.get(accLower);
+      if (u?.name) {
+        if (u.name.toLowerCase().includes(qRaw) || normalizeSearchText(u.name).includes(qNorm)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     return archivedTasksSnapshot.filter((t) => {
-      if (roleFilter !== 'ALL' && t.role !== roleFilter) return false;
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const matchTitle = t.title.toLowerCase().includes(q);
-        const matchAssignee = (t.assigneeAccount || '').toLowerCase().includes(q);
-        const matchSupporter = (t.supporterAccounts || []).some((sp) => sp.toLowerCase().includes(q));
-        const matchRole = t.role.toLowerCase().includes(q);
-        if (!matchTitle && !matchAssignee && !matchRole && !matchSupporter) return false;
+      if (roleFilter !== 'ALL' && !isSpecializationMatchingRole(t.role, roleFilter)) {
+        const hasMatchingSupporterRole = (t.supporterAccounts || []).some((sp) => {
+          const u = userByAccLowerMap.get(sp.trim().toLowerCase());
+          return u?.specializations?.some((s) => isSpecializationMatchingRole(s, roleFilter));
+        });
+        if (!hasMatchingSupporterRole) return false;
+      }
+
+      if (memberFilterLower) {
+        const isPrimary = (t.assigneeAccount || '').trim().toLowerCase() === memberFilterLower;
+        const isSupporter = (t.supporterAccounts || []).some(
+          (sp) => sp.trim().toLowerCase() === memberFilterLower
+        );
+        if (!isPrimary && !isSupporter) return false;
+      }
+
+      if (qRaw) {
+        const matchTitle =
+          t.title.toLowerCase().includes(qRaw) || normalizeSearchText(t.title).includes(qNorm);
+        const matchCode = (t.code || '').toLowerCase().includes(qRaw);
+        const matchRole = t.role.toLowerCase().includes(qRaw);
+        const matchAssignee = matchesMemberText(t.assigneeAccount);
+        const matchSupporter = (t.supporterAccounts || []).some((sp) => matchesMemberText(sp));
+        if (!matchTitle && !matchCode && !matchRole && !matchAssignee && !matchSupporter) {
+          return false;
+        }
       }
       return true;
     });
-  }, [archivedTasksSnapshot, roleFilter, searchQuery]);
+  }, [archivedTasksSnapshot, roleFilter, memberFilter, searchQuery, userByAccLowerMap]);
 
   // Group filtered archived tasks by Role and sort in standard engineering order (including Collab members)
   const tasksByRole = React.useMemo(() => {
@@ -370,6 +559,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
         t.supporterAccounts.forEach((supAcc) => {
           const cleanSupAcc = supAcc.trim();
           if (t.assigneeAccount && cleanSupAcc.toLowerCase() === t.assigneeAccount.trim().toLowerCase()) return;
+          if (memberFilter !== 'ALL' && cleanSupAcc.toLowerCase() !== memberFilter.trim().toLowerCase()) return;
           const supUser = users.find((u) => u.account.trim().toLowerCase() === cleanSupAcc.toLowerCase());
           if (!supUser) return;
 
@@ -381,6 +571,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
               : [t.role];
 
           supRoles.forEach((sRole) => {
+            if (roleFilter !== 'ALL' && !isSpecializationMatchingRole(sRole, roleFilter)) return;
             const sKey = findMatchingRoleKey(sRole);
             const sList = roleMap.get(sKey);
             if (sList) {
@@ -409,7 +600,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
     });
 
     return groups;
-  }, [filteredArchivedTasks, users]);
+  }, [filteredArchivedTasks, users, memberFilter, roleFilter, getRoleOrderRank]);
 
   const completedCount = React.useMemo(() => {
     return archivedTasksSnapshot.filter((t) => (t.completionPercentage || 0) >= 100).length;
@@ -483,7 +674,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
       {/* Integrated Week Archive Section Container */}
       <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] relative">
         {/* Header & Controls Toolbar */}
-        <div className="p-4 sm:p-5 border-b border-[#E8E9EF] dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3 relative z-30">
+        <div className="p-4 sm:p-5 border-b border-[#E8E9EF] dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3 relative z-10">
           <div className="flex items-center gap-2">
             <FolderArchive className="w-5 h-5 text-[#FFA940] shrink-0" />
             <h3 className="text-sm font-bold text-[#1D202A] dark:text-slate-100">
@@ -492,17 +683,27 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
             </h3>
           </div>
 
-          {/* Search, Week Selector Dropdown & Role Filter */}
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="relative min-w-[200px]">
-              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#838899]" />
+          {/* Search, Week Selector Dropdown, Member Filter & Role Filter */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-[210px] sm:min-w-[230px]">
+              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#838899] pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Tìm task trong lịch sử..."
-                className="w-full h-[32px] pl-8 pr-3 bg-[#F8FAFB] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] text-xs text-[#1D202A] dark:text-slate-200 focus:bg-white focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF]"
+                placeholder="Tìm task, tên hoặc @account..."
+                className="w-full h-[32px] pl-8 pr-7 bg-[#F8FAFB] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] text-xs text-[#1D202A] dark:text-slate-200 placeholder:text-[#A2A6B4] focus:bg-white dark:focus:bg-slate-900 focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] transition"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[#A2A6B4] hover:text-[#1D202A] dark:hover:text-slate-200 p-0.5 cursor-pointer"
+                  title="Xóa từ khóa tìm kiếm"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             {/* Week Selector Dropdown */}
@@ -521,15 +722,43 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
               />
             )}
 
-            {/* Role Filter Dropdown */}
+            {/* Searchable Member Filter Dropdown */}
+            <Dropdown
+              value={memberFilter}
+              onChange={setMemberFilter}
+              options={memberDropdownOptions}
+              searchable
+              icon={<User className="w-3.5 h-3.5 text-[#838899]" />}
+              buttonClassName={`min-w-[165px] max-w-[230px] ${
+                memberFilter !== 'ALL' ? 'border-[#1890FF] text-[#1890FF] font-semibold' : ''
+              }`}
+            />
+
+            {/* Role Filter Dropdown (synced with Admin role order) */}
             <Dropdown
               value={roleFilter}
               onChange={setRoleFilter}
               options={[
                 { value: 'ALL', label: 'Tất cả Role' },
-                ...roles.map((r) => ({ value: r.code, label: `Role: ${r.code}` })),
+                ...sortedRoles.map((r) => ({ value: r.code, label: `Role: ${r.code}` })),
               ]}
             />
+
+            {(searchQuery.trim() !== '' || memberFilter !== 'ALL' || roleFilter !== 'ALL') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setMemberFilter('ALL');
+                  setRoleFilter('ALL');
+                }}
+                className="inline-flex items-center gap-1 h-[32px] px-2.5 text-xs font-medium text-[#838899] hover:text-[#FF4D4F] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[#FFF2F0] dark:hover:bg-rose-950/40 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#FFCCC7] rounded-[8px] transition cursor-pointer shrink-0"
+                title="Đặt lại toàn bộ bộ lọc"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Xóa lọc</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -694,25 +923,46 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
                           }
                         });
 
-                        const accountGroups = Array.from(tasksByAccountMap.entries()).sort(([accA], [accB]) => {
-                          if (!accA) return 1;
-                          if (!accB) return -1;
-                          const userA = users.find((u) => u.account.trim().toLowerCase() === accA.toLowerCase());
-                          const userB = users.find((u) => u.account.trim().toLowerCase() === accB.toLowerCase());
+                        const accountGroups = Array.from(tasksByAccountMap.entries())
+                          .filter(([acc]) =>
+                            memberFilter === 'ALL'
+                              ? true
+                              : acc.trim().toLowerCase() === memberFilter.trim().toLowerCase()
+                          )
+                          .sort(([accA], [accB]) => {
+                            if (!accA) return 1;
+                            if (!accB) return -1;
+                            const userA = users.find((u) => u.account.trim().toLowerCase() === accA.toLowerCase());
+                            const userB = users.find((u) => u.account.trim().toLowerCase() === accB.toLowerCase());
 
-                          const rankA = getUserLevelRank(userA?.role);
-                          const rankB = getUserLevelRank(userB?.role);
+                            const rankA = getUserLevelRank(userA?.role);
+                            const rankB = getUserLevelRank(userB?.role);
 
-                          if (rankA !== rankB) {
-                            return rankA - rankB;
-                          }
+                            if (rankA !== rankB) {
+                              return rankA - rankB;
+                            }
 
-                          return accA.localeCompare(accB, undefined, { sensitivity: 'base' });
-                        });
+                            return accA.localeCompare(accB, undefined, { sensitivity: 'base' });
+                          });
 
-                        const roleTotalEffort = accountGroups.reduce((accTotal, [acc, accTasks]) => {
-                          return accTotal + accTasks.reduce((mTotal, curr) => mTotal + (curr.completionPercentage === 0 ? 0 : getMemberTaskEffort(curr, acc)), 0);
-                        }, 0);
+                        if (accountGroups.length === 0) return null;
+
+                        const roleTotalEffort = Math.round(
+                          accountGroups.reduce((accTotal, [acc, accTasks]) => {
+                            return (
+                              accTotal +
+                              accTasks.reduce((mTotal, curr) => {
+                                if (archivedParentIdsWithSubtasks.has(curr.id)) return mTotal;
+                                return (
+                                  mTotal +
+                                  (curr.completionPercentage === 0
+                                    ? 0
+                                    : getMemberTaskEffort(curr, acc))
+                                );
+                              }, 0)
+                            );
+                          }, 0) * 100
+                        ) / 100;
 
                         const totalRoleTaskCount = accountGroups.reduce((accTotal, [_, accTasks]) => accTotal + accTasks.length, 0);
 
@@ -768,6 +1018,15 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
                                             >
                                               <FormattedTaskTitle title={t.title} />
                                             </span>
+
+                                            {archivedParentIdsWithSubtasks.has(t.id) && (
+                                              <span
+                                                className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 font-semibold text-[9.5px] shrink-0"
+                                                title="Task cha tự động tổng hợp từ các subtask con (không cộng trùng vào tổng Effort)"
+                                              >
+                                                Task cha (gộp subtask)
+                                              </span>
+                                            )}
 
                                             {(() => {
                                               const linkedTicket = getLinkedTicket(t);
@@ -894,25 +1153,50 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
 
                                       <td className="py-3 px-3 text-center">
                                         {(() => {
-                                          const assigneeAward = activeArchive.awards.find(
-                                            (a) => a.account.toLowerCase() === (currentAcc || '').toLowerCase()
+                                          const assigneeAward = activeWeekAwardByAccountMap.get(
+                                            (currentAcc || '').trim().toLowerCase()
                                           );
-                                          const isTopEffort = assigneeAward?.isTopEffort || false;
-                                          const isLate = assigneeAward?.isLate || t.isSubmittedLate || false;
+                                          const isTopEffort = Boolean(assigneeAward?.isTopEffort);
+                                          const isMissing = Boolean(assigneeAward?.isMissingReport);
+                                          const isLateSub =
+                                            Boolean(assigneeAward?.isLateSubmission) ||
+                                            Boolean(t.isSubmittedLate) ||
+                                            (Boolean(assigneeAward?.isLate) && !isMissing);
+                                          const bonusLabel = formatAwardBonus(assigneeAward);
 
                                           return (
-                                            <div className="flex items-center justify-center gap-1">
+                                            <div className="flex items-center justify-center gap-1 flex-wrap">
                                               {isTopEffort && (
-                                                <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 border border-emerald-300 text-[10px] font-bold rounded-full inline-flex items-center gap-1">
-                                                  <Award className="w-3 h-3 text-emerald-600" /> THƯỞNG
+                                                <span
+                                                  className="px-2 py-0.5 bg-emerald-100 text-emerald-700 border border-emerald-300 text-[10px] font-bold rounded-full inline-flex items-center gap-1 whitespace-nowrap"
+                                                  title={`Top ${assigneeAward?.topEffortRank || ''} Effort (${assigneeAward?.totalEffort || 0}h)`}
+                                                >
+                                                  <Award className="w-3 h-3 text-emerald-600 shrink-0" />
+                                                  <span>
+                                                    Top {assigneeAward?.topEffortRank || 1}
+                                                    {bonusLabel ? ` (${bonusLabel})` : ''}
+                                                  </span>
                                                 </span>
                                               )}
-                                              {isLate && (
-                                                <span className="px-2 py-0.5 bg-red-100 text-red-700 border border-red-300 text-[10px] font-bold rounded-full inline-flex items-center gap-1">
-                                                  <AlertTriangle className="w-3 h-3 text-red-500" /> PHẠT
+                                              {isMissing && (
+                                                <span
+                                                  className="px-2 py-0.5 bg-red-100 text-red-700 border border-red-300 text-[10px] font-bold rounded-full inline-flex items-center gap-1 whitespace-nowrap"
+                                                  title={assigneeAward?.penaltyReason || 'Chưa báo cáo trước 22:00 CN'}
+                                                >
+                                                  <AlertTriangle className="w-3 h-3 text-red-500 shrink-0" />
+                                                  <span>Chưa báo cáo</span>
                                                 </span>
                                               )}
-                                              {!isTopEffort && !isLate && (
+                                              {isLateSub && (
+                                                <span
+                                                  className="px-2 py-0.5 bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-bold rounded-full inline-flex items-center gap-1 whitespace-nowrap"
+                                                  title={assigneeAward?.penaltyReason || 'Báo cáo muộn sau 22:00 CN'}
+                                                >
+                                                  <Clock className="w-3 h-3 text-amber-600 shrink-0" />
+                                                  <span>Báo cáo muộn</span>
+                                                </span>
+                                              )}
+                                              {!isTopEffort && !isMissing && !isLateSub && (
                                                 <span className="text-[10px] text-slate-400 font-normal">
                                                   Đúng hạn
                                                 </span>
@@ -1031,20 +1315,41 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
                       }
                     });
 
-                    const accountGroups = Array.from(tasksByAccountMap.entries()).sort(([accA], [accB]) => {
-                      if (!accA) return 1;
-                      if (!accB) return -1;
-                      const userA = users.find((u) => u.account.trim().toLowerCase() === accA.toLowerCase());
-                      const userB = users.find((u) => u.account.trim().toLowerCase() === accB.toLowerCase());
-                      const rankA = getUserLevelRank(userA?.role);
-                      const rankB = getUserLevelRank(userB?.role);
-                      if (rankA !== rankB) return rankA - rankB;
-                      return accA.localeCompare(accB, undefined, { sensitivity: 'base' });
-                    });
+                    const accountGroups = Array.from(tasksByAccountMap.entries())
+                      .filter(([acc]) =>
+                        memberFilter === 'ALL'
+                          ? true
+                          : acc.trim().toLowerCase() === memberFilter.trim().toLowerCase()
+                      )
+                      .sort(([accA], [accB]) => {
+                        if (!accA) return 1;
+                        if (!accB) return -1;
+                        const userA = users.find((u) => u.account.trim().toLowerCase() === accA.toLowerCase());
+                        const userB = users.find((u) => u.account.trim().toLowerCase() === accB.toLowerCase());
+                        const rankA = getUserLevelRank(userA?.role);
+                        const rankB = getUserLevelRank(userB?.role);
+                        if (rankA !== rankB) return rankA - rankB;
+                        return accA.localeCompare(accB, undefined, { sensitivity: 'base' });
+                      });
 
-                    const roleTotalEffort = accountGroups.reduce((accTotal, [acc, accTasks]) => {
-                      return accTotal + accTasks.reduce((mTotal, curr) => mTotal + (curr.completionPercentage === 0 ? 0 : getMemberTaskEffort(curr, acc)), 0);
-                    }, 0);
+                    if (accountGroups.length === 0) return null;
+
+                    const roleTotalEffort = Math.round(
+                      accountGroups.reduce((accTotal, [acc, accTasks]) => {
+                        return (
+                          accTotal +
+                          accTasks.reduce((mTotal, curr) => {
+                            if (archivedParentIdsWithSubtasks.has(curr.id)) return mTotal;
+                            return (
+                              mTotal +
+                              (curr.completionPercentage === 0
+                                ? 0
+                                : getMemberTaskEffort(curr, acc))
+                            );
+                          }, 0)
+                        );
+                      }, 0) * 100
+                    ) / 100;
 
                     const totalRoleTaskCount = accountGroups.reduce((accTotal, [_, accTasks]) => accTotal + accTasks.length, 0);
 
@@ -1065,9 +1370,16 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
                                 const milestone = milestones.find((m) => m.id === t.milestoneId);
                                 const unreadNotes = hasUnreadNote(t);
                                 const currentAcc = acc || t.assigneeAccount;
-                                const assigneeAward = activeArchive.awards.find((a) => a.account.toLowerCase() === (currentAcc || '').toLowerCase());
-                                const isTopEffort = assigneeAward?.isTopEffort || false;
-                                const isLate = assigneeAward?.isLate || t.isSubmittedLate || false;
+                                const assigneeAward = activeWeekAwardByAccountMap.get(
+                                  (currentAcc || '').trim().toLowerCase()
+                                );
+                                const isTopEffort = Boolean(assigneeAward?.isTopEffort);
+                                const isMissing = Boolean(assigneeAward?.isMissingReport);
+                                const isLateSub =
+                                  Boolean(assigneeAward?.isLateSubmission) ||
+                                  Boolean(t.isSubmittedLate) ||
+                                  (Boolean(assigneeAward?.isLate) && !isMissing);
+                                const bonusLabel = formatAwardBonus(assigneeAward);
                                 const effectiveEffort = t.completionPercentage === 0 ? 0 : getMemberTaskEffort(t, currentAcc);
                                 const accEffort = calculateTaskAccumulatedEffort(t, tasks, weeklyArchives);
                                 const assigneeUser = users.find((u) => u.account.toLowerCase() === (currentAcc || '').toLowerCase());
@@ -1166,16 +1478,25 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({ onOpenTaskModa
                                       </div>
                                     </div>
 
-                                    {(isTopEffort || isLate) && (
-                                      <div className="flex items-center gap-1 pt-1">
+                                    {(isTopEffort || isMissing || isLateSub) && (
+                                      <div className="flex items-center gap-1 pt-1 flex-wrap">
                                         {isTopEffort && (
                                           <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 border border-emerald-300 text-[9px] font-bold rounded-full inline-flex items-center gap-1">
-                                            <Award className="w-3 h-3 text-emerald-600" /> THƯỞNG
+                                            <Award className="w-3 h-3 text-emerald-600" />
+                                            <span>
+                                              Top {assigneeAward?.topEffortRank || 1}
+                                              {bonusLabel ? ` (${bonusLabel})` : ''}
+                                            </span>
                                           </span>
                                         )}
-                                        {isLate && (
+                                        {isMissing && (
                                           <span className="px-2 py-0.5 bg-red-100 text-red-700 border border-red-300 text-[9px] font-bold rounded-full inline-flex items-center gap-1">
-                                            <AlertTriangle className="w-3 h-3 text-red-500" /> PHẠT
+                                            <AlertTriangle className="w-3 h-3 text-red-500" /> Chưa báo cáo
+                                          </span>
+                                        )}
+                                        {isLateSub && (
+                                          <span className="px-2 py-0.5 bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-bold rounded-full inline-flex items-center gap-1">
+                                            <Clock className="w-3 h-3 text-amber-600" /> Báo cáo muộn
                                           </span>
                                         )}
                                       </div>

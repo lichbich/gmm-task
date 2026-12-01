@@ -278,6 +278,7 @@ interface AppContextType {
   resetSimulatedTime: () => void;
   
   weeklyAwards: WeeklyAwardSummary[];
+  getWeeklyAwardsForWeek: (targetWeek: number, targetYear?: number) => WeeklyAwardSummary[];
   selectedWeek: number;
   setSelectedWeek: (week: number) => void;
   selectedYear: number;
@@ -3100,17 +3101,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const isSundayNoonOrLater = now.getTime() >= sundayNoon.getTime();
+    const isCompleted100 = completionPercentage >= 100;
     const finalStatus: TaskStatus =
       isSundayNoonOrLater || status === 'Done'
         ? 'Done'
-        : completionPercentage === 100
+        : isCompleted100
         ? 'Done'
         : completionPercentage > 0
         ? 'In Progress'
         : 'To do';
 
-    const isDone = finalStatus === 'Done' || completionPercentage === 100;
-    const isOfficialReport = isDone || isSundayNoonOrLater;
+    const isDone = finalStatus === 'Done' || isCompleted100;
+    // Task đạt 100% tiến trình (trong tuần) tự động được coi là đã báo cáo xong;
+    // Task < 100% chỉ tính là nộp báo cáo tuần chính thức kể từ cổng báo cáo CN (>= 12:00 CN)
+    const isOfficialReport = isCompleted100 || isSundayNoonOrLater;
     const isLate = now.getTime() > deadline.getTime();
 
     const authorName = authSession?.name || 'Người phụ trách';
@@ -3183,6 +3187,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const existingLogs = Array.isArray(t.activityLogs) ? t.activityLogs : [];
 
+      const prevSubmittedMs = t.lastSubmittedAt ? new Date(t.lastSubmittedAt).getTime() : null;
+      const hasPrevValidSubmit = prevSubmittedMs !== null && !Number.isNaN(prevSubmittedMs);
+      const wasAlready100BeforeDeadline =
+        (t.completionPercentage || 0) >= 100 &&
+        (!hasPrevValidSubmit || prevSubmittedMs! <= deadline.getTime()) &&
+        !t.isSubmittedLate;
+      const wasReportedOnTimeBefore =
+        hasPrevValidSubmit &&
+        prevSubmittedMs! >= sundayNoon.getTime() &&
+        prevSubmittedMs! <= deadline.getTime() &&
+        !t.isSubmittedLate;
+
+      // Rule:
+      // - Task đã Done 100% từ trước 22:00 CN hoặc đã nộp báo cáo đúng hạn (12:00–22:00 CN) -> không bị tính muộn.
+      // - Chưa xong 100% & chưa nộp trước 22:00 CN, nhưng bấm báo cáo sau 22:00 CN (trước khi Admin/PO chốt tuần) -> Nộp muộn.
+      // - Cập nhật tiến độ trong tuần (< 100%, trước 12:00 CN) -> chưa phải nộp báo cáo tuần chính thức (giữ nguyên lastSubmittedAt cũ).
+      const nextLastSubmittedAt = isOfficialReport ? now.toISOString() : t.lastSubmittedAt;
+      const nextIsSubmittedLate = isOfficialReport
+        ? (wasAlready100BeforeDeadline || wasReportedOnTimeBefore ? false : isLate)
+        : t.isSubmittedLate;
+
       updatedReportTask = {
         ...t,
         actualEffort: finalTotalActualEffort,
@@ -3192,8 +3217,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         startDate: finalStartDate,
         endDate: finalEndDate,
         notes: notes !== undefined ? notes : t.notes,
-        lastSubmittedAt: isOfficialReport ? now.toISOString() : t.lastSubmittedAt,
-        isSubmittedLate: isOfficialReport ? (isDone ? false : isLate) : t.isSubmittedLate,
+        lastSubmittedAt: nextLastSubmittedAt,
+        isSubmittedLate: nextIsSubmittedLate,
         updatedAt: nowIso,
         updatedBy: updaterDisplay,
         activityLogs: [logEntry, ...existingLogs],
@@ -4126,6 +4151,57 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
+  const TOP_EFFORT_BONUSES: Record<1 | 2 | 3, number> = {
+    1: 100000,
+    2: 50000,
+    3: 20000,
+  };
+
+  // Helper to apply Top 3 Effort ranking with TIES (Dense Ranking: 1: +100K, 2: +50K, 3: +20K).
+  // All members sharing the 1st / 2nd / 3rd highest positive effort receive the same Top rank & bonus!
+  const applyTopThreeEffortRanks = (
+    list: WeeklyAwardSummary[],
+    isFinalized: boolean
+  ): WeeklyAwardSummary[] => {
+    const sorted = [...list].sort((a, b) => {
+      if (b.totalEffort !== a.totalEffort) return b.totalEffort - a.totalEffort;
+      if (Boolean(a.isLate) !== Boolean(b.isLate)) return a.isLate ? 1 : -1;
+      if (b.submittedCount !== a.submittedCount) return b.submittedCount - a.submittedCount;
+      return a.userName.localeCompare(b.userName, 'vi');
+    });
+
+    // Distinct positive effort tiers in descending order (Dense Ranking)
+    const distinctPositiveEfforts: number[] = [];
+    sorted.forEach((item) => {
+      if (item.totalEffort > 0 && !distinctPositiveEfforts.includes(item.totalEffort)) {
+        distinctPositiveEfforts.push(item.totalEffort);
+      }
+    });
+
+    const topEffortTierToRank = new Map<number, 1 | 2 | 3>();
+    distinctPositiveEfforts.slice(0, 3).forEach((eff, idx) => {
+      topEffortTierToRank.set(eff, (idx + 1) as 1 | 2 | 3);
+    });
+
+    return sorted.map((item) => {
+      const rank = item.totalEffort > 0 ? topEffortTierToRank.get(item.totalEffort) : undefined;
+      if (isFinalized && rank) {
+        return {
+          ...item,
+          isTopEffort: true,
+          topEffortRank: rank,
+          bonusAmount: TOP_EFFORT_BONUSES[rank],
+        };
+      }
+      return {
+        ...item,
+        isTopEffort: false,
+        topEffortRank: undefined,
+        bonusAmount: undefined,
+      };
+    });
+  };
+
   // Helper to calculate weekly awards (with optional reward/penalty enablement)
   const calculateWeeklyAwardsForWeek = (
     targetWeek: number,
@@ -4147,7 +4223,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         totalEffort: number;
         count: number;
         total: number;
-        isLate: boolean;
+        lateCount: number;
         hasUnsubmitted: boolean;
         lastSubmittedAt?: string;
       }
@@ -4161,12 +4237,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         totalEffort: 0,
         count: 0,
         total: 0,
-        isLate: false,
+        lateCount: 0,
         hasUnsubmitted: false,
       });
     });
 
+    // Identify container parent tasks that have subtasks in this week so we NEVER double-count
+    // parent effort (which is auto-aggregated from subtasks) or phantom parent task counts!
+    const parentIdsWithSubtasks = new Set<string>();
+    currentWeekTasks.forEach((t) => {
+      if (t.subtaskParentId) {
+        parentIdsWithSubtasks.add(t.subtaskParentId);
+      }
+    });
+
     currentWeekTasks.forEach((task) => {
+      // Skip container parent tasks whose subtasks are already present in this week
+      if (parentIdsWithSubtasks.has(task.id)) return;
+
       // Gather all distinct participants (assignee and supporters)
       const participantAccounts = new Set<string>();
       if (task.assigneeAccount && task.assigneeAccount.trim() !== '') {
@@ -4182,12 +4270,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (participantAccounts.size === 0) return;
 
-      const effectiveEffort = (task.completionPercentage === 0) ? 0 : (task.actualEffort || 0);
-      const isTaskDone = task.status === 'Done' || task.completionPercentage === 100;
-      const isTaskReported =
-        isTaskDone ||
-        (!!task.lastSubmittedAt &&
-          new Date(task.lastSubmittedAt).getTime() >= sundayNoon.getTime());
+      const submittedMs = task.lastSubmittedAt ? new Date(task.lastSubmittedAt).getTime() : null;
+      const hasValidSubmitTime = submittedMs !== null && !Number.isNaN(submittedMs);
+      const isCompleted100 = (task.completionPercentage || 0) >= 100;
+
+      // Rule:
+      // 1. Task đã hoàn thành 100% tiến trình mặc định coi là đã báo cáo xong (không cần bấm lại vào CN).
+      // 2. Task < 100% phải bấm báo cáo trong cổng báo cáo CN (>= 12:00 CN):
+      //    - Bấm trước 22:00 CN -> Đúng hạn
+      //    - Bấm sau 22:00 CN (trước khi chốt tuần) -> Nộp muộn
+      //    - Đến lúc chốt tuần vẫn chưa bấm báo cáo -> Chưa nộp
+      const isSubmittedInReportWindow =
+        hasValidSubmitTime && submittedMs! >= sundayNoon.getTime();
+      const isTaskReported = isCompleted100 || isSubmittedInReportWindow;
+      const isTaskLateSubmission =
+        isTaskReported &&
+        (Boolean(task.isSubmittedLate) ||
+          (hasValidSubmitTime && submittedMs! > deadline.getTime()));
 
       // Credit individual member effort and status to every participant
       activeUsers.forEach((u) => {
@@ -4197,38 +4296,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           totalEffort: 0,
           count: 0,
           total: 0,
-          isLate: false,
+          lateCount: 0,
           hasUnsubmitted: false,
         };
 
         const memberEffort = task.completionPercentage === 0 ? 0 : getMemberTaskEffort(task, u.account);
 
         entry.total += 1;
-        entry.totalEffort = Math.round((entry.totalEffort + memberEffort) * 100) / 100;
 
+        // Rule: Chỉ cộng effort của những task ĐÃ ĐƯỢC BÁO CÁO (task chưa báo cáo không cộng effort vì số liệu chưa xác nhận)
         if (isTaskReported) {
           entry.count += 1;
+          entry.totalEffort = Math.round((entry.totalEffort + memberEffort) * 100) / 100;
           if (task.lastSubmittedAt) {
             entry.lastSubmittedAt = task.lastSubmittedAt;
           }
-          if (task.isSubmittedLate && !isTaskDone) {
-            entry.isLate = true;
+          if (isTaskLateSubmission) {
+            entry.lateCount += 1;
           }
         } else {
           entry.hasUnsubmitted = true;
-          if (isPastDeadline) {
-            entry.isLate = true;
-          }
         }
         userEffortMap.set(u.account, entry);
       });
-    });
-
-    let maxEffort = 0;
-    userEffortMap.forEach((val) => {
-      if (val.totalEffort > maxEffort) {
-        maxEffort = val.totalEffort;
-      }
     });
 
     const awards: WeeklyAwardSummary[] = [];
@@ -4238,26 +4328,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         totalEffort: 0,
         count: 0,
         total: 0,
-        isLate: false,
+        lateCount: 0,
         hasUnsubmitted: false,
       };
 
-      const isMissingReport = isPastDeadline && stats.total > 0 && stats.count < stats.total;
-      const isLateSubmission = stats.isLate && !isMissingReport;
+      const isMissingReport =
+        (isPastDeadline || isFinalized) && stats.total > 0 && stats.count < stats.total;
+      const isLateSubmission = stats.lateCount > 0;
 
-      let penaltyType: 'LATE' | 'MISSING' | 'NONE' = 'NONE';
+      let penaltyType: 'LATE' | 'MISSING' | 'BOTH' | 'NONE' = 'NONE';
       let penaltyReason = '';
 
       if (isFinalized) {
-        if (isMissingReport) {
+        if (isMissingReport && isLateSubmission) {
+          penaltyType = 'BOTH';
+          penaltyReason = `Chưa báo cáo (${stats.count}/${stats.total} task) & Báo cáo muộn ${stats.lateCount} task sau 22:00 CN`;
+        } else if (isMissingReport) {
           penaltyType = 'MISSING';
-          penaltyReason = `Chưa nộp báo cáo (${stats.count}/${stats.total} task) quá hạn 22:00 CN`;
+          penaltyReason = `Chưa báo cáo (${stats.count}/${stats.total} task) trước 22:00 CN`;
         } else if (isLateSubmission) {
           penaltyType = 'LATE';
-          penaltyReason = `Nộp báo cáo muộn sau 22:00 CN`;
+          penaltyReason = `Báo cáo muộn ${stats.lateCount} task sau 22:00 CN`;
         }
       }
 
+      // Rule 3: Người có effort cao nằm trong Top 3 nhưng không bấm báo cáo hoặc nộp muộn sau 22:00 CN vẫn bị tính lỗi và phạt bình thường
       awards.push({
         account: u.account,
         userName: u.name,
@@ -4266,41 +4361,318 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         totalEffort: stats.totalEffort,
         submittedCount: stats.count,
         totalTasks: stats.total,
-        isTopEffort: isFinalized && maxEffort > 0 && stats.totalEffort === maxEffort,
-        isLate: isFinalized && (stats.isLate || isMissingReport),
+        isTopEffort: false,
+        isLate: isFinalized && (isLateSubmission || isMissingReport),
         lastSubmittedAt: stats.lastSubmittedAt,
         isMissingReport: isFinalized && isMissingReport,
+        isLateSubmission: isFinalized && isLateSubmission,
+        lateCount: isFinalized ? stats.lateCount : 0,
         penaltyType,
         penaltyReason,
       });
     });
 
-    return awards.sort((a, b) => b.totalEffort - a.totalEffort);
+    // Rule 2: Top 3 người có effort nhiều nhất (xếp từ nhiều tới ít: #1 +100K, #2 +50K, #3 +20K)
+    return applyTopThreeEffortRanks(awards, isFinalized);
   };
 
-  // Compute Weekly Award Summaries
-  const computeWeeklyAwards = (): WeeklyAwardSummary[] => {
-    const isFinalized = weeklyArchives.some(
-      (a) => a.weekNumber === selectedWeek && a.year === selectedYear
-    );
-
+  // Compute Weekly Award Summaries for any target week (without mutating global selectedWeek)
+  const getWeeklyAwardsForWeek = (
+    targetWeek: number,
+    targetYear: number = selectedYear
+  ): WeeklyAwardSummary[] => {
     const archive = weeklyArchives.find(
-      (a) => a.weekNumber === selectedWeek && a.year === selectedYear
+      (a) => a.weekNumber === targetWeek && (a.year || targetYear) === targetYear
     );
 
     if (archive && archive.awards) {
-      // Exclude disabled accounts from historical archive view
-      return archive.awards.filter(
-        (w) =>
-          !users.some(
-            (u) =>
-              u.account.toLowerCase() === w.account.toLowerCase() &&
-              (u.disabled || u.status === 'disabled')
-          )
-      );
+      const archYear = archive.year || targetYear;
+      const weekKey = getWeeklyHistoryKey(targetWeek, archYear);
+      const sundayNoonMs = getWeekSundayNoon(targetWeek, archYear).getTime();
+      const deadlineMs = getWeekDeadline(targetWeek, archYear).getTime();
+      const weekStartMs = deadlineMs - 7 * 24 * 60 * 60 * 1000;
+
+      // Build the COMPLETE deduplicated task set for this archived week (matching WorkHistoryView):
+      // Older archives' `tasksSnapshot` only stored Done (100%) tasks while rolled-over <100% tasks
+      // (including tasks that WERE officially reported on Sunday!) have their frozen week state
+      // stored inside `task.weeklyHistory[weekKey]`. Merging both guarantees <100% reported tasks
+      // are NEVER dropped and legacy consolidated clones are NEVER double-counted.
+      const snapshot = Array.isArray(archive.tasksSnapshot) ? archive.tasksSnapshot : [];
+      const archivedTaskMap = new Map<string, Task>();
+
+      const findMatchingLiveTask = (snapTask: Task): Task | undefined => {
+        const byId = tasks.find((t) => t.id === snapTask.id);
+        if (byId) return byId;
+        if (snapTask.parentTaskId) {
+          const byParent = tasks.find((t) => t.id === snapTask.parentTaskId);
+          if (byParent) return byParent;
+        }
+        const snapCode = (snapTask.code || '').trim().toLowerCase();
+        if (snapCode) {
+          const byCode = tasks.find(
+            (t) =>
+              t.code &&
+              t.code.trim().toLowerCase() === snapCode &&
+              Boolean(t.subtaskParentId || t.isSubtask) ===
+                Boolean(snapTask.subtaskParentId || snapTask.isSubtask)
+          );
+          if (byCode) return byCode;
+        }
+        const snapTitle = (snapTask.title || '').trim().toLowerCase();
+        const snapRole = (snapTask.role || '').trim().toLowerCase();
+        const snapAssignee = (snapTask.assigneeAccount || '').trim().toLowerCase();
+        if (snapTitle) {
+          return tasks.find((t) => {
+            if (!t.weeklyHistory?.[weekKey]) return false;
+            return (
+              (t.title || '').trim().toLowerCase() === snapTitle &&
+              (t.role || '').trim().toLowerCase() === snapRole &&
+              (t.assigneeAccount || '').trim().toLowerCase() === snapAssignee
+            );
+          });
+        }
+        return undefined;
+      };
+
+      snapshot.forEach((snapTask) => {
+        if (!snapTask) return;
+        const liveTask = findMatchingLiveTask(snapTask);
+        if (liveTask && findWeeklyHistoryEntry(liveTask, targetWeek, archYear)) {
+          const projected = getTaskForWeekView(liveTask, targetWeek, archYear);
+          if (projected) {
+            archivedTaskMap.set(liveTask.id, projected);
+            return;
+          }
+        }
+        const canonicalKey = liveTask?.id || snapTask.id;
+        if (!archivedTaskMap.has(canonicalKey)) {
+          archivedTaskMap.set(canonicalKey, snapTask);
+        }
+      });
+
+      tasks.forEach((t) => {
+        if (!t || !findWeeklyHistoryEntry(t, targetWeek, archYear)) return;
+        const projected = getTaskForWeekView(t, targetWeek, archYear);
+        if (projected && !archivedTaskMap.has(t.id)) {
+          archivedTaskMap.set(t.id, projected);
+        }
+      });
+
+      const archivedWeekTasks = Array.from(archivedTaskMap.values());
+
+      // Identify container parent tasks that have subtasks in this archived week
+      // (their actualEffort is auto-aggregated from subtasks, so counting both double-counts effort!)
+      const parentIdsWithSubtasks = new Set<string>();
+      archivedWeekTasks.forEach((t) => {
+        if (t && t.subtaskParentId) {
+          parentIdsWithSubtasks.add(t.subtaskParentId);
+        }
+      });
+
+      // Scan full archived week tasks (Done 100% + rolled-over <100% reported tasks) to:
+      // 1) Compute leaf reported effort & counts WITHOUT double-counting container parents
+      // 2) Track double-counted container parent effort/counts from legacy archives
+      // 3) Accurately detect late submissions after 22:00 CN alongside missing reports
+      const lateCountByAcc = new Map<string, number>();
+      const leafReportedEffortByAcc = new Map<string, number>();
+      const leafTotalCountByAcc = new Map<string, number>();
+      const leafReportedCountByAcc = new Map<string, number>();
+      const parentContainerEffortByAcc = new Map<string, number>();
+      const parentContainerTotalByAcc = new Map<string, number>();
+      const parentContainerReportedByAcc = new Map<string, number>();
+      const hasMergedArchivedTasks = archivedWeekTasks.length > 0;
+
+      if (hasMergedArchivedTasks) {
+        archivedWeekTasks.forEach((snapTask) => {
+          if (!snapTask) return;
+          const submittedMs = snapTask.lastSubmittedAt
+            ? new Date(snapTask.lastSubmittedAt).getTime()
+            : null;
+          const hasValidSubmit = submittedMs !== null && !Number.isNaN(submittedMs);
+          const isCompleted100 = (snapTask.completionPercentage || 0) >= 100;
+          const isSubmittedInWindow = hasValidSubmit && submittedMs! >= sundayNoonMs;
+          const isTaskReported = isCompleted100 || isSubmittedInWindow;
+          const isContainerParent = parentIdsWithSubtasks.has(snapTask.id);
+
+          const participants = new Set<string>();
+          if (snapTask.assigneeAccount && snapTask.assigneeAccount.trim()) {
+            participants.add(snapTask.assigneeAccount.trim().toLowerCase());
+          }
+          if (Array.isArray(snapTask.supporterAccounts)) {
+            snapTask.supporterAccounts.forEach((s) => {
+              if (s && s.trim()) participants.add(s.trim().toLowerCase());
+            });
+          }
+
+          if (isContainerParent) {
+            // Record container parent metrics so legacy archives that counted them can be normalized
+            participants.forEach((accLower) => {
+              const eff =
+                snapTask.completionPercentage === 0
+                  ? 0
+                  : getMemberTaskEffort(snapTask, accLower);
+              parentContainerTotalByAcc.set(
+                accLower,
+                (parentContainerTotalByAcc.get(accLower) || 0) + 1
+              );
+              parentContainerEffortByAcc.set(
+                accLower,
+                Math.round(((parentContainerEffortByAcc.get(accLower) || 0) + eff) * 100) / 100
+              );
+              if (isTaskReported) {
+                parentContainerReportedByAcc.set(
+                  accLower,
+                  (parentContainerReportedByAcc.get(accLower) || 0) + 1
+                );
+              }
+            });
+            return;
+          }
+
+          // Leaf task (regular task or subtask): count task & credit effort ONLY when reported
+          participants.forEach((accLower) => {
+            leafTotalCountByAcc.set(accLower, (leafTotalCountByAcc.get(accLower) || 0) + 1);
+            if (isTaskReported) {
+              leafReportedCountByAcc.set(
+                accLower,
+                (leafReportedCountByAcc.get(accLower) || 0) + 1
+              );
+              const eff =
+                snapTask.completionPercentage === 0
+                  ? 0
+                  : getMemberTaskEffort(snapTask, accLower);
+              const prevEff = leafReportedEffortByAcc.get(accLower) || 0;
+              leafReportedEffortByAcc.set(accLower, Math.round((prevEff + eff) * 100) / 100);
+            }
+          });
+
+          // Check if the task already reached 100% or had an on-time REPORT_SUBMIT before 22:00 CN
+          const hadOnTimeReport = Array.isArray(snapTask.activityLogs)
+            ? snapTask.activityLogs.some((log) => {
+                if (log.actionType !== 'REPORT_SUBMIT' || !log.timestamp) return false;
+                const ts = new Date(log.timestamp).getTime();
+                return !Number.isNaN(ts) && ts >= weekStartMs && ts <= deadlineMs;
+              })
+            : false;
+
+          // If task was already Done 100% BEFORE 22:00 CN (no post-deadline submit), it is on time
+          const isCompleted100BeforeDeadline =
+            isCompleted100 && (!hasValidSubmit || submittedMs! <= deadlineMs);
+
+          const isTaskLate =
+            isTaskReported &&
+            !isCompleted100BeforeDeadline &&
+            (Boolean(snapTask.isSubmittedLate) ||
+              (hasValidSubmit && submittedMs! > deadlineMs && !hadOnTimeReport));
+
+          if (!isTaskLate) return;
+
+          participants.forEach((accLower) => {
+            lateCountByAcc.set(accLower, (lateCountByAcc.get(accLower) || 0) + 1);
+          });
+        });
+      }
+
+      // Exclude disabled accounts and normalize leaf reported-only effort, penalties & tied Top 3 ranks
+      const enrichedArchiveAwards = archive.awards
+        .filter(
+          (w) =>
+            !users.some(
+              (u) =>
+                u.account.toLowerCase() === w.account.toLowerCase() &&
+                (u.disabled || u.status === 'disabled')
+            )
+        )
+        .map((w) => {
+          const accLower = w.account.trim().toLowerCase();
+          const detectedLateCount = Math.max(w.lateCount || 0, lateCountByAcc.get(accLower) || 0);
+
+          const leafTotal = leafTotalCountByAcc.get(accLower) || 0;
+          const parentTotal = parentContainerTotalByAcc.get(accLower) || 0;
+          const parentReported = parentContainerReportedByAcc.get(accLower) || 0;
+          const parentEffort = parentContainerEffortByAcc.get(accLower) || 0;
+
+          // Detect legacy archive rows that double-counted container parent tasks alongside subtasks
+          const oldArchiveCountedParents =
+            hasMergedArchivedTasks &&
+            parentTotal > 0 &&
+            w.totalTasks >= leafTotal + parentTotal;
+
+          const effectiveTotalTasks = oldArchiveCountedParents
+            ? Math.max(0, w.totalTasks - parentTotal)
+            : w.totalTasks;
+          const effectiveSubmittedCount = oldArchiveCountedParents
+            ? Math.min(effectiveTotalTasks, Math.max(0, w.submittedCount - parentReported))
+            : w.submittedCount;
+
+          const isMissing = oldArchiveCountedParents
+            ? effectiveTotalTasks > 0 && effectiveSubmittedCount < effectiveTotalTasks
+            : Boolean(w.isMissingReport) ||
+              (effectiveTotalTasks > 0 && effectiveSubmittedCount < effectiveTotalTasks);
+          const isLateSub =
+            Boolean(w.isLateSubmission) ||
+            detectedLateCount > 0 ||
+            (Boolean(w.isLate) && !isMissing && !oldArchiveCountedParents);
+          const hasAnyPenalty = isMissing || isLateSub;
+
+          // Base effort after removing any double-counted container parent effort from legacy archives
+          const normalizedBaseEffort = oldArchiveCountedParents
+            ? Math.max(0, Math.round((w.totalEffort - parentEffort) * 100) / 100)
+            : w.totalEffort;
+
+          // Reported-only effort rule for archived weeks:
+          // - 0 tasks or 0 reported tasks -> 0h
+          // - All leaf tasks reported -> keep normalized frozen effort (includes 100% & <100% reported)
+          // - Has unreported leaf tasks -> only count effort from reported leaf tasks
+          let effectiveReportedEffort = normalizedBaseEffort;
+          if (effectiveTotalTasks === 0 || effectiveSubmittedCount === 0) {
+            effectiveReportedEffort = 0;
+          } else if (effectiveSubmittedCount < effectiveTotalTasks && hasMergedArchivedTasks) {
+            const mergedReported = leafReportedEffortByAcc.get(accLower) ?? 0;
+            effectiveReportedEffort = Math.min(normalizedBaseEffort, mergedReported);
+          }
+
+          let penaltyType: 'LATE' | 'MISSING' | 'BOTH' | 'NONE' = 'NONE';
+          let penaltyReason = w.penaltyReason || '';
+          if (isMissing && isLateSub) {
+            penaltyType = 'BOTH';
+            penaltyReason = `Chưa báo cáo (${effectiveSubmittedCount}/${effectiveTotalTasks} task) & Báo cáo muộn ${detectedLateCount || 1} task sau 22:00 CN`;
+          } else if (isMissing) {
+            penaltyType = 'MISSING';
+            penaltyReason = `Chưa báo cáo (${effectiveSubmittedCount}/${effectiveTotalTasks} task) trước 22:00 CN`;
+          } else if (isLateSub) {
+            penaltyType = 'LATE';
+            penaltyReason =
+              detectedLateCount > 0
+                ? `Báo cáo muộn ${detectedLateCount} task sau 22:00 CN`
+                : 'Báo cáo muộn sau 22:00 CN';
+          } else {
+            penaltyReason = '';
+          }
+
+          return {
+            ...w,
+            totalEffort: effectiveReportedEffort,
+            submittedCount: effectiveSubmittedCount,
+            totalTasks: effectiveTotalTasks,
+            isLate: hasAnyPenalty,
+            isMissingReport: isMissing,
+            isLateSubmission: isLateSub,
+            lateCount: detectedLateCount,
+            penaltyType,
+            penaltyReason,
+          };
+        });
+
+      return applyTopThreeEffortRanks(enrichedArchiveAwards, true);
     }
 
-    return calculateWeeklyAwardsForWeek(selectedWeek, selectedYear, isFinalized);
+    return calculateWeeklyAwardsForWeek(targetWeek, targetYear, false);
+  };
+
+  // Compute Weekly Award Summaries for current global selectedWeek
+  const computeWeeklyAwards = (): WeeklyAwardSummary[] => {
+    return getWeeklyAwardsForWeek(selectedWeek, selectedYear);
   };
 
   // Ticket Management Operations
@@ -4983,6 +5355,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setSimulatedTime,
         resetSimulatedTime,
         weeklyAwards: computeWeeklyAwards(),
+        getWeeklyAwardsForWeek,
         selectedWeek,
         setSelectedWeek,
         selectedYear,

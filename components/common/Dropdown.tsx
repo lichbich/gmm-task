@@ -228,12 +228,26 @@ export function Dropdown<T extends string | number>({
     }
   }, [isOpen, shouldEnableSearch]);
 
+  const normalizeVi = (str: string) =>
+    str
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/Đ/g, 'd')
+      .toLowerCase();
+
   const filteredOptions = shouldEnableSearch && searchQuery.trim()
-    ? options.filter(
-        (opt) =>
-          opt.label.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          (opt.subLabel && opt.subLabel.toLowerCase().includes(searchQuery.toLowerCase()))
-      )
+    ? options.filter((opt) => {
+        const q = searchQuery.toLowerCase();
+        const qNorm = normalizeVi(searchQuery);
+        return (
+          opt.label.toLowerCase().includes(q) ||
+          normalizeVi(opt.label).includes(qNorm) ||
+          (opt.subLabel &&
+            (opt.subLabel.toLowerCase().includes(q) ||
+              normalizeVi(opt.subLabel).includes(qNorm)))
+        );
+      })
     : options;
 
   const sizeClasses = {

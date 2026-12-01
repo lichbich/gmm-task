@@ -476,11 +476,15 @@ export interface WeeklyAwardSummary {
   totalEffort: number;
   submittedCount: number;
   totalTasks: number;
-  isTopEffort: boolean; // Báo Xanh
-  isLate: boolean; // Báo Đỏ (Nộp muộn hoặc Chưa nộp quá hạn)
+  isTopEffort: boolean; // Báo Xanh (Top 3 Effort)
+  topEffortRank?: 1 | 2 | 3; // Hạng Top 3 Effort (1: +100K, 2: +50K, 3: +20K)
+  bonusAmount?: number; // Mức thưởng VNĐ (100000 | 50000 | 20000)
+  isLate: boolean; // Báo Đỏ (Nộp muộn sau 22:00 CN hoặc Chưa nộp)
   lastSubmittedAt?: string;
-  isMissingReport?: boolean; // Chưa nộp báo cáo khi đã quá hạn 22:00 CN
-  penaltyType?: 'LATE' | 'MISSING' | 'NONE';
+  isMissingReport?: boolean; // Chưa nộp đủ báo cáo trước 22:00 CN
+  isLateSubmission?: boolean; // Có ít nhất 1 task nộp muộn sau 22:00 CN
+  lateCount?: number; // Số task nộp muộn sau 22:00 CN
+  penaltyType?: 'LATE' | 'MISSING' | 'BOTH' | 'NONE';
   penaltyReason?: string;
 }
 

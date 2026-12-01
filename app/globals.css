@@ -1328,3 +1328,209 @@ input[type="password"]::-ms-clear {
   box-shadow: 0 0 0 3px rgba(24, 144, 255, 0.55), 0 0 24px rgba(24, 144, 255, 0.3) !important;
   transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1) !important;
 }
+
+/* ==========================================================================
+   TOP 1 LEADERBOARD — BLAZING FIRE CARD EFFECT (GPU-accelerated CSS + SVG)
+   ========================================================================== */
+@keyframes sahoFireBorderFlow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes sahoFireAuraPulse {
+  0%, 100% {
+    box-shadow:
+      0 6px 22px rgba(250, 84, 28, 0.38),
+      0 0 14px rgba(255, 77, 79, 0.28),
+      0 0 34px rgba(250, 140, 22, 0.18);
+  }
+  50% {
+    box-shadow:
+      0 10px 30px rgba(250, 84, 28, 0.56),
+      0 0 22px rgba(255, 169, 64, 0.42),
+      0 0 46px rgba(255, 77, 79, 0.28);
+  }
+}
+
+@keyframes sahoFlameBack {
+  0%, 100% {
+    transform: translate3d(0, 2px, 0) scaleY(1) scaleX(1.02) skewX(-1.5deg);
+    opacity: 0.78;
+  }
+  35% {
+    transform: translate3d(-4px, -2px, 0) scaleY(1.16) scaleX(1.04) skewX(2deg);
+    opacity: 0.94;
+  }
+  70% {
+    transform: translate3d(4px, 0px, 0) scaleY(1.06) scaleX(1.01) skewX(-2deg);
+    opacity: 0.84;
+  }
+}
+
+@keyframes sahoFlameMid {
+  0%, 100% {
+    transform: translate3d(0, 3px, 0) scaleY(0.98) skewX(1.5deg);
+    opacity: 0.82;
+  }
+  40% {
+    transform: translate3d(5px, -3px, 0) scaleY(1.22) skewX(-2.5deg);
+    opacity: 0.98;
+  }
+  75% {
+    transform: translate3d(-3px, 1px, 0) scaleY(1.08) skewX(2deg);
+    opacity: 0.88;
+  }
+}
+
+@keyframes sahoFlameFront {
+  0%, 100% {
+    transform: translate3d(0, 4px, 0) scaleY(0.95) skewX(-1deg);
+    opacity: 0.85;
+  }
+  30% {
+    transform: translate3d(-3px, -2px, 0) scaleY(1.18) skewX(2.5deg);
+    opacity: 1;
+  }
+  60% {
+    transform: translate3d(3px, 1px, 0) scaleY(1.04) skewX(-2deg);
+    opacity: 0.9;
+  }
+}
+
+@keyframes sahoFireHeatGlow {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 0.82;
+  }
+}
+
+@keyframes sahoEmberRise {
+  0% {
+    transform: translate3d(0, 0, 0) scale(0.7);
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  65% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate3d(var(--ember-dx, 10px), -145px, 0) scale(0.15);
+    opacity: 0;
+  }
+}
+
+@keyframes sahoFlameIconDance {
+  0%, 100% {
+    transform: scale(1) rotate(-4deg);
+  }
+  50% {
+    transform: scale(1.16) rotate(4deg) translateY(-1px);
+  }
+}
+
+.saho-top1-fire-wrapper {
+  position: relative;
+  border-radius: 13px;
+  padding: 2px;
+  background: linear-gradient(
+    115deg,
+    #7a1503 0%,
+    #d4380d 20%,
+    #fa8c16 42%,
+    #ffd666 52%,
+    #fa541c 74%,
+    #871400 100%
+  );
+  background-size: 240% 240%;
+  animation:
+    sahoFireBorderFlow 3.4s ease-in-out infinite,
+    sahoFireAuraPulse 2.4s ease-in-out infinite;
+}
+
+.saho-top1-fire-card {
+  position: relative;
+  border-radius: 11px;
+  overflow: hidden;
+  background: linear-gradient(
+    180deg,
+    #140402 0%,
+    #1c0603 55%,
+    #2b0a04 100%
+  ) !important;
+  color: #ffffff;
+}
+
+.saho-top1-fire-metrics {
+  background: rgba(14, 3, 1, 0.58) !important;
+  backdrop-filter: blur(5px);
+  border-top: 1px solid rgba(255, 192, 105, 0.22) !important;
+}
+
+.saho-top1-fire-metrics > div + div {
+  border-color: rgba(255, 192, 105, 0.18) !important;
+}
+
+.saho-fire-heat-glow {
+  animation: sahoFireHeatGlow 2.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.saho-flame-wave-back {
+  transform-origin: center bottom;
+  animation: sahoFlameBack 2.1s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.saho-flame-wave-mid {
+  transform-origin: center bottom;
+  animation: sahoFlameMid 1.65s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.saho-flame-wave-front {
+  transform-origin: center bottom;
+  animation: sahoFlameFront 1.25s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.saho-fire-ember {
+  position: absolute;
+  bottom: 4px;
+  border-radius: 9999px;
+  pointer-events: none;
+  background: radial-gradient(circle, #fffbe6 0%, #ffd666 40%, #fa541c 85%, transparent 100%);
+  box-shadow: 0 0 8px #fa8c16, 0 0 14px rgba(255, 77, 79, 0.8);
+  animation: sahoEmberRise var(--ember-dur, 2.6s) ease-out infinite;
+  animation-delay: var(--ember-delay, 0s);
+  will-change: transform, opacity;
+}
+
+.saho-flame-icon-dance {
+  animation: sahoFlameIconDance 1.1s ease-in-out infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .saho-top1-fire-wrapper,
+  .saho-fire-heat-glow,
+  .saho-flame-wave-back,
+  .saho-flame-wave-mid,
+  .saho-flame-wave-front,
+  .saho-fire-ember,
+  .saho-flame-icon-dance {
+    animation: none !important;
+  }
+}

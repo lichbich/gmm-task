@@ -30,6 +30,7 @@ export interface ParsedSahoRoute {
   taskTab?: string;
   userSubTab?: 'USERS' | 'ROLES' | 'PERMISSIONS';
   milestoneSubTab?: 'MILESTONES' | 'ADHOC';
+  awardsSubTab?: 'LEADERBOARD' | 'BONUS_MINUS';
   isRoot?: boolean;
   isLogin?: boolean;
   modal?: {
@@ -93,6 +94,9 @@ export function getPagePath(
   }
   if (taskTab === 'milestones' && subTab === 'ADHOC') {
     return '/milestones/adhoc';
+  }
+  if (taskTab === 'awards' && subTab === 'BONUS_MINUS') {
+    return '/awards/bonus-minus';
   }
   return TASK_TAB_TO_PATH[taskTab] || '/work-schedules';
 }
@@ -243,12 +247,20 @@ export function parseSahoRoute(pathname: string, search = ''): ParsedSahoRoute {
     return { section: 'tasks', taskTab: 'kanban' };
   }
 
-  // /awards, /awards/ai-summary
+  // /awards, /awards/bonus-minus, /awards/ai-summary
   if (lowerFirst === 'awards') {
     if (second === 'ai-summary') {
-      return { section: 'tasks', taskTab: 'awards', modal: { kind: 'ai-summary' } };
+      return {
+        section: 'tasks',
+        taskTab: 'awards',
+        awardsSubTab: 'LEADERBOARD',
+        modal: { kind: 'ai-summary' },
+      };
     }
-    return { section: 'tasks', taskTab: 'awards' };
+    if (second === 'bonus-minus' || second === 'bonus') {
+      return { section: 'tasks', taskTab: 'awards', awardsSubTab: 'BONUS_MINUS' };
+    }
+    return { section: 'tasks', taskTab: 'awards', awardsSubTab: 'LEADERBOARD' };
   }
 
   // /history
