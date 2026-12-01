@@ -295,6 +295,58 @@ export const BonusMinusView: React.FC<BonusMinusViewProps> = ({
     });
   }, [allEntries, typeFilter, memberFilter, weekFilter, searchQuery]);
 
+  // Group filtered entries by week (newest week first) so each week renders as a distinct visual card
+  const groupedWeekSections = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        weekNumber: number;
+        year: number;
+        dateLabel: string;
+        rangeLabel: string;
+        entries: BonusMinusEntry[];
+        weekBonusK: number;
+        weekMinusK: number;
+        bonusCount: number;
+        minusCount: number;
+      }
+    >();
+
+    filteredEntries.forEach((entry) => {
+      const key = `${entry.year}-W${entry.weekNumber}`;
+      let group = map.get(key);
+      if (!group) {
+        const range = getWeekDateRangeStr(entry.weekNumber, entry.year);
+        group = {
+          key,
+          weekNumber: entry.weekNumber,
+          year: entry.year,
+          dateLabel: entry.dateLabel,
+          rangeLabel: `${range.startDate} – ${range.endDate}`,
+          entries: [],
+          weekBonusK: 0,
+          weekMinusK: 0,
+          bonusCount: 0,
+          minusCount: 0,
+        };
+        map.set(key, group);
+      }
+      group.entries.push(entry);
+      if (entry.kind === 'BONUS') {
+        group.weekBonusK += entry.amountK;
+        group.bonusCount += 1;
+      } else {
+        group.weekMinusK += Math.abs(entry.amountK);
+        group.minusCount += 1;
+      }
+    });
+
+    return Array.from(map.values()).sort(
+      (a, b) => b.year - a.year || b.weekNumber - a.weekNumber
+    );
+  }, [filteredEntries]);
+
   // Overall KPI metrics (reflecting current week filter if chosen, or all weeks)
   const kpiStats = useMemo(() => {
     const scopeEntries =
@@ -593,17 +645,18 @@ export const BonusMinusView: React.FC<BonusMinusViewProps> = ({
         </div>
       </div>
 
-      {/* Main 12-Col Split: Ledger Left (8 cols) + Member Cumulative Totals Right (4 cols) */}
+      {/* Main 12-Col Split: Weekly Separated Ledger Left (8 cols) + Member Cumulative Totals Right (4 cols) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-        {/* LEFT: Detailed Bonus/Minus Ledger Table (Sheet Cols: Member | Date | Thưởng / Phạt | Lý do) */}
-        <div className="xl:col-span-8 bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] overflow-hidden shadow-[0_1px_2px_rgba(29,32,42,0.03)]">
-          <div className="px-4 py-3 border-b border-[#E8E9EF] dark:border-slate-800 flex items-center justify-between gap-2 flex-wrap">
+        {/* LEFT: Detailed Bonus/Minus Ledger Separated by Week Cards */}
+        <div className="xl:col-span-8 space-y-3.5">
+          {/* Section Header Strip */}
+          <div className="flex items-center justify-between gap-2 flex-wrap px-0.5">
             <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-[14px] font-bold text-[#1D202A] dark:text-slate-100">
+              <h2 className="text-[15px] font-bold text-[#1D202A] dark:text-slate-100 tracking-tight">
                 Lịch Sử Chi Tiết Thưởng / Phạt
               </h2>
-              <span className="text-[11px] font-medium text-[#838899] bg-[#F3F4F7] dark:bg-slate-800 px-2 py-0.5 rounded-full tabular-nums">
-                {filteredEntries.length} bản ghi
+              <span className="text-[11px] font-medium text-[#838899] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 px-2 py-0.5 rounded-full tabular-nums">
+                {groupedWeekSections.length} tuần · {filteredEntries.length} bản ghi
               </span>
               {selectedMemberSummary && (
                 <button
@@ -620,178 +673,219 @@ export const BonusMinusView: React.FC<BonusMinusViewProps> = ({
             <span className="text-[11px] text-[#A2A6B4]">Đơn vị: nghìn VNĐ (K)</span>
           </div>
 
-          {/* Desktop Ledger Table */}
-          <div className="hidden md:block overflow-x-auto">
-            <table className="w-full text-left text-[13px] border-collapse">
-              <thead>
-                <tr className="h-[40px] bg-[#F8FAFB] dark:bg-slate-800/70 text-[#838899] dark:text-slate-400 text-[11px] font-semibold uppercase tracking-wider border-b border-[#E8E9EF] dark:border-slate-800">
-                  <th className="py-2.5 px-4">Thành viên</th>
-                  <th className="py-2.5 px-3 whitespace-nowrap">Tuần / Ngày</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Thưởng / Phạt</th>
-                  <th className="py-2.5 px-4">Lý do</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E8E9EF]/80 dark:divide-slate-800">
-                {filteredEntries.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} className="py-12 text-center text-xs text-[#A2A6B4]">
-                      Chưa có bản ghi thưởng / phạt nào phù hợp với bộ lọc hiện tại.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredEntries.map((entry) => {
-                    const userObj = users.find(
-                      (u) => u.account.toLowerCase() === entry.account.toLowerCase()
-                    );
-                    const isBonus = entry.kind === 'BONUS';
-                    return (
-                      <tr
-                        key={entry.id}
-                        className="hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40 transition-colors"
-                      >
-                        <td className="py-2.5 px-4">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setMemberFilter(
-                                memberFilter.toLowerCase() === entry.account.toLowerCase()
-                                  ? 'ALL'
-                                  : entry.account
-                              )
-                            }
-                            className="flex items-center gap-2.5 text-left group cursor-pointer"
-                            title="Bấm để lọc theo thành viên này"
-                          >
-                            <UserAvatar
-                              user={userObj}
-                              account={entry.account}
-                              name={entry.userName}
-                              role={entry.role}
-                              size="xs"
-                              shape="circle"
-                            />
-                            <div className="min-w-0">
-                              <span className="font-semibold text-[#1D202A] dark:text-slate-100 group-hover:text-[#1890FF] block text-xs truncate">
-                                {entry.userName}
-                              </span>
-                              <span className="text-[10.5px] font-mono text-[#A2A6B4] block truncate">
-                                @{entry.account}
-                              </span>
-                            </div>
-                          </button>
-                        </td>
-
-                        <td className="py-2.5 px-3 whitespace-nowrap">
-                          <span className="font-semibold text-xs text-[#1D202A] dark:text-slate-200 block">
-                            Tuần {entry.weekNumber}
-                          </span>
-                          <span className="text-[10.5px] font-mono text-[#838899] inline-flex items-center gap-1">
-                            <Calendar className="w-2.5 h-2.5" />
-                            <span>{entry.dateLabel}</span>
-                          </span>
-                        </td>
-
-                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                          <span
-                            className={`font-mono font-bold text-[13px] tabular-nums ${
-                              isBonus ? 'text-[#0AB185]' : 'text-[#FF4D4F]'
-                            }`}
-                          >
-                            {formatSignedK(entry.amountK)}
-                          </span>
-                        </td>
-
-                        <td className="py-2.5 px-4">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {isBonus ? (
-                              <SahoStatusTag variant="success" size="sm">
-                                <Award className="w-3 h-3" />
-                                <span>{entry.reasonTag}</span>
-                              </SahoStatusTag>
-                            ) : entry.reasonTag.includes('Chưa báo cáo') ? (
-                              <SahoStatusTag variant="danger" showDot size="sm">
-                                {entry.reasonTag}
-                              </SahoStatusTag>
-                            ) : (
-                              <SahoStatusTag variant="warning" showDot size="sm">
-                                <Clock className="w-3 h-3" />
-                                <span>{entry.reasonTag}</span>
-                              </SahoStatusTag>
-                            )}
-                            <span className="text-xs text-[#838899] dark:text-slate-400">
-                              {entry.reasonDetail}
-                            </span>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          {/* Mobile Ledger Cards */}
-          <div className="md:hidden divide-y divide-[#E8E9EF] dark:divide-slate-800">
-            {filteredEntries.length === 0 ? (
-              <div className="py-10 text-center text-xs text-[#A2A6B4]">
-                Không có bản ghi thưởng / phạt nào phù hợp.
-              </div>
-            ) : (
-              filteredEntries.map((entry) => {
-                const userObj = users.find(
-                  (u) => u.account.toLowerCase() === entry.account.toLowerCase()
-                );
-                const isBonus = entry.kind === 'BONUS';
-                return (
-                  <div key={`mob-${entry.id}`} className="p-3 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <UserAvatar
-                          user={userObj}
-                          account={entry.account}
-                          name={entry.userName}
-                          role={entry.role}
-                          size="xs"
-                          shape="circle"
-                        />
-                        <div className="min-w-0">
-                          <span className="font-semibold text-xs text-[#1D202A] dark:text-slate-100 block truncate">
-                            {entry.userName}
-                          </span>
-                          <span className="text-[10px] font-mono text-[#A2A6B4]">
-                            Tuần {entry.weekNumber} · {entry.dateLabel}
-                          </span>
-                        </div>
-                      </div>
-                      <span
-                        className={`font-mono font-bold text-sm tabular-nums shrink-0 ${
-                          isBonus ? 'text-[#0AB185]' : 'text-[#FF4D4F]'
-                        }`}
-                      >
-                        {formatSignedK(entry.amountK)}
+          {groupedWeekSections.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] py-12 px-4 text-center text-xs text-[#A2A6B4] shadow-[0_1px_2px_rgba(29,32,42,0.03)]">
+              Chưa có bản ghi thưởng / phạt nào phù hợp với bộ lọc hiện tại.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {groupedWeekSections.map((section) => (
+                <div
+                  key={section.key}
+                  className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] overflow-hidden shadow-[0_1px_3px_rgba(29,32,42,0.04)]"
+                >
+                  {/* Distinct Week Card Header */}
+                  <div className="px-4 py-2.5 bg-[#F8FAFB] dark:bg-slate-800/75 border-b border-[#E8E9EF] dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 flex-wrap">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[6px] bg-[#E6F7FF] dark:bg-sky-950/70 text-[#1890FF] dark:text-sky-300 border border-[#BAE7FF] dark:border-sky-800/70 text-xs font-bold">
+                        Tuần {section.weekNumber}
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-xs font-medium text-[#6B7280] dark:text-slate-400 font-mono">
+                        <Calendar className="w-3 h-3 text-[#A2A6B4]" />
+                        <span>{section.rangeLabel}</span>
+                      </span>
+                      <span className="text-[11px] text-[#A2A6B4] hidden sm:inline">
+                        · {section.entries.length} mục
                       </span>
                     </div>
-                    <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                      <SahoStatusTag
-                        variant={
-                          isBonus
-                            ? 'success'
-                            : entry.reasonTag.includes('Chưa báo cáo')
-                            ? 'danger'
-                            : 'warning'
-                        }
-                        size="sm"
-                      >
-                        {entry.reasonTag}
-                      </SahoStatusTag>
-                      <span className="text-[11px] text-[#838899]">{entry.reasonDetail}</span>
+
+                    {/* Per-Week Quick Bonus / Minus Totals */}
+                    <div className="flex items-center gap-1.5 flex-wrap text-[11px] font-mono font-semibold tabular-nums">
+                      {section.weekBonusK > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F0FAF6] dark:bg-emerald-950/50 text-[#0AB185] border border-[#D4F0E5] dark:border-emerald-900/60">
+                          <TrendingUp className="w-3 h-3" />
+                          <span>+{section.weekBonusK}K</span>
+                        </span>
+                      )}
+                      {section.weekMinusK > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FFF2F0] dark:bg-rose-950/50 text-[#FF4D4F] border border-[#FFCCC7] dark:border-rose-900/60">
+                          <TrendingDown className="w-3 h-3" />
+                          <span>-{section.weekMinusK}K</span>
+                        </span>
+                      )}
                     </div>
                   </div>
-                );
-              })
-            )}
-          </div>
+
+                  {/* Desktop Week Table */}
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full text-left text-[13px] border-collapse">
+                      <thead>
+                        <tr className="h-[34px] bg-white dark:bg-slate-900 text-[#A2A6B4] dark:text-slate-500 text-[10.5px] font-semibold uppercase tracking-wider border-b border-[#E8E9EF]/80 dark:border-slate-800">
+                          <th className="py-2 px-4 w-[240px]">Thành viên</th>
+                          <th className="py-2 px-3 w-[120px] text-right whitespace-nowrap">
+                            Thưởng / Phạt
+                          </th>
+                          <th className="py-2 px-4">Lý do</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E8E9EF]/70 dark:divide-slate-800/80">
+                        {section.entries.map((entry, rowIdx) => {
+                          const userObj = users.find(
+                            (u) => u.account.toLowerCase() === entry.account.toLowerCase()
+                          );
+                          const isBonus = entry.kind === 'BONUS';
+                          const prevEntry = rowIdx > 0 ? section.entries[rowIdx - 1] : null;
+                          const isFirstMinusAfterBonus =
+                            !isBonus && prevEntry && prevEntry.kind === 'BONUS';
+
+                          return (
+                            <tr
+                              key={entry.id}
+                              className={`transition-colors ${
+                                isFirstMinusAfterBonus
+                                  ? 'border-t-2 border-t-[#FFE4E1] dark:border-t-rose-900/60'
+                                  : ''
+                              } ${
+                                isBonus
+                                  ? 'hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
+                                  : 'bg-[#FFF2F0]/30 dark:bg-rose-950/15 hover:bg-[#FFF2F0]/55 dark:hover:bg-rose-950/25'
+                              }`}
+                            >
+                              <td className="py-2.5 px-4">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setMemberFilter(
+                                      memberFilter.toLowerCase() === entry.account.toLowerCase()
+                                        ? 'ALL'
+                                        : entry.account
+                                    )
+                                  }
+                                  className="flex items-center gap-2.5 text-left group cursor-pointer"
+                                  title="Bấm để lọc theo thành viên này"
+                                >
+                                  <UserAvatar
+                                    user={userObj}
+                                    account={entry.account}
+                                    name={entry.userName}
+                                    role={entry.role}
+                                    size="xs"
+                                    shape="circle"
+                                  />
+                                  <div className="min-w-0">
+                                    <span className="font-semibold text-[#1D202A] dark:text-slate-100 group-hover:text-[#1890FF] block text-xs truncate">
+                                      {entry.userName}
+                                    </span>
+                                    <span className="text-[10.5px] font-mono text-[#A2A6B4] block truncate">
+                                      @{entry.account}
+                                    </span>
+                                  </div>
+                                </button>
+                              </td>
+
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                <span
+                                  className={`font-mono font-bold text-[13px] tabular-nums ${
+                                    isBonus ? 'text-[#0AB185]' : 'text-[#FF4D4F]'
+                                  }`}
+                                >
+                                  {formatSignedK(entry.amountK)}
+                                </span>
+                              </td>
+
+                              <td className="py-2.5 px-4">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  {isBonus ? (
+                                    <SahoStatusTag variant="success" size="sm">
+                                      <Award className="w-3 h-3" />
+                                      <span>{entry.reasonTag}</span>
+                                    </SahoStatusTag>
+                                  ) : entry.reasonTag.includes('Chưa báo cáo') ? (
+                                    <SahoStatusTag variant="danger" showDot size="sm">
+                                      {entry.reasonTag}
+                                    </SahoStatusTag>
+                                  ) : (
+                                    <SahoStatusTag variant="warning" showDot size="sm">
+                                      <Clock className="w-3 h-3" />
+                                      <span>{entry.reasonTag}</span>
+                                    </SahoStatusTag>
+                                  )}
+                                  <span className="text-xs text-[#838899] dark:text-slate-400">
+                                    {entry.reasonDetail}
+                                  </span>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Mobile Week Items */}
+                  <div className="md:hidden divide-y divide-[#E8E9EF]/80 dark:divide-slate-800">
+                    {section.entries.map((entry) => {
+                      const userObj = users.find(
+                        (u) => u.account.toLowerCase() === entry.account.toLowerCase()
+                      );
+                      const isBonus = entry.kind === 'BONUS';
+                      return (
+                        <div
+                          key={`mob-${entry.id}`}
+                          className={`p-3 space-y-1.5 ${
+                            !isBonus ? 'bg-[#FFF2F0]/35 dark:bg-rose-950/15' : ''
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <UserAvatar
+                                user={userObj}
+                                account={entry.account}
+                                name={entry.userName}
+                                role={entry.role}
+                                size="xs"
+                                shape="circle"
+                              />
+                              <div className="min-w-0">
+                                <span className="font-semibold text-xs text-[#1D202A] dark:text-slate-100 block truncate">
+                                  {entry.userName}
+                                </span>
+                                <span className="text-[10px] font-mono text-[#A2A6B4]">
+                                  @{entry.account}
+                                </span>
+                              </div>
+                            </div>
+                            <span
+                              className={`font-mono font-bold text-sm tabular-nums shrink-0 ${
+                                isBonus ? 'text-[#0AB185]' : 'text-[#FF4D4F]'
+                              }`}
+                            >
+                              {formatSignedK(entry.amountK)}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                            <SahoStatusTag
+                              variant={
+                                isBonus
+                                  ? 'success'
+                                  : entry.reasonTag.includes('Chưa báo cáo')
+                                  ? 'danger'
+                                  : 'warning'
+                              }
+                              size="sm"
+                            >
+                              {entry.reasonTag}
+                            </SahoStatusTag>
+                            <span className="text-[11px] text-[#838899]">{entry.reasonDetail}</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* RIGHT: Cumulative Totals by Member (Sheet SUMIF Cols G–H) */}
