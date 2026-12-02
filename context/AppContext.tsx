@@ -4890,13 +4890,84 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (existingTaskIndex !== -1) {
         const existingTask = tasks[existingTaskIndex];
+        const existingWeek = existingTask.weekNumber || selectedWeek;
+        const existingYear = existingTask.year || selectedYear;
+        const isTicketActive =
+          ticket.status !== 'Closed' &&
+          ticket.status !== 'Resolved' &&
+          ticket.status !== 'Rejected';
+        const isTaskInPastWeek =
+          existingYear < selectedYear ||
+          (existingYear === selectedYear && existingWeek < selectedWeek);
+
+        const authorName = authSession?.name || 'Leader';
+        const authorAccount = authSession?.account || 'Leader';
+        const authorRole = authSession?.role || 'Leader';
+        const updaterDisplay = `${authorName} (@${authorAccount})`;
+
+        // If the linked task is still in an older archived/closed week while the Request is active
+        // and being reassigned now, preserve the old week's frozen work in `weeklyHistory` and
+        // bring the task forward into the current `selectedWeek` so the new assignee immediately
+        // sees it in "Work Schedules -> Task Của Tôi"!
+        let nextWeeklyHistory = existingTask.weeklyHistory
+          ? { ...existingTask.weeklyHistory }
+          : undefined;
+
+        if (isTicketActive && isTaskInPastWeek) {
+          const oldWeekKey = getWeeklyHistoryKey(existingWeek, existingYear);
+          if (!nextWeeklyHistory?.[oldWeekKey]) {
+            const frozenEntry = buildWeeklyHistoryEntryFromTask(existingTask, now, authorAccount);
+            if (frozenEntry) {
+              nextWeeklyHistory = {
+                ...(nextWeeklyHistory || {}),
+                [oldWeekKey]: frozenEntry,
+              };
+            }
+          }
+        }
+
+        const wasDoneInPastWeek =
+          isTaskInPastWeek &&
+          (existingTask.status === 'Done' || (existingTask.completionPercentage || 0) >= 100);
+
+        const reassignLog: TaskActivityLog = {
+          id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          timestamp: now,
+          authorName,
+          authorAccount,
+          authorRole,
+          actionType: 'GENERAL_UPDATE',
+          summary:
+            isTicketActive && isTaskInPastWeek
+              ? `Phân công lại Request [${ticket.code}] sang @${assigneeAccount} và chuyển sang Tuần ${selectedWeek} (giữ nguyên lịch sử Tuần ${existingWeek})`
+              : `Phân công lại Request [${ticket.code}] sang @${assigneeAccount}`,
+        };
+
         const updatedTask: Task = {
           ...existingTask,
           assigneeAccount,
           role: ticket.toRole,
-          status: existingTask.status === 'Done' ? 'Done' : 'In Progress',
-          updatedBy: `${authSession?.name || 'Leader'} (@${authSession?.account || 'Leader'})`,
+          ...(isTicketActive && isTaskInPastWeek
+            ? {
+                weekNumber: selectedWeek,
+                year: selectedYear,
+                actualEffort: 0,
+                memberEfforts: undefined,
+                lastSubmittedAt: undefined,
+                isSubmittedLate: undefined,
+                status: 'In Progress' as TaskStatus,
+                completionPercentage: wasDoneInPastWeek
+                  ? 0
+                  : existingTask.completionPercentage || 0,
+                endDate: wasDoneInPastWeek ? undefined : existingTask.endDate,
+                weeklyHistory: nextWeeklyHistory,
+              }
+            : {
+                status: existingTask.status === 'Done' ? 'Done' : 'In Progress',
+              }),
+          updatedBy: updaterDisplay,
           updatedAt: now,
+          activityLogs: [reassignLog, ...(existingTask.activityLogs || [])],
         };
         const newTasks = [...tasks];
         newTasks[existingTaskIndex] = updatedTask;
@@ -5117,6 +5188,86 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       logActionType: 'REOPEN',
       logSummary: 'Mở lại yêu cầu để tiếp tục xử lý / sửa đổi',
     });
+
+    // Also reopen and bring linked task to the current active week (preserving past week's history)
+    const linkedTaskIndex = tasks.findIndex(
+      (t) => (ticket.createdTaskId && t.id === ticket.createdTaskId) || (t.ticketId && t.ticketId === ticket.id)
+    );
+    if (linkedTaskIndex !== -1) {
+      const linkedTask = tasks[linkedTaskIndex];
+      const oldWeek = linkedTask.weekNumber || selectedWeek;
+      const oldYear = linkedTask.year || selectedYear;
+      const isInPastWeek =
+        oldYear < selectedYear || (oldYear === selectedYear && oldWeek < selectedWeek);
+
+      const authorName = authSession?.name || 'Leader';
+      const authorAccount = authSession?.account || 'Leader';
+      const authorRole = authSession?.role || 'Leader';
+
+      let nextWeeklyHistory = linkedTask.weeklyHistory
+        ? { ...linkedTask.weeklyHistory }
+        : undefined;
+      if (isInPastWeek) {
+        const oldWeekKey = getWeeklyHistoryKey(oldWeek, oldYear);
+        if (!nextWeeklyHistory?.[oldWeekKey]) {
+          const frozenEntry = buildWeeklyHistoryEntryFromTask(linkedTask, now, authorAccount);
+          if (frozenEntry) {
+            nextWeeklyHistory = {
+              ...(nextWeeklyHistory || {}),
+              [oldWeekKey]: frozenEntry,
+            };
+          }
+        }
+      }
+
+      const reopenLog: TaskActivityLog = {
+        id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: now,
+        authorName,
+        authorAccount,
+        authorRole,
+        actionType: 'GENERAL_UPDATE',
+        summary: isInPastWeek
+          ? `Mở lại Request [${ticket.code}] — chuyển task sang Tuần ${selectedWeek} (giữ nguyên lịch sử Tuần ${oldWeek})`
+          : `Mở lại Request [${ticket.code}] để tiếp tục xử lý`,
+      };
+
+      const updatedTask: Task = {
+        ...linkedTask,
+        status: 'In Progress',
+        ...(isInPastWeek
+          ? {
+              weekNumber: selectedWeek,
+              year: selectedYear,
+              actualEffort: 0,
+              memberEfforts: undefined,
+              lastSubmittedAt: undefined,
+              isSubmittedLate: undefined,
+              completionPercentage:
+                (linkedTask.completionPercentage || 0) >= 100
+                  ? 0
+                  : linkedTask.completionPercentage || 0,
+              endDate: undefined,
+              weeklyHistory: nextWeeklyHistory,
+            }
+          : {
+              completionPercentage:
+                (linkedTask.completionPercentage || 0) >= 100
+                  ? 50
+                  : linkedTask.completionPercentage || 0,
+              endDate: undefined,
+            }),
+        updatedBy: `${authorName} (@${authorAccount})`,
+        updatedAt: now,
+        activityLogs: [reopenLog, ...(linkedTask.activityLogs || [])],
+      };
+
+      const newTasks = [...tasks];
+      newTasks[linkedTaskIndex] = updatedTask;
+      setTasks(newTasks);
+      saveLocalTasksCache(newTasks);
+      saveTaskToFirebase(updatedTask).catch(console.error);
+    }
   };
 
   const addTicketComment = async (

@@ -104,6 +104,8 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
     reopenTicket,
     addTicketComment,
     confirmDialog,
+    selectedWeek,
+    selectedYear,
   } = useApp();
 
   // Always resolve the freshest ticket object from live context state
@@ -1763,26 +1765,55 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
 
               {/* Synced Task Indicator Banner */}
               {(liveTicket.assignedTo || linkedTask) && (
-                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-100 dark:border-indigo-900/60 text-[11px] text-indigo-700 dark:text-indigo-300">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-indigo-500" />
-                    <span className="truncate">
-                      Đã đồng bộ Task{' '}
-                      {linkedTaskCode && (
-                        <strong className="font-mono">{linkedTaskCode}</strong>
-                      )}{' '}
-                      cho <strong>@{liveTicket.assignedTo || linkedTask?.assigneeAccount}</strong>
-                    </span>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-100 dark:border-indigo-900/60 text-[11px] text-indigo-700 dark:text-indigo-300">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-indigo-500" />
+                      <span className="truncate">
+                        Đã đồng bộ Task{' '}
+                        {linkedTaskCode && (
+                          <strong className="font-mono">{linkedTaskCode}</strong>
+                        )}{' '}
+                        cho <strong>@{liveTicket.assignedTo || linkedTask?.assigneeAccount}</strong>
+                      </span>
+                    </div>
+                    {linkedTask && onOpenTaskModal && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTaskModal(linkedTask.id)}
+                        className="text-[11px] font-bold text-[#1890FF] dark:text-sky-400 hover:underline shrink-0 cursor-pointer"
+                      >
+                        Mở Task
+                      </button>
+                    )}
                   </div>
-                  {linkedTask && onOpenTaskModal && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenTaskModal(linkedTask.id)}
-                      className="text-[11px] font-bold text-[#1890FF] dark:text-sky-400 hover:underline shrink-0 cursor-pointer"
-                    >
-                      Mở Task
-                    </button>
-                  )}
+
+                  {/* Notice + 1-click Move to Current Week if linked task is still stuck in a past week */}
+                  {linkedTask &&
+                    (liveTicket.status === 'Open' || liveTicket.status === 'In Progress') &&
+                    ((linkedTask.year || selectedYear) < selectedYear ||
+                      ((linkedTask.year || selectedYear) === selectedYear &&
+                        (linkedTask.weekNumber || selectedWeek) < selectedWeek)) && (
+                      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-[11px] text-amber-800 dark:text-amber-300">
+                        <span className="leading-snug">
+                          Task đang ở <strong>Tuần {linkedTask.weekNumber}</strong> (chưa hiện ở Tuần {selectedWeek}).
+                        </span>
+                        {canAssign && (liveTicket.assignedTo || linkedTask.assigneeAccount) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              assignTicket(
+                                liveTicket.id,
+                                liveTicket.assignedTo || linkedTask.assigneeAccount || ''
+                              )
+                            }
+                            className="px-2 py-0.5 rounded bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[10.5px] font-semibold shrink-0 transition active:scale-95 cursor-pointer whitespace-nowrap"
+                          >
+                            Đưa sang Tuần {selectedWeek}
+                          </button>
+                        )}
+                      </div>
+                    )}
                 </div>
               )}
             </div>
