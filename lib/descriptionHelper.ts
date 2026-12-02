@@ -18,7 +18,8 @@ export interface ParsedDescription {
 }
 
 const IMAGE_EXTENSION_REGEX = /\.(png|jpg|jpeg|gif|webp|svg|enc)(\?.*)?$/i;
-const CATBOX_URL_REGEX = /^https?:\/\/(?:files\.catbox\.moe|[a-z0-9-]+\.public\.blob\.vercel-storage\.com)\/[^\s]+$/i;
+const HOSTED_IMAGE_URL_REGEX =
+  /^https?:\/\/(?:files\.catbox\.moe|i\.ibb\.co|ibb\.co|[a-z0-9-]+\.public\.blob\.vercel-storage\.com)\/[^\s]+$/i;
 const MARKDOWN_IMAGE_REGEX = /^!\[(.*?)\]\((https?:\/\/[^\s\)]+)\)$/;
 
 /**
@@ -55,8 +56,8 @@ export function parseDescription(description: string | undefined | null): Parsed
       };
     }
 
-    // 2. Check for standalone direct image URL or Catbox URL
-    if (IMAGE_EXTENSION_REGEX.test(trimmed) || CATBOX_URL_REGEX.test(trimmed)) {
+    // 2. Check for standalone direct image URL or hosted image URL (ImgBB / Catbox / Vercel Blob)
+    if (IMAGE_EXTENSION_REGEX.test(trimmed) || HOSTED_IMAGE_URL_REGEX.test(trimmed)) {
       images.push(trimmed);
       return {
         id: idx,

@@ -62,16 +62,18 @@ async function compressImageIfNeeded(file: File): Promise<File> {
 }
 
 /**
- * Encrypt and upload an image file through our internal Next.js API route
+ * Encrypt (AES-256-GCM inside Lossless PNG) and upload an image file to ImgBB
+ * through our internal Next.js API route.
+ * (Also exported as `uploadImageToCatbox` for backward compatibility with existing callers.)
  */
-export async function uploadImageToCatbox(file: File): Promise<{ url: string; fileName: string }> {
+export async function uploadImage(file: File): Promise<{ url: string; fileName: string }> {
   // 1. Optimize oversized images before upload to stay within payload limits
   const processedFile = await compressImageIfNeeded(file);
 
-  // 2. Encrypt image buffer with internal Secret Key (AES-256-GCM)
+  // 2. Encrypt image buffer with internal Secret Key (AES-256-GCM wrapped in Lossless PNG `ENC2`)
   const { encryptedBlob, encryptedFileName } = await encryptImageFile(processedFile);
 
-  // 3. Send encrypted binary blob to server upload proxy
+  // 3. Send encrypted PNG blob to server upload proxy (/api/upload-image -> ImgBB API v1)
   const formData = new FormData();
   formData.append('file', encryptedBlob, encryptedFileName);
 
@@ -90,6 +92,8 @@ export async function uploadImageToCatbox(file: File): Promise<{ url: string; fi
     fileName: data.fileName || file.name,
   };
 }
+
+export const uploadImageToCatbox = uploadImage;
 
 /**
  * Format image as markdown link (clean ![Ảnh](url))
