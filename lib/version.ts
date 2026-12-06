@@ -1,7 +1,7 @@
 // Application Version & Build Identification
 
-export const APP_VERSION = '3.0.4';
-export const APP_RELEASE_NOTE = 'Tự động hủy phụ trách task tài khoản đã khóa khi sang tuần mới (giữ nguyên trạng thái & lịch sử) và bổ sung cột Ngày khóa';
+export const APP_VERSION = '3.1.0';
+export const APP_RELEASE_NOTE = 'Nâng cấp Bảng Xếp Hạng Thưởng/Phạt (đồng hạng Top 3, lửa Top 1, trang Bonus & Minus), chuyển lưu ảnh mã hóa AES-256 sang ImgBB, lọc thành viên & đồng bộ Role trang Lịch sử, siết quy tắc Chốt tuần từ 22:00 CN (chuyển tuần mới ngay) & Rollback trước 00:00 Thứ 2';
 
 export const BUILD_ID = `saho-v${APP_VERSION}`;
 

@@ -147,6 +147,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
     getWeeklyAwardsForWeek,
     selectedWeek,
     selectedYear,
+    simulatedTime,
     finishWeekAndRollover,
     rollbackWeekArchive,
     currentUser,
@@ -265,17 +266,96 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
     return specs.some((s: string) => s.toUpperCase() === 'PO');
   };
 
-  const canFinalizeWeek = isPOOrAdmin(currentUser);
+  // Show "Chốt Tuần" button ONLY from 22:00 Sunday of `selectedWeek` onward (and if not yet archived)
+  const selectedWeekDeadlineMs = React.useMemo(
+    () => getWeekDeadline(selectedWeek, selectedYear).getTime(),
+    [selectedWeek, selectedYear]
+  );
+  const isSelectedWeekArchived = React.useMemo(
+    () =>
+      uniqueArchives.some(
+        (a) => a.weekNumber === selectedWeek && (a.year || 2026) === selectedYear
+      ),
+    [uniqueArchives, selectedWeek, selectedYear]
+  );
+
+  // Rollback cutoff for `activeArchive`: 00:00 Monday immediately following that week's Sunday
+  const activeArchiveRollbackCutoffMs = React.useMemo(() => {
+    if (!activeArchive) return 0;
+    const sundayDeadline = getWeekDeadline(activeArchive.weekNumber, activeArchive.year || 2026);
+    const nextMondayStart = new Date(sundayDeadline);
+    nextMondayStart.setDate(nextMondayStart.getDate() + 1);
+    nextMondayStart.setHours(0, 0, 0, 0);
+    return nextMondayStart.getTime();
+  }, [activeArchive]);
+
+  const timeAnchorRef = React.useRef<{ simMs: number; realMs: number }>({
+    simMs: new Date(simulatedTime).getTime(),
+    realMs: Date.now(),
+  });
+  const [isAtOrPastFinalizeTime, setIsAtOrPastFinalizeTime] = useState<boolean>(() => {
+    const parsed = new Date(simulatedTime).getTime();
+    const nowMs = Number.isNaN(parsed) ? Date.now() : parsed;
+    return nowMs >= selectedWeekDeadlineMs;
+  });
+  const [isBeforeNextMondayForActiveArchive, setIsBeforeNextMondayForActiveArchive] = useState<boolean>(() => {
+    if (!activeArchiveRollbackCutoffMs) return false;
+    const parsed = new Date(simulatedTime).getTime();
+    const nowMs = Number.isNaN(parsed) ? Date.now() : parsed;
+    return nowMs < activeArchiveRollbackCutoffMs;
+  });
+
+  React.useEffect(() => {
+    const parsed = new Date(simulatedTime).getTime();
+    timeAnchorRef.current = {
+      simMs: Number.isNaN(parsed) ? Date.now() : parsed,
+      realMs: Date.now(),
+    };
+    const checkTime = () => {
+      const elapsed = Math.max(0, Date.now() - timeAnchorRef.current.realMs);
+      const virtualNowMs = timeAnchorRef.current.simMs + elapsed;
+      const reachedFinalize = virtualNowMs >= selectedWeekDeadlineMs;
+      const beforeMonday =
+        activeArchiveRollbackCutoffMs > 0 && virtualNowMs < activeArchiveRollbackCutoffMs;
+      setIsAtOrPastFinalizeTime((prev) => (prev === reachedFinalize ? prev : reachedFinalize));
+      setIsBeforeNextMondayForActiveArchive((prev) =>
+        prev === beforeMonday ? prev : beforeMonday
+      );
+      return reachedFinalize && !beforeMonday;
+    };
+
+    if (checkTime()) return;
+    // Lightweight client-side check so Finalize appears at 22:00 CN and Rollback hides at 00:00 Monday
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (checkTime()) clearInterval(timer);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [simulatedTime, selectedWeekDeadlineMs, activeArchiveRollbackCutoffMs]);
+
+  const hasArchiveManageRole = isPOOrAdmin(currentUser);
+  // Rule: Rollback is ONLY allowed for the immediately previous week AND strictly before Monday 00:00!
+  const canRollbackActiveArchive =
+    hasArchiveManageRole &&
+    Boolean(activeArchive) &&
+    activeArchive!.weekNumber === selectedWeek - 1 &&
+    (activeArchive!.year || 2026) === selectedYear &&
+    isBeforeNextMondayForActiveArchive;
+  const canFinalizeWeek =
+    hasArchiveManageRole && !isSelectedWeekArchived && isAtOrPastFinalizeTime;
 
   const handleRollover = () => {
     const range = getWeekDateRangeStr(selectedWeek, selectedYear);
     confirmDialog({
       title: `Chốt Lịch Sử & Kết Thúc Tuần ${selectedWeek}`,
-      message: `Bạn có chắc chắn muốn chốt lịch sử công việc Tuần ${selectedWeek} (${range.startDate} đến ${range.endDate})?\n\n• Tất cả log công việc có tiến độ/effort Tuần ${selectedWeek} sẽ được lưu trữ vào Lịch Sử Công Việc.\n• Các công việc HOÀN THÀNH (100%) và CÔNG VIỆC LÀM DỞ (>0%) sẽ được lưu lại trong lịch sử.\n• Các công việc CHƯA LÀM TÍ NÀO (0% & 0h) sẽ được tự động xóa khỏi tuần cũ và chuyển sang Tuần ${selectedWeek + 1} cho người được phân công (không đưa vào Lịch sử để tránh rác hệ thống).\n• Leader có thể phân công thêm task mới cho Tuần ${selectedWeek + 1}.`,
+      message: `Bạn có chắc chắn muốn chốt lịch sử công việc Tuần ${selectedWeek} (${range.startDate} đến ${range.endDate})?\n\n• Tất cả log công việc có tiến độ/effort Tuần ${selectedWeek} sẽ được lưu trữ vào Lịch Sử Công Việc.\n• Các công việc HOÀN THÀNH (100%) và CÔNG VIỆC LÀM DỞ (>0%) sẽ được lưu lại trong lịch sử.\n• Các công việc CHƯA LÀM TÍ NÀO (0% & 0h) sẽ được tự động xóa khỏi tuần cũ và chuyển sang Tuần ${selectedWeek + 1} cho người được phân công (không đưa vào Lịch sử để tránh rác hệ thống).\n• Hệ thống sẽ chuyển ngay sang Tuần ${selectedWeek + 1} để cả team bắt đầu công việc tuần mới.`,
       confirmText: `Kết thúc Tuần ${selectedWeek}`,
       cancelText: 'Hủy bỏ',
       type: 'warning',
-      onConfirm: () => finishWeekAndRollover(),
+      onConfirm: () => {
+        finishWeekAndRollover();
+        setSelectedArchiveId('');
+      },
     });
   };
 
@@ -805,7 +885,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                   </span>
                 </div>
 
-                {canFinalizeWeek && (
+                {canRollbackActiveArchive && (
                   <button
                     type="button"
                     onClick={() => rollbackWeekArchive(activeArchive.weekNumber, activeArchive.year || 2026)}

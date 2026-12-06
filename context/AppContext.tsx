@@ -715,6 +715,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [simulatedTime, setSimulatedTimeState] = useState<string>(
     formatToLocalISOString(new Date())
   );
+  const isManualSimulatedTimeRef = useRef<boolean>(false);
+  const simulatedTimeRef = useRef<string>(simulatedTime);
+  simulatedTimeRef.current = simulatedTime;
+
+  const resolveActiveOperationalWeek = (
+    archives: WeeklyHistoryArchive[],
+    baseDate: Date = new Date()
+  ): { week: number; year: number } => {
+    const { week: calWeek, year } = getCurrentISOWeekAndYear(baseDate);
+    let activeWeek = calWeek;
+    for (let i = 0; i < 12; i++) {
+      const isArchived = archives.some(
+        (a) => a.weekNumber === activeWeek && (a.year || year) === year
+      );
+      if (!isArchived) break;
+      activeWeek += 1;
+    }
+    return { week: activeWeek, year };
+  };
 
   const initialWeekYear = getCurrentISOWeekAndYear();
   const [selectedWeek, setSelectedWeek] = useState<number>(initialWeekYear.week);
@@ -798,6 +817,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           } else {
             setWeeklyArchives([]);
           }
+
+          // Immediately sync active operational week for ALL users based on finalized archives:
+          // Once the current calendar week is archived (Chốt Tuần), the whole system immediately
+          // advances to next week without waiting until Monday 00:00!
+          const activeBaseDate = isManualSimulatedTimeRef.current
+            ? new Date(simulatedTimeRef.current)
+            : new Date();
+          const resolvedWeekYear = resolveActiveOperationalWeek(
+            deduplicatedArchives,
+            Number.isNaN(activeBaseDate.getTime()) ? new Date() : activeBaseDate
+          );
+          setSelectedWeek(resolvedWeekYear.week);
+          setSelectedYear(resolvedWeekYear.year);
 
           // 1. Process explicit deletion tombstones & Trash (30-day retention with auto-purge)
           const remoteDeletedTasks: Record<string, any> = data.deletedTasks || {};
@@ -3413,6 +3445,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
+    // Rule: Only allow finalizing a week starting from 22:00 Sunday of that week
+    const effectiveNowMs = isManualSimulatedTimeRef.current
+      ? new Date(simulatedTime).getTime()
+      : Date.now();
+    const weekDeadlineMs = getWeekDeadline(selectedWeek, selectedYear).getTime();
+    if (!Number.isNaN(effectiveNowMs) && effectiveNowMs < weekDeadlineMs) {
+      sahoToast.warning(
+        `Chỉ có thể chốt Tuần ${selectedWeek} từ 22:00 Chủ Nhật trở đi!`
+      );
+      return;
+    }
+
+    // Prevent double-finalizing an already archived week
+    const alreadyArchived = weeklyArchives.some(
+      (a) => a.weekNumber === selectedWeek && (a.year || selectedYear) === selectedYear
+    );
+    if (alreadyArchived) {
+      setSelectedWeek(selectedWeek + 1);
+      return;
+    }
+
     const nextWeek = selectedWeek + 1;
     const nowIso = new Date().toISOString();
     const authorName = authSession?.name || 'Admin';
@@ -3596,6 +3649,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     setSelectedWeek(nextWeek);
+    sahoToast.success(
+      `Đã chốt Tuần ${selectedWeek} vào Lịch sử và chuyển sang Tuần ${nextWeek}!`
+    );
   };
 
   // Single-task transfer to next week (from NextWeekDefineView)
@@ -4023,6 +4079,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         confirmText: 'Đã hiểu',
         onConfirm: () => {},
       });
+      return;
+    }
+
+    // Rule: Rollback is ONLY permitted for the immediately previous week AND before 00:00 Monday!
+    const isImmediatelyPreviousWeek =
+      targetWeek === selectedWeek - 1 && targetYear === selectedYear;
+    const sundayDeadline = getWeekDeadline(targetWeek, targetYear);
+    const nextMondayStart = new Date(sundayDeadline);
+    nextMondayStart.setDate(nextMondayStart.getDate() + 1);
+    nextMondayStart.setHours(0, 0, 0, 0);
+    const effectiveNowMs = isManualSimulatedTimeRef.current
+      ? new Date(simulatedTime).getTime()
+      : Date.now();
+
+    if (!isImmediatelyPreviousWeek || effectiveNowMs >= nextMondayStart.getTime()) {
+      sahoToast.warning(
+        `Chỉ có thể Rollback về tuần liền trước (${selectedWeek - 1}) trước 00:00 Thứ 2 sau ngày chốt tuần!`
+      );
       return;
     }
 
@@ -5363,8 +5437,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const setSimulatedTime = (time: string) => setSimulatedTimeState(time);
-  const resetSimulatedTime = () => setSimulatedTimeState(formatToLocalISOString(new Date()));
+  const setSimulatedTime = (time: string) => {
+    isManualSimulatedTimeRef.current = true;
+    simulatedTimeRef.current = time;
+    setSimulatedTimeState(time);
+    const parsed = new Date(time);
+    if (!Number.isNaN(parsed.getTime())) {
+      const resolved = resolveActiveOperationalWeek(weeklyArchives, parsed);
+      setSelectedWeek(resolved.week);
+      setSelectedYear(resolved.year);
+    }
+  };
+  const resetSimulatedTime = () => {
+    isManualSimulatedTimeRef.current = false;
+    const nowDate = new Date();
+    const nowStr = formatToLocalISOString(nowDate);
+    simulatedTimeRef.current = nowStr;
+    setSimulatedTimeState(nowStr);
+    const resolved = resolveActiveOperationalWeek(weeklyArchives, nowDate);
+    setSelectedWeek(resolved.week);
+    setSelectedYear(resolved.year);
+  };
 
   const resetToDefaultData = () => {
     seedFirebaseMockData();

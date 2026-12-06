@@ -672,20 +672,45 @@ export const AwardLeaderboard: React.FC<AwardLeaderboardProps> = ({
     [weeklyArchives, viewedWeek, selectedYear]
   );
 
-  // Sunday / Deadline timing
-  const { isSundayOrPastWeek, isPastDeadline, deadlineMs } = useMemo(() => {
-    const parsedSim = new Date(simulatedTime).getTime();
-    const nowDate = Number.isNaN(parsedSim) ? new Date() : new Date(parsedSim);
-    const deadlineDate = getWeekDeadline(viewedWeek, selectedYear);
-    const weekSundayStart = new Date(deadlineDate);
-    weekSundayStart.setHours(0, 0, 0, 0);
+  // Deadline timing (22:00 Sunday) with live auto-flip when wall clock reaches 22:00 CN
+  const deadlineMs = useMemo(
+    () => getWeekDeadline(viewedWeek, selectedYear).getTime(),
+    [viewedWeek, selectedYear]
+  );
 
-    return {
-      isSundayOrPastWeek: nowDate.getTime() >= weekSundayStart.getTime(),
-      isPastDeadline: nowDate.getTime() > deadlineDate.getTime(),
-      deadlineMs: deadlineDate.getTime(),
+  const timeAnchorRef = React.useRef<{ simMs: number; realMs: number }>({
+    simMs: new Date(simulatedTime).getTime(),
+    realMs: Date.now(),
+  });
+  const [isAtOrPastDeadline, setIsAtOrPastDeadline] = useState<boolean>(() => {
+    const parsedSim = new Date(simulatedTime).getTime();
+    const nowMs = Number.isNaN(parsedSim) ? Date.now() : parsedSim;
+    return nowMs >= deadlineMs;
+  });
+
+  useEffect(() => {
+    const parsedSim = new Date(simulatedTime).getTime();
+    timeAnchorRef.current = {
+      simMs: Number.isNaN(parsedSim) ? Date.now() : parsedSim,
+      realMs: Date.now(),
     };
-  }, [simulatedTime, viewedWeek, selectedYear]);
+    const checkDeadline = () => {
+      const elapsed = Math.max(0, Date.now() - timeAnchorRef.current.realMs);
+      const virtualNowMs = timeAnchorRef.current.simMs + elapsed;
+      const reached = virtualNowMs >= deadlineMs;
+      setIsAtOrPastDeadline((prev) => (prev === reached ? prev : reached));
+      return reached;
+    };
+
+    if (checkDeadline()) return;
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (checkDeadline()) clearInterval(timer);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [simulatedTime, deadlineMs]);
+
+  const isPastDeadline = isAtOrPastDeadline;
 
   // Helper to filter disabled users
   const excludeDisabled = (list: WeeklyAwardSummary[]) =>
@@ -840,7 +865,7 @@ export const AwardLeaderboard: React.FC<AwardLeaderboardProps> = ({
     isPOOrAdmin(currentUser) &&
     !isWeekFinalized &&
     viewedWeek === selectedWeek &&
-    isSundayOrPastWeek;
+    isAtOrPastDeadline;
 
   const handleRollover = () => {
     confirmDialog({
@@ -874,7 +899,7 @@ export const AwardLeaderboard: React.FC<AwardLeaderboardProps> = ({
               <SahoStatusTag variant="success" showDot size="sm">
                 Đã chốt Tuần {viewedWeek}
               </SahoStatusTag>
-            ) : isSundayOrPastWeek ? (
+            ) : isAtOrPastDeadline ? (
               <SahoStatusTag variant="warning" showDot size="sm">
                 Chờ chốt Tuần {viewedWeek}
               </SahoStatusTag>
@@ -923,8 +948,8 @@ export const AwardLeaderboard: React.FC<AwardLeaderboardProps> = ({
         </div>
       </div>
 
-      {/* Sunday-only Unfinalized Notice Banner */}
-      {!isWeekFinalized && isSundayOrPastWeek && (
+      {/* Post-22:00 Sunday Unfinalized Notice Banner */}
+      {!isWeekFinalized && isAtOrPastDeadline && (
         <div className="bg-[#FFF9EB] dark:bg-amber-950/40 border border-[#FFE4B5] dark:border-amber-800/80 rounded-[12px] px-4 py-3 flex items-center gap-3 text-xs text-[#AD6800] dark:text-amber-300">
           <Clock className="w-4 h-4 text-[#FA8C16] shrink-0" />
           <div className="leading-relaxed">

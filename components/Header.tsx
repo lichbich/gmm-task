@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
-import { useApp, getCurrentISOWeekAndYear } from '../context/AppContext';
+import React, { useEffect, useRef, useState } from 'react';
+import { useApp } from '../context/AppContext';
+import { getWeekDeadline } from './WorkHistoryView';
 import { UserProfileModal } from './UserProfileModal';
 import { NotificationBell } from './NotificationBell';
 import { UserAvatar } from './common/UserAvatar';
@@ -23,6 +24,9 @@ import {
   Users,
   Plus,
   RefreshCw,
+  Clock,
+  RotateCcw,
+  X,
 } from 'lucide-react';
 import { AppNotification } from '../types/notification';
 import {
@@ -95,13 +99,82 @@ export const Header: React.FC<HeaderProps> = ({
     theme: currentTheme,
     toggleTheme,
     tickets,
+    selectedWeek,
+    selectedYear,
     simulatedTime,
+    setSimulatedTime,
+    resetSimulatedTime,
     confirmDialog,
   } = useApp();
 
   const [internalProfileOpen, setInternalProfileOpen] = useState(false);
   const [canShowLocalSync, setCanShowLocalSync] = useState(false);
   const [isSyncingTestDb, setIsSyncingTestDb] = useState(false);
+
+  // Local-only Time Simulator popover state (strictly gated by isLocalTestDbEnvironment)
+  const [isTimeSimOpen, setIsTimeSimOpen] = useState(false);
+  const [isTimeOverridden, setIsTimeOverridden] = useState(false);
+  const [customDateTimeInput, setCustomDateTimeInput] = useState('');
+  const timeSimRef = useRef<HTMLDivElement>(null);
+
+  const formatForDateTimeLocal = (d: Date): string => {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
+  useEffect(() => {
+    const parsed = new Date(simulatedTime);
+    if (!Number.isNaN(parsed.getTime())) {
+      setCustomDateTimeInput(formatForDateTimeLocal(parsed));
+    }
+  }, [simulatedTime]);
+
+  useEffect(() => {
+    if (!isTimeSimOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (timeSimRef.current && !timeSimRef.current.contains(e.target as Node)) {
+        setIsTimeSimOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsTimeSimOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [isTimeSimOpen]);
+
+  const applySimulatedDate = (targetDate: Date, label?: string) => {
+    const localIso = formatForDateTimeLocal(targetDate);
+    setSimulatedTime(localIso);
+    setCustomDateTimeInput(localIso);
+    setIsTimeOverridden(true);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const pretty = `${pad(targetDate.getHours())}:${pad(targetDate.getMinutes())} ${pad(targetDate.getDate())}/${pad(targetDate.getMonth() + 1)}/${targetDate.getFullYear()}`;
+    sahoToast.info(label ? `Giả lập: ${label} (${pretty})` : `Đã giả lập thời gian: ${pretty}`);
+  };
+
+  const handleJumpWeekSundayTime = (hours: number, minutes: number, label: string) => {
+    const d = getWeekDeadline(selectedWeek, selectedYear);
+    d.setHours(hours, minutes, 0, 0);
+    applySimulatedDate(d, `Tuần ${selectedWeek} · ${label}`);
+  };
+
+  const handleShiftSimulatedTime = (deltaMinutes: number, label: string) => {
+    const base = new Date(simulatedTime);
+    const validBase = Number.isNaN(base.getTime()) ? new Date() : base;
+    validBase.setMinutes(validBase.getMinutes() + deltaMinutes);
+    applySimulatedDate(validBase, label);
+  };
+
+  const handleResetToRealTime = () => {
+    resetSimulatedTime();
+    setIsTimeOverridden(false);
+    sahoToast.success('Đã quay lại thời gian thực tế!');
+  };
 
   useEffect(() => {
     setCanShowLocalSync(isLocalTestDbEnvironment());
@@ -144,10 +217,8 @@ export const Header: React.FC<HeaderProps> = ({
       ? setIsProfileModalOpenExternal
       : setInternalProfileOpen;
 
-  const { week: currentWeek } = useMemo(() => {
-    const baseDate = simulatedTime ? new Date(simulatedTime) : new Date();
-    return getCurrentISOWeekAndYear(Number.isNaN(baseDate.getTime()) ? new Date() : baseDate);
-  }, [simulatedTime]);
+  // Always reflect the active operational week (immediately advances after Chốt Tuần!)
+  const currentWeek = selectedWeek;
 
   // Count open tickets for current user's team / user (for mobile bottom bar badge)
   const openTicketsCount =
@@ -286,16 +357,194 @@ export const Header: React.FC<HeaderProps> = ({
                   <span>TEST DB</span>
                 </span>
                 {canShowLocalSync && (
-                  <button
-                    type="button"
-                    disabled={isSyncingTestDb}
-                    onClick={handleSyncProdToTestDb}
-                    title={`Clone toàn bộ dữ liệu từ ${PROD_DB_ROOT_NODE} (Production) vào ${DB_ROOT_NODE} (chỉ có trên Local)`}
-                    className="inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8px] bg-white dark:bg-slate-900 hover:bg-[#E6F7FF] dark:hover:bg-sky-950/60 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF] text-[11px] font-semibold text-[#1D202A] dark:text-slate-200 hover:text-[#1890FF] transition active:scale-95 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncingTestDb ? 'animate-spin text-[#1890FF]' : ''}`} />
-                    <span className="hidden sm:inline">{isSyncingTestDb ? 'Đang sync...' : 'Sync Data'}</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={isSyncingTestDb}
+                      onClick={handleSyncProdToTestDb}
+                      title={`Clone toàn bộ dữ liệu từ ${PROD_DB_ROOT_NODE} (Production) vào ${DB_ROOT_NODE} (chỉ có trên Local)`}
+                      className="inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8px] bg-white dark:bg-slate-900 hover:bg-[#E6F7FF] dark:hover:bg-sky-950/60 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF] text-[11px] font-semibold text-[#1D202A] dark:text-slate-200 hover:text-[#1890FF] transition active:scale-95 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncingTestDb ? 'animate-spin text-[#1890FF]' : ''}`} />
+                      <span className="hidden sm:inline">{isSyncingTestDb ? 'Đang sync...' : 'Sync Data'}</span>
+                    </button>
+
+                    {/* Local-only Time Simulator Control */}
+                    <div ref={timeSimRef} className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setIsTimeSimOpen((prev) => !prev)}
+                        title="Giả lập thời gian hệ thống để test cổng báo cáo / chốt tuần (chỉ có trên Localhost)"
+                        className={`inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8px] border text-[11px] font-semibold transition active:scale-95 cursor-pointer whitespace-nowrap ${
+                          isTimeOverridden
+                            ? 'bg-purple-50 dark:bg-purple-950/60 border-purple-300 dark:border-purple-700 text-purple-700 dark:text-purple-300 shadow-[0_0_0_2px_rgba(147,51,234,0.12)]'
+                            : 'bg-white dark:bg-slate-900 hover:bg-purple-50/70 dark:hover:bg-purple-950/40 border-[#E8E9EF] dark:border-slate-700 hover:border-purple-400 text-[#1D202A] dark:text-slate-200 hover:text-purple-700'
+                        }`}
+                      >
+                        <Clock className={`w-3.5 h-3.5 shrink-0 ${isTimeOverridden ? 'text-purple-600 animate-pulse' : ''}`} />
+                        <span className="hidden sm:inline font-mono">
+                          {isTimeOverridden
+                            ? (() => {
+                                const d = new Date(simulatedTime);
+                                if (Number.isNaN(d.getTime())) return 'Giả lập giờ';
+                                const p = (n: number) => String(n).padStart(2, '0');
+                                return `${p(d.getHours())}:${p(d.getMinutes())} ${p(d.getDate())}/${p(d.getMonth() + 1)}`;
+                              })()
+                            : 'Giả lập giờ'}
+                        </span>
+                      </button>
+
+                      {isTimeSimOpen && (
+                        <div className="absolute right-0 mt-2 w-[310px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[12px] shadow-[0_12px_32px_rgba(29,32,42,0.16)] p-3.5 z-50 space-y-3">
+                          <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#E8E9EF] dark:border-slate-800">
+                            <div className="flex items-center gap-1.5">
+                              <span className="w-6 h-6 rounded-[6px] bg-purple-100 dark:bg-purple-950/70 text-purple-600 dark:text-purple-300 flex items-center justify-center">
+                                <Clock className="w-3.5 h-3.5" />
+                              </span>
+                              <div>
+                                <p className="text-xs font-bold text-[#1D202A] dark:text-slate-100 leading-tight">
+                                  Giả lập thời gian (Local)
+                                </p>
+                                <p className="text-[10px] text-[#838899]">
+                                  {isTimeOverridden ? 'Đang chạy giờ giả lập' : 'Đang dùng giờ thực tế'}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setIsTimeSimOpen(false)}
+                              className="p-1 text-[#A2A6B4] hover:text-[#1D202A] dark:hover:text-slate-200 rounded cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          {/* Current simulated clock readout */}
+                          <div className="px-2.5 py-2 rounded-[8px] bg-[#F8FAFB] dark:bg-slate-800/80 border border-[#E8E9EF] dark:border-slate-700 flex items-center justify-between text-[11px]">
+                            <span className="text-[#838899]">Giờ hiện tại:</span>
+                            <span className="font-mono font-bold text-[#1D202A] dark:text-slate-100">
+                              {(() => {
+                                const d = new Date(simulatedTime);
+                                return Number.isNaN(d.getTime())
+                                  ? simulatedTime
+                                  : d.toLocaleString('vi-VN', {
+                                      weekday: 'short',
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                      day: '2-digit',
+                                      month: '2-digit',
+                                      year: 'numeric',
+                                    });
+                              })()}
+                            </span>
+                          </div>
+
+                          {/* Quick Sunday Milestone Presets for active selectedWeek */}
+                          <div className="space-y-1.5">
+                            <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[#838899] block">
+                              Mốc nhanh Tuần {selectedWeek} (Chủ Nhật)
+                            </span>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleJumpWeekSundayTime(11, 55, 'CN 11:55')}
+                                className="px-2 py-1.5 rounded-[7px] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-purple-50 dark:hover:bg-purple-950/50 border border-[#E8E9EF] dark:border-slate-700 hover:border-purple-300 text-[11px] font-medium text-[#1D202A] dark:text-slate-200 text-left transition cursor-pointer"
+                              >
+                                <span className="block font-bold font-mono text-[11px]">CN 11:55</span>
+                                <span className="text-[9.5px] text-[#838899]">Trước cổng báo cáo</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleJumpWeekSundayTime(12, 5, 'CN 12:05')}
+                                className="px-2 py-1.5 rounded-[7px] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 border border-[#E8E9EF] dark:border-slate-700 hover:border-emerald-300 text-[11px] font-medium text-[#1D202A] dark:text-slate-200 text-left transition cursor-pointer"
+                              >
+                                <span className="block font-bold font-mono text-[11px] text-[#0AB185]">CN 12:05</span>
+                                <span className="text-[9.5px] text-[#838899]">Mở báo cáo đúng hạn</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleJumpWeekSundayTime(21, 55, 'CN 21:55')}
+                                className="px-2 py-1.5 rounded-[7px] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-amber-50 dark:hover:bg-amber-950/50 border border-[#E8E9EF] dark:border-slate-700 hover:border-amber-300 text-[11px] font-medium text-[#1D202A] dark:text-slate-200 text-left transition cursor-pointer"
+                              >
+                                <span className="block font-bold font-mono text-[11px] text-[#FA8C16]">CN 21:55</span>
+                                <span className="text-[9.5px] text-[#838899]">Trước hạn 5 phút</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleJumpWeekSundayTime(22, 5, 'CN 22:05')}
+                                className="px-2 py-1.5 rounded-[7px] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/50 border border-[#E8E9EF] dark:border-slate-700 hover:border-rose-300 text-[11px] font-medium text-[#1D202A] dark:text-slate-200 text-left transition cursor-pointer"
+                              >
+                                <span className="block font-bold font-mono text-[11px] text-[#FF4D4F]">CN 22:05</span>
+                                <span className="text-[9.5px] text-[#838899]">Sau 22h · Chốt tuần</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Step controls */}
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleShiftSimulatedTime(-60, '-1 giờ')}
+                              className="flex-1 h-[28px] rounded-[6px] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[#E6F7FF] border border-[#E8E9EF] dark:border-slate-700 text-[11px] font-semibold text-[#49526A] dark:text-slate-300 hover:text-[#1890FF] cursor-pointer transition"
+                            >
+                              -1 giờ
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleShiftSimulatedTime(60, '+1 giờ')}
+                              className="flex-1 h-[28px] rounded-[6px] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[#E6F7FF] border border-[#E8E9EF] dark:border-slate-700 text-[11px] font-semibold text-[#49526A] dark:text-slate-300 hover:text-[#1890FF] cursor-pointer transition"
+                            >
+                              +1 giờ
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleShiftSimulatedTime(24 * 60, '+1 ngày')}
+                              className="flex-1 h-[28px] rounded-[6px] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[#E6F7FF] border border-[#E8E9EF] dark:border-slate-700 text-[11px] font-semibold text-[#49526A] dark:text-slate-300 hover:text-[#1890FF] cursor-pointer transition"
+                            >
+                              +1 ngày
+                            </button>
+                          </div>
+
+                          {/* Custom DateTime Picker */}
+                          <div className="space-y-1.5 pt-2 border-t border-[#E8E9EF] dark:border-slate-800">
+                            <span className="text-[10.5px] font-semibold text-[#838899] block">
+                              Chọn ngày &amp; giờ tùy chỉnh:
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="datetime-local"
+                                value={customDateTimeInput}
+                                onChange={(e) => setCustomDateTimeInput(e.target.value)}
+                                className="flex-1 h-[30px] px-2 bg-[#F8FAFB] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 rounded-[6px] text-[11px] font-mono text-[#1D202A] dark:text-slate-100 focus:outline-none focus:border-[#1890FF]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const d = new Date(customDateTimeInput);
+                                  if (!Number.isNaN(d.getTime())) {
+                                    applySimulatedDate(d);
+                                  }
+                                }}
+                                className="h-[30px] px-2.5 rounded-[6px] bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[11px] font-semibold transition active:scale-95 cursor-pointer shrink-0"
+                              >
+                                Đặt
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Reset to Real Time */}
+                          <button
+                            type="button"
+                            onClick={handleResetToRealTime}
+                            className="w-full h-[30px] inline-flex items-center justify-center gap-1.5 rounded-[7px] bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[#FFF2F0] dark:hover:bg-rose-950/40 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#FFCCC7] text-[11px] font-semibold text-[#49526A] dark:text-slate-300 hover:text-[#FF4D4F] transition cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Quay về giờ thực tế</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </>
                 )}
               </div>
             )}
