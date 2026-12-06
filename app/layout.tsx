@@ -22,7 +22,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "Saho Task System - Hệ thống quản lý task & báo cáo",
-  description: "Hệ thống quản lý task, milestones và báo cáo tiến độ thời gian thực",
+  description: "Hệ thống quản lý task, milestones và báo cáo tiến độ",
   icons: {
     icon: [
       { url: "/favicon.svg", type: "image/svg+xml" },

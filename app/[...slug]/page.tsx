@@ -1,8 +1,14 @@
 import React from 'react';
 import type { Metadata } from 'next';
 import { MainAppClient } from '../../components/MainAppClient';
-import { fetchTaskForMetadata, buildTaskMetadata } from '../../lib/serverTaskHelper';
+import {
+  fetchTaskForMetadata,
+  buildTaskMetadata,
+  DEFAULT_SITE_DESCRIPTION,
+} from '../../lib/serverTaskHelper';
 import { getPageTitleForPath } from '../../lib/sahoRoutesMeta';
+
+export const dynamic = 'force-dynamic';
 
 type CatchAllProps = {
   params: Promise<{ slug: string[] }>;
@@ -20,7 +26,7 @@ export async function generateMetadata(props: CatchAllProps): Promise<Metadata> 
   const joined = '/' + (slug || []).join('/');
   return {
     title: getPageTitleForPath(joined),
-    description: 'Hệ thống quản lý task, milestones và báo cáo tiến độ thời gian thực',
+    description: DEFAULT_SITE_DESCRIPTION,
   };
 }
 

@@ -1642,14 +1642,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await set(ref(database, `${DB_ROOT_NODE}/milestones`), obj);
   };
 
+  const toSafeCodeIndexKey = (code?: string): string =>
+    String(code || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[.#$\[\]\/]/g, '_');
+
   const saveTaskToFirebase = async (task: Task) => {
     const clean = sanitizeForFirebase(task);
-    await set(ref(database, `${DB_ROOT_NODE}/tasks/${task.id}`), clean);
+    const updatesObj: Record<string, any> = {
+      [`${DB_ROOT_NODE}/tasks/${task.id}`]: clean,
+    };
+    const codeKey = toSafeCodeIndexKey(task.code);
+    if (codeKey) {
+      updatesObj[`${DB_ROOT_NODE}/taskCodeIndex/${codeKey}`] = task.id;
+    }
+    await update(ref(database), updatesObj);
   };
 
   const updateTaskInFirebase = async (taskId: string, updates: Partial<Task>) => {
     const clean = sanitizeForFirebase(updates);
     await update(ref(database, `${DB_ROOT_NODE}/tasks/${taskId}`), clean);
+    const codeKey = toSafeCodeIndexKey(updates.code);
+    if (codeKey) {
+      await set(ref(database, `${DB_ROOT_NODE}/taskCodeIndex/${codeKey}`), taskId);
+    }
   };
 
   const deleteTaskFromFirebase = async (
@@ -1714,6 +1731,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const updatesObj: Record<string, any> = {};
     newTs.forEach((t) => {
       updatesObj[`${DB_ROOT_NODE}/tasks/${t.id}`] = sanitizeForFirebase(t);
+      const codeKey = toSafeCodeIndexKey(t.code);
+      if (codeKey) {
+        updatesObj[`${DB_ROOT_NODE}/taskCodeIndex/${codeKey}`] = t.id;
+      }
     });
     await update(ref(database), updatesObj);
   };

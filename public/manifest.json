@@ -1,7 +1,7 @@
 {
   "name": "Saho Task System",
   "short_name": "Saho Task",
-  "description": "Hệ thống quản lý task & báo cáo tiến độ thời gian thực",
+  "description": "Hệ thống quản lý task, milestones và báo cáo tiến độ",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",
