@@ -197,6 +197,7 @@ interface LoginResult {
 interface AppContextType {
   currentUser: User | null;
   authSession: User | null;
+  isAuthHandoffInProgress: boolean;
   login: (account: string, password?: string) => Promise<LoginResult>;
   setupFirstTimePassword: (userId: string, newPassword: string) => Promise<boolean>;
   changePassword: (userId: string, currentPassword: string, newPassword: string) => Promise<{ success: boolean; error?: string }>;
@@ -581,6 +582,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [weeklyArchives, setWeeklyArchives] = useState<WeeklyHistoryArchive[]>([]);
   const [deletedTasks, setDeletedTasks] = useState<DeletedTaskRecord[]>([]);
   const [authSession, setAuthSession] = useState<User | null>(null);
+  const [isAuthHandoffInProgress, setIsAuthHandoffInProgress] = useState<boolean>(false);
   const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(false);
   const [confirmState, setConfirmState] = useState<ConfirmDialogOptions | null>(null);
   const hasConsolidatedClonesRef = useRef<boolean>(false);
@@ -740,13 +742,106 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [selectedYear, setSelectedYear] = useState<number>(initialWeekYear.year);
 
   useEffect(() => {
+    let savedUser: User | null = null;
     try {
       const savedSession = localStorage.getItem(LOCAL_STORAGE_AUTH);
       if (savedSession) {
-        setAuthSession(JSON.parse(savedSession));
+        savedUser = JSON.parse(savedSession);
+        setAuthSession(savedUser);
       }
     } catch (e) {
       console.error('Failed to load auth session', e);
+    }
+
+    if (typeof window === 'undefined') return;
+    const host = window.location.hostname.toLowerCase();
+    const CANONICAL_ORIGIN = 'https://www.sahotask.site';
+
+    // 1. Legacy domain (`gmm-task.vercel.app` or apex `sahotask.site`) -> Secure One-Time Handoff to `www.sahotask.site`
+    if (host === 'gmm-task.vercel.app' || host === 'sahotask.site') {
+      setIsAuthHandoffInProgress(true);
+      const targetUrl = new URL(
+        window.location.pathname + window.location.search,
+        CANONICAL_ORIGIN
+      );
+      const existingHash = window.location.hash ? window.location.hash.replace(/^#/, '') : '';
+
+      (async () => {
+        try {
+          if (savedUser?.id && savedUser?.account && savedUser?.password) {
+            const res = await fetch('/api/auth/handoff', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'issue',
+                userId: savedUser.id,
+                account: savedUser.account,
+                password: savedUser.password,
+              }),
+            });
+            if (res.ok) {
+              const data = await res.json();
+              if (data?.success && data?.token) {
+                const hashParams = new URLSearchParams(existingHash);
+                hashParams.set('auth_handoff', data.token);
+                targetUrl.hash = hashParams.toString();
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('[Auth Handoff] Issue failed, redirecting cleanly:', err);
+        } finally {
+          window.location.replace(targetUrl.toString());
+        }
+      })();
+      return;
+    }
+
+    // 2. Canonical domain (`www.sahotask.site`) receiving `#auth_handoff=<one-time-token>`
+    const rawHash = window.location.hash ? window.location.hash.replace(/^#/, '') : '';
+    if (rawHash) {
+      const hashParams = new URLSearchParams(rawHash);
+      const handoffToken = hashParams.get('auth_handoff');
+      if (handoffToken) {
+        // Immediately scrub the one-time token from the browser URL bar & history
+        hashParams.delete('auth_handoff');
+        const remainingHash = hashParams.toString();
+        const cleanUrl =
+          window.location.pathname +
+          window.location.search +
+          (remainingHash ? `#${remainingHash}` : '');
+        try {
+          window.history.replaceState(null, '', cleanUrl);
+        } catch {
+          // ignore
+        }
+
+        setIsAuthHandoffInProgress(true);
+        (async () => {
+          try {
+            const res = await fetch('/api/auth/handoff', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'consume', token: handoffToken }),
+            });
+            const data = await res.json().catch(() => null);
+            if (res.ok && data?.success && data?.user) {
+              // Preserve an existing active session on the new domain if user already logged in there
+              if (!savedUser) {
+                localStorage.setItem(LOCAL_STORAGE_AUTH, JSON.stringify(data.user));
+                setAuthSession(data.user);
+                sahoToast.success(
+                  `Chào mừng @${data.user.account} đã chuyển sang www.sahotask.site!`
+                );
+              }
+            }
+          } catch (err) {
+            console.warn('[Auth Handoff] Consume failed:', err);
+          } finally {
+            setIsAuthHandoffInProgress(false);
+          }
+        })();
+      }
     }
   }, []);
 
@@ -5580,6 +5675,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       value={{
         currentUser: authSession,
         authSession,
+        isAuthHandoffInProgress,
         login,
         setupFirstTimePassword,
         changePassword,

@@ -327,7 +327,7 @@ export async function POST(req: NextRequest) {
     const appUrl =
       (body.siteUrl && String(body.siteUrl).trim()) ||
       process.env.NEXT_PUBLIC_SITE_URL ||
-      'https://gmm-task.vercel.app';
+      'https://www.sahotask.site';
 
     const rawSenderName = process.env.SMTP_FROM_NAME || 'Admin Saho Task';
     const senderName = rawSenderName.replace(/[\r\n"]/g, '').trim() || 'Admin Saho Task';

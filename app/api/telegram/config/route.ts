@@ -103,7 +103,7 @@ export async function POST(req: NextRequest) {
           {
             ok: false,
             error:
-              'Telegram bắt buộc Webhook phải là URL HTTPS công khai (VD: https://gmm-task.vercel.app hoặc link ngrok/cloudflared HTTPS).',
+              'Telegram bắt buộc Webhook phải là URL HTTPS công khai (VD: https://www.sahotask.site hoặc link ngrok/cloudflared HTTPS).',
           },
           { status: 400 }
         );

@@ -95,7 +95,7 @@ function getInitialAwardsSubTab(): 'LEADERBOARD' | 'BONUS_MINUS' {
 }
 
 function MainApp() {
-  const { authSession, tasks, weeklyArchives } = useApp();
+  const { authSession, isAuthHandoffInProgress, tasks, weeklyArchives } = useApp();
   const [activeMainSection, setActiveMainSection] = useState<MainSectionType>(getInitialMainSection);
   const [activeTaskTab, setActiveTaskTab] = useState<string>(getInitialTaskTab);
   const [activeUserSubTab, setActiveUserSubTab] = useState<UserSubTabType>(getInitialUserSubTab);
@@ -540,8 +540,23 @@ function MainApp() {
       style={{ '--saho-sidebar-width': sidebarCollapsed ? '68px' : '256px' } as React.CSSProperties}
       className="min-h-screen bg-[#F3F4F7] dark:bg-[#080c14] text-[#1D202A] dark:text-slate-100 font-sans antialiased selection:bg-[#E6F7FF] selection:text-[#096DD9] relative"
     >
+      {/* Seamless Domain Migration Splash (suppresses LoginModal flash during one-time handoff) */}
+      {isAuthHandoffInProgress && (
+        <div className="fixed inset-0 z-50 bg-[#F3F4F7]/95 dark:bg-[#080c14]/95 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center">
+          <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[16px] px-6 py-5 shadow-[0_12px_32px_rgba(29,32,42,0.08)] max-w-sm w-full space-y-2.5">
+            <div className="w-8 h-8 rounded-full border-2 border-[#1890FF] border-t-transparent animate-spin mx-auto" />
+            <p className="text-sm font-bold text-[#1D202A] dark:text-slate-100">
+              Đang đồng bộ phiên đăng nhập
+            </p>
+            <p className="text-xs text-[#838899] dark:text-slate-400">
+              Đang chuyển sang <strong className="text-[#1890FF]">www.sahotask.site</strong>...
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Full-Screen Saho Login & Smooth Enter Transition */}
-      {(!authSession || loginOverlayActive) && (
+      {!isAuthHandoffInProgress && (!authSession || loginOverlayActive) && (
         <LoginModal
           isAuthenticated={Boolean(authSession)}
           onLoginStart={() => {

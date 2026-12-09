@@ -53,7 +53,7 @@ export function getSiteBaseUrl(reqOrigin?: string): string {
   if (reqOrigin && reqOrigin.startsWith('http')) {
     return reqOrigin.replace(/\/+$/, '');
   }
-  return configured || 'https://gmm-task.vercel.app';
+  return configured || 'https://www.sahotask.site';
 }
 
 export function escapeTelegramHtml(value: unknown): string {

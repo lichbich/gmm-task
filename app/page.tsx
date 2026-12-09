@@ -35,7 +35,7 @@ export async function generateMetadata(props: PageProps): Promise<Metadata> {
     openGraph: {
       title: DEFAULT_SITE_TITLE,
       description: DEFAULT_SITE_DESCRIPTION,
-      url: 'https://gmm-task.vercel.app',
+      url: process.env.NEXT_PUBLIC_SITE_URL || 'https://www.sahotask.site',
       siteName: 'Saho Task System',
       type: 'website',
     },

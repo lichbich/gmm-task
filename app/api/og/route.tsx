@@ -79,7 +79,7 @@ export async function GET(req: NextRequest) {
                   SAHO TASK SYSTEM
                 </span>
                 <span style={{ fontSize: '13px', color: '#94a3b8', fontWeight: 500 }}>
-                  gmm-task.vercel.app
+                  www.sahotask.site
                 </span>
               </div>
             </div>

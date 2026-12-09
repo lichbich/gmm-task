@@ -192,7 +192,7 @@ export async function fetchTaskForMetadata(rawTaskId: string): Promise<TaskSumma
  * Build dynamic Next.js Metadata for a task
  */
 export function buildTaskMetadata(task: TaskSummaryForMeta | null, rawTaskId: string, baseUrl?: string): Metadata {
-  const siteUrl = baseUrl || process.env.NEXT_PUBLIC_SITE_URL || 'https://gmm-task.vercel.app';
+  const siteUrl = (baseUrl || process.env.NEXT_PUBLIC_SITE_URL || 'https://www.sahotask.site').replace(/\/+$/, '');
 
   if (!task) {
     return {

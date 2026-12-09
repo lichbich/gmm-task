@@ -443,7 +443,7 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
             type="text"
             value={customWebhookBaseUrl}
             onChange={(e) => setCustomWebhookBaseUrl(e.target.value)}
-            placeholder="https://gmm-task.vercel.app (hoặc ngrok HTTPS)"
+            placeholder="https://www.sahotask.site (hoặc ngrok HTTPS)"
             className="saho-modal-input w-full text-[11px]"
           />
           <button
