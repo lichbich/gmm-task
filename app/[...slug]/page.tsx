@@ -27,6 +27,11 @@ export async function generateMetadata(props: CatchAllProps): Promise<Metadata> 
   return {
     title: getPageTitleForPath(joined),
     description: DEFAULT_SITE_DESCRIPTION,
+    // Keep internal workspace views out of Google index (only homepage portal `/` is indexed)
+    robots: {
+      index: false,
+      follow: false,
+    },
   };
 }
 

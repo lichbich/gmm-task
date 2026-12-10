@@ -242,6 +242,11 @@ export function buildTaskMetadata(task: TaskSummaryForMeta | null, rawTaskId: st
   return {
     title: metaTitle,
     description: metaDesc,
+    // Keep internal task links out of Google search results while preserving OG previews in chat apps
+    robots: {
+      index: false,
+      follow: false,
+    },
     openGraph: {
       title: `${codePrefix}${displayTitle}`,
       description: `👤 Phụ trách: ${assignee} | 📊 ${statusText} (${pct}%) | ⏱️ ${effort}h${week ? ` | 📅 ${week}` : ''}`,

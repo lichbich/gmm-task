@@ -20,9 +20,47 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
+const SITE_URL = (process.env.NEXT_PUBLIC_SITE_URL || "https://www.sahotask.site").replace(/\/+$/, "");
+
 export const metadata: Metadata = {
-  title: "Saho Task System - Hệ thống quản lý task & báo cáo",
-  description: "Hệ thống quản lý task, milestones và báo cáo tiến độ",
+  metadataBase: new URL(SITE_URL),
+  title: {
+    default: "Saho Task System - Hệ thống quản lý task & báo cáo",
+    template: "%s",
+  },
+  description: "Saho Task (sahotask.site) — Hệ thống quản lý công việc, milestones, tiến độ và thưởng phạt nội bộ đội ngũ Saho / GMM.",
+  applicationName: "Saho Task",
+  keywords: [
+    "Saho Task",
+    "sahotask",
+    "sahotask.site",
+    "Saho Task System",
+    "GMM Task",
+    "Quản lý công việc Saho",
+  ],
+  alternates: {
+    canonical: SITE_URL,
+  },
+  openGraph: {
+    title: "Saho Task System - Hệ thống quản lý task & báo cáo",
+    description: "Saho Task (sahotask.site) — Hệ thống quản lý công việc, milestones và báo cáo tiến độ đội ngũ Saho / GMM.",
+    url: SITE_URL,
+    siteName: "Saho Task",
+    locale: "vi_VN",
+    type: "website",
+    images: [
+      {
+        url: "/logo.png",
+        width: 512,
+        height: 512,
+        alt: "Saho Task System",
+      },
+    ],
+  },
+  robots: {
+    index: true,
+    follow: true,
+  },
   icons: {
     icon: [
       { url: "/favicon.svg", type: "image/svg+xml" },
@@ -34,14 +72,39 @@ export const metadata: Metadata = {
   manifest: "/manifest.json",
 };
 
+const sahoBrandJsonLd = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      name: "Saho Task",
+      alternateName: ["Saho Task System", "sahotask"],
+      url: SITE_URL,
+    },
+    {
+      "@type": "SoftwareApplication",
+      name: "Saho Task System",
+      applicationCategory: "BusinessApplication",
+      operatingSystem: "Web",
+      url: SITE_URL,
+      description:
+        "Hệ thống quản lý task, milestones, lịch sử công việc và báo cáo tiến độ đội ngũ Saho / GMM.",
+    },
+  ],
+};
+
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html
-      lang="en"
+      lang="vi"
       suppressHydrationWarning
       className={`${roboto.variable} ${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
       <body suppressHydrationWarning className="min-h-full flex flex-col font-sans">
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: JSON.stringify(sahoBrandJsonLd) }}
+        />
         {children}
       </body>
     </html>

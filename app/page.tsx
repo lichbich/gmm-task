@@ -29,15 +29,25 @@ export async function generateMetadata(props: PageProps): Promise<Metadata> {
     }
   }
 
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://www.sahotask.site').replace(/\/+$/, '');
   return {
     title: DEFAULT_SITE_TITLE,
     description: DEFAULT_SITE_DESCRIPTION,
+    alternates: {
+      canonical: siteUrl,
+    },
+    robots: {
+      index: true,
+      follow: true,
+    },
     openGraph: {
       title: DEFAULT_SITE_TITLE,
       description: DEFAULT_SITE_DESCRIPTION,
-      url: process.env.NEXT_PUBLIC_SITE_URL || 'https://www.sahotask.site',
-      siteName: 'Saho Task System',
+      url: siteUrl,
+      siteName: 'Saho Task',
+      locale: 'vi_VN',
       type: 'website',
+      images: [{ url: '/logo.png', width: 512, height: 512, alt: 'Saho Task System' }],
     },
   };
 }
