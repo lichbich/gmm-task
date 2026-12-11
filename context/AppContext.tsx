@@ -10,6 +10,9 @@ import {
   consolidateMultiWeekTaskClones,
   normalizeWeekNumberForYear,
   findWeeklyHistoryEntry,
+  mergeTaskActivityLogs,
+  normalizeActivityLogsList,
+  toSafeActivityLogKey,
 } from '../lib/taskEffortHelper';
 import { INITIAL_USERS, INITIAL_MILESTONES, INITIAL_TASKS, INITIAL_PROJECT_RESOURCES } from '../lib/mockData';
 import { database, ref, onValue, set, update, remove, DB_ROOT_NODE } from '../lib/firebase';
@@ -439,7 +442,7 @@ const sanitizeTasksForLocalCache = (taskList: Task[], ultraLight: boolean = fals
     return {
       ...t,
       description: cleanDesc,
-      activityLogs: Array.isArray(t.activityLogs) ? t.activityLogs.slice(-5) : undefined,
+      activityLogs: Array.isArray(t.activityLogs) ? t.activityLogs : undefined,
     };
   });
 };
@@ -720,6 +723,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const isManualSimulatedTimeRef = useRef<boolean>(false);
   const simulatedTimeRef = useRef<string>(simulatedTime);
   simulatedTimeRef.current = simulatedTime;
+  // Keep `simulatedTime` synced with the real browser clock every 30s (and on tab focus)
+  // whenever Admin is NOT manually using Time Simulator — 100% client-side, 0 Vercel cost,
+  // preventing stale 12:00 CN / 22:00 CN / midnight transitions on long-open tabs.
+  useEffect(() => {
+    const syncRealClock = () => {
+      if (isManualSimulatedTimeRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const nowStr = formatToLocalISOString(new Date());
+      if (simulatedTimeRef.current !== nowStr) {
+        simulatedTimeRef.current = nowStr;
+        setSimulatedTimeState(nowStr);
+      }
+    };
+    const timer = setInterval(syncRealClock, 30_000);
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        syncRealClock();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
+    };
+  }, []);
+  // Immutable in-memory + Firebase append-only vault (`taskAuditLogs/{taskId}/{logKey}`)
+  // so concurrent client writes or rollbacks can never overwrite or lose update logs.
+  const taskAuditVaultRef = useRef<Record<string, TaskActivityLog[]>>({});
+  const syncedAuditLogKeysRef = useRef<Set<string>>(new Set());
 
   const resolveActiveOperationalWeek = (
     archives: WeeklyHistoryArchive[],
@@ -981,7 +1017,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             } catch (_) {}
           }
 
-          // 2. Process remote tasks from Firebase
+          // 2. Process remote tasks from Firebase + append-only taskAuditLogs vault
+          const rawAuditVault: Record<string, any> =
+            data.taskAuditLogs && typeof data.taskAuditLogs === 'object' ? data.taskAuditLogs : {};
+          const nextAuditVault: Record<string, TaskActivityLog[]> = {};
+
+          // Pre-index logs from taskAuditLogs (source of truth that never drops logs)
+          Object.entries(rawAuditVault).forEach(([taskId, rawEntries]) => {
+            const entries = normalizeActivityLogsList(rawEntries);
+            entries.forEach((entry) => {
+              syncedAuditLogKeysRef.current.add(`${taskId}::${toSafeActivityLogKey(entry)}`);
+            });
+            if (entries.length > 0) {
+              nextAuditVault[taskId] = mergeTaskActivityLogs(nextAuditVault[taskId], entries);
+            }
+          });
+
+          // Recover any historical logs preserved inside finalized weeklyArchives snapshots
+          const archiveLogsByTaskId = new Map<string, TaskActivityLog[]>();
+          deduplicatedArchives.forEach((arch) => {
+            (arch.tasksSnapshot || []).forEach((st) => {
+              const snapLogs = normalizeActivityLogsList(st?.activityLogs);
+              if (snapLogs.length > 0 && st?.id) {
+                archiveLogsByTaskId.set(
+                  st.id,
+                  mergeTaskActivityLogs(archiveLogsByTaskId.get(st.id), snapLogs)
+                );
+              }
+            });
+          });
+
           const rawRemoteTasks: Task[] = data.tasks ? (Object.values(data.tasks) as Task[]) : [];
           const formattedRemoteTasks: Task[] = rawRemoteTasks.map((t: any) => {
             const weekNo =
@@ -1009,25 +1074,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 taskStatus = 'To do';
               }
             }
-            const rawLogs: TaskActivityLog[] = Array.isArray(t.activityLogs)
-              ? t.activityLogs
-              : t.activityLogs && typeof t.activityLogs === 'object'
-              ? (Object.values(t.activityLogs) as TaskActivityLog[])
-              : [];
-
-            // Prune duplicate consecutive TASK_CODE_CHANGE spam logs in memory
-            const cleanedLogs: TaskActivityLog[] = [];
-            rawLogs.forEach((log) => {
-              if (
-                log.actionType === 'TASK_CODE_CHANGE' &&
-                cleanedLogs.length > 0 &&
-                cleanedLogs[cleanedLogs.length - 1].actionType === 'TASK_CODE_CHANGE'
-              ) {
-                return;
-              }
-              cleanedLogs.push(log);
-            });
-            const finalLogs = cleanedLogs.length > 30 ? cleanedLogs.slice(0, 30) : cleanedLogs;
+            const rawLogs = normalizeActivityLogsList(t.activityLogs);
+            const finalLogs = mergeTaskActivityLogs(
+              rawLogs,
+              nextAuditVault[t.id],
+              archiveLogsByTaskId.get(t.id),
+              taskAuditVaultRef.current[t.id]
+            );
+            nextAuditVault[t.id] = finalLogs;
 
             return {
               ...t,
@@ -1037,6 +1091,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               activityLogs: finalLogs,
             };
           });
+
+          taskAuditVaultRef.current = nextAuditVault;
 
           // 3. TASK INTEGRITY & ANTI-DATA-LOSS SHIELD:
           // Check if any task in local cache is missing from remote DB WITHOUT an explicit deletion record
@@ -1169,6 +1225,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 : t.comments && typeof t.comments === 'object'
                 ? Object.values(t.comments)
                 : [],
+              activityLogs: Array.isArray(t.activityLogs)
+                ? t.activityLogs
+                : t.activityLogs && typeof t.activityLogs === 'object'
+                ? Object.values(t.activityLogs)
+                : [],
             }));
             setTickets(
               formattedTickets.sort(
@@ -1267,6 +1328,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             createdAt: ticket.createdAt,
             updatedBy: 'Hệ thống tự động đồng bộ',
             updatedAt: new Date().toISOString(),
+            activityLogs: [
+              {
+                id: `log-sync-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+                timestamp: new Date().toISOString(),
+                authorName: 'Hệ thống',
+                authorAccount: 'system',
+                authorRole: 'System',
+                actionType: 'CREATE',
+                summary: `Tự động đồng bộ task từ Request Ticket [${ticket.code}] do ${ticket.fromName} gửi sang`,
+              },
+            ],
           };
 
           newTasksToAdd.push(newTask);
@@ -1743,15 +1815,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       .toUpperCase()
       .replace(/[.#$\[\]\/]/g, '_');
 
-  const saveTaskToFirebase = async (task: Task) => {
-    const clean = sanitizeForFirebase(task);
-    const updatesObj: Record<string, any> = {
-      [`${DB_ROOT_NODE}/tasks/${task.id}`]: clean,
+  const prepareTaskPersistencePayload = (task: Task, updatesObj: Record<string, any>) => {
+    const mergedLogs = mergeTaskActivityLogs(task.activityLogs, taskAuditVaultRef.current[task.id]);
+    taskAuditVaultRef.current[task.id] = mergedLogs;
+
+    const taskWithFullLogs: Task = {
+      ...task,
+      activityLogs: mergedLogs,
     };
+
+    updatesObj[`${DB_ROOT_NODE}/tasks/${task.id}`] = sanitizeForFirebase(taskWithFullLogs);
     const codeKey = toSafeCodeIndexKey(task.code);
     if (codeKey) {
       updatesObj[`${DB_ROOT_NODE}/taskCodeIndex/${codeKey}`] = task.id;
     }
+
+    // Write every log not yet confirmed in `taskAuditLogs` using an immutable append-only key path
+    // so concurrent clients editing the same task can never erase each other's logs.
+    mergedLogs.forEach((log) => {
+      const safeLogKey = toSafeActivityLogKey(log);
+      const cacheKey = `${task.id}::${safeLogKey}`;
+      if (!syncedAuditLogKeysRef.current.has(cacheKey)) {
+        updatesObj[`${DB_ROOT_NODE}/taskAuditLogs/${task.id}/${safeLogKey}`] =
+          sanitizeForFirebase(log);
+        syncedAuditLogKeysRef.current.add(cacheKey);
+      }
+    });
+  };
+
+  const saveTaskToFirebase = async (task: Task) => {
+    const updatesObj: Record<string, any> = {};
+    prepareTaskPersistencePayload(task, updatesObj);
     await update(ref(database), updatesObj);
   };
 
@@ -1771,22 +1865,52 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     deletedByName?: string
   ) => {
     const author = deletedBy || authSession?.account || 'user';
+    const authorName = deletedByName || authSession?.name || author;
     const nowIso = new Date().toISOString();
     const expiresAt = new Date(
       Date.now() + TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000
     ).toISOString();
+
+    const trashLog: TaskActivityLog = {
+      id: `log-trash-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: nowIso,
+      authorName,
+      authorAccount: author,
+      authorRole: authSession?.role || 'Member',
+      actionType: 'GENERAL_UPDATE',
+      summary: `Chuyển đầu việc vào Thùng rác bởi @${author}`,
+    };
+
+    const fullSnap = taskSnapshot
+      ? {
+          ...taskSnapshot,
+          activityLogs: mergeTaskActivityLogs(
+            taskSnapshot.activityLogs,
+            taskAuditVaultRef.current[taskId],
+            [trashLog]
+          ),
+        }
+      : undefined;
+
+    if (fullSnap) {
+      taskAuditVaultRef.current[taskId] = fullSnap.activityLogs || [trashLog];
+    }
+
     const record: DeletedTaskRecord = {
       id: taskId,
       deletedAt: nowIso,
       deletedBy: author,
       ...(deletedByName || authSession?.name ? { deletedByName: deletedByName || authSession?.name } : {}),
       expiresAt,
-      ...(taskSnapshot ? { taskSnapshot: sanitizeForFirebase(taskSnapshot) } : {}),
+      ...(fullSnap ? { taskSnapshot: sanitizeForFirebase(fullSnap) } : {}),
     };
     addDeletedTaskId(taskId);
+    const trashLogKey = toSafeActivityLogKey(trashLog);
+    syncedAuditLogKeysRef.current.add(`${taskId}::${trashLogKey}`);
     const updatesObj: Record<string, any> = {
       [`${DB_ROOT_NODE}/tasks/${taskId}`]: null,
       [`${DB_ROOT_NODE}/deletedTasks/${taskId}`]: sanitizeForFirebase(record),
+      [`${DB_ROOT_NODE}/taskAuditLogs/${taskId}/${trashLogKey}`]: sanitizeForFirebase(trashLog),
     };
     await update(ref(database), updatesObj);
   };
@@ -1799,6 +1923,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   ) => {
     if (!taskIds || taskIds.length === 0) return;
     const author = deletedBy || authSession?.account || 'user';
+    const authorName = deletedByName || authSession?.name || author;
     const nowIso = new Date().toISOString();
     const expiresAt = new Date(
       Date.now() + TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000
@@ -1806,16 +1931,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const updatesObj: Record<string, any> = {};
     taskIds.forEach((id) => {
       const snap = snapshotsMap?.get(id);
+      const trashLog: TaskActivityLog = {
+        id: `log-trash-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: nowIso,
+        authorName,
+        authorAccount: author,
+        authorRole: authSession?.role || 'Member',
+        actionType: 'GENERAL_UPDATE',
+        summary: `Chuyển đầu việc vào Thùng rác bởi @${author}`,
+      };
+      const fullSnap = snap
+        ? {
+            ...snap,
+            activityLogs: mergeTaskActivityLogs(
+              snap.activityLogs,
+              taskAuditVaultRef.current[id],
+              [trashLog]
+            ),
+          }
+        : undefined;
+      if (fullSnap) {
+        taskAuditVaultRef.current[id] = fullSnap.activityLogs || [trashLog];
+      }
       const record: DeletedTaskRecord = {
         id,
         deletedAt: nowIso,
         deletedBy: author,
         ...(deletedByName || authSession?.name ? { deletedByName: deletedByName || authSession?.name } : {}),
         expiresAt,
-        ...(snap ? { taskSnapshot: sanitizeForFirebase(snap) } : {}),
+        ...(fullSnap ? { taskSnapshot: sanitizeForFirebase(fullSnap) } : {}),
       };
+      const trashLogKey = toSafeActivityLogKey(trashLog);
+      syncedAuditLogKeysRef.current.add(`${id}::${trashLogKey}`);
       updatesObj[`${DB_ROOT_NODE}/tasks/${id}`] = null;
       updatesObj[`${DB_ROOT_NODE}/deletedTasks/${id}`] = sanitizeForFirebase(record);
+      updatesObj[`${DB_ROOT_NODE}/taskAuditLogs/${id}/${trashLogKey}`] =
+        sanitizeForFirebase(trashLog);
       addDeletedTaskId(id);
     });
     await update(ref(database), updatesObj);
@@ -1825,11 +1976,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!newTs || newTs.length === 0) return;
     const updatesObj: Record<string, any> = {};
     newTs.forEach((t) => {
-      updatesObj[`${DB_ROOT_NODE}/tasks/${t.id}`] = sanitizeForFirebase(t);
-      const codeKey = toSafeCodeIndexKey(t.code);
-      if (codeKey) {
-        updatesObj[`${DB_ROOT_NODE}/taskCodeIndex/${codeKey}`] = t.id;
-      }
+      prepareTaskPersistencePayload(t, updatesObj);
     });
     await update(ref(database), updatesObj);
   };
@@ -3180,9 +3327,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const year = targetTask?.year || selectedYear;
     const sundayNoon = getWeekSundayNoon(weekNo, year);
     const deadline = getWeekDeadline(weekNo, year);
-    const now = new Date(simulatedTime);
-    const nowIso = new Date().toISOString();
-    const todayStr = getTodayDateOnlyString(simulatedTime);
+    const now = isManualSimulatedTimeRef.current ? new Date(simulatedTime) : new Date();
+    const nowIso = now.toISOString();
+    const todayStr = getTodayDateOnlyString(formatToLocalISOString(now));
 
     const reportingAccount =
       reportingMemberAccount ||
@@ -3337,23 +3484,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const prevSubmittedMs = t.lastSubmittedAt ? new Date(t.lastSubmittedAt).getTime() : null;
       const hasPrevValidSubmit = prevSubmittedMs !== null && !Number.isNaN(prevSubmittedMs);
+      const hadOnTimeReportLog = existingLogs.some((log) => {
+        if (log.actionType !== 'REPORT_SUBMIT' || !log.timestamp) return false;
+        const ts = new Date(log.timestamp).getTime();
+        const weekStartMs = deadline.getTime() - 7 * 24 * 60 * 60 * 1000;
+        return !Number.isNaN(ts) && ts >= weekStartMs && ts <= deadline.getTime();
+      });
       const wasAlready100BeforeDeadline =
         (t.completionPercentage || 0) >= 100 &&
         (!hasPrevValidSubmit || prevSubmittedMs! <= deadline.getTime()) &&
         !t.isSubmittedLate;
       const wasReportedOnTimeBefore =
-        hasPrevValidSubmit &&
-        prevSubmittedMs! >= sundayNoon.getTime() &&
-        prevSubmittedMs! <= deadline.getTime() &&
-        !t.isSubmittedLate;
+        (hasPrevValidSubmit &&
+          prevSubmittedMs! >= sundayNoon.getTime() &&
+          prevSubmittedMs! <= deadline.getTime() &&
+          !t.isSubmittedLate) ||
+        (hadOnTimeReportLog && !t.isSubmittedLate);
 
       // Rule:
-      // - Task đã Done 100% từ trước 22:00 CN hoặc đã nộp báo cáo đúng hạn (12:00–22:00 CN) -> không bị tính muộn.
-      // - Chưa xong 100% & chưa nộp trước 22:00 CN, nhưng bấm báo cáo sau 22:00 CN (trước khi Admin/PO chốt tuần) -> Nộp muộn.
-      // - Cập nhật tiến độ trong tuần (< 100%, trước 12:00 CN) -> chưa phải nộp báo cáo tuần chính thức (giữ nguyên lastSubmittedAt cũ).
-      const nextLastSubmittedAt = isOfficialReport ? now.toISOString() : t.lastSubmittedAt;
+      // - Task đã Done 100% từ trước 22:00 CN hoặc đã bấm báo cáo đúng hạn (12:00–22:00 CN) rồi,
+      //   nếu sau 22:00 CN có chỉnh sửa/báo cáo lại -> KHÔNG bị đánh muộn & giữ mốc thời gian đúng hạn!
+      // - Chưa xong 100% & chưa báo cáo trước 22:00 CN, nhưng bấm báo cáo sau 22:00 CN (trước khi chốt tuần) -> Báo cáo muộn.
+      // - Cập nhật tiến độ trong tuần (< 100%, trước 12:00 CN) -> chưa tính báo cáo tuần chính thức.
+      const alreadyOnTimeBeforeDeadline =
+        wasAlready100BeforeDeadline || wasReportedOnTimeBefore;
+      const nextLastSubmittedAt = isOfficialReport
+        ? alreadyOnTimeBeforeDeadline
+          ? t.lastSubmittedAt ||
+            new Date(Math.min(now.getTime(), deadline.getTime())).toISOString()
+          : now.toISOString()
+        : t.lastSubmittedAt;
       const nextIsSubmittedLate = isOfficialReport
-        ? (wasAlready100BeforeDeadline || wasReportedOnTimeBefore ? false : isLate)
+        ? alreadyOnTimeBeforeDeadline
+          ? false
+          : isLate
         : t.isSubmittedLate;
 
       updatedReportTask = {
@@ -3618,6 +3782,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           currentWeekAssignedTasks.map((t) => ({
             ...t,
             actualEffort: t.actualEffort || 0,
+            activityLogs: mergeTaskActivityLogs(t.activityLogs, taskAuditVaultRef.current[t.id]),
           }))
         )
       ),
@@ -4251,6 +4416,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const matchedTaskIds = new Set<string>();
         const changedTasks: Task[] = [];
 
+        const nowIso = new Date().toISOString();
+        const rollbackLogBase = {
+          timestamp: nowIso,
+          authorName: authSession?.name || 'Admin',
+          authorAccount: authSession?.account || 'admin',
+          authorRole: authSession?.role || 'Admin',
+          actionType: 'GENERAL_UPDATE' as const,
+          summary: `Hoàn tác (Rollback) chốt Tuần ${targetWeek} ➔ khôi phục trạng thái task từ bản snapshot`,
+        };
+
         const restoredTasksList = tasks.map((t) => {
           const snap =
             snapshotById.get(t.id) ||
@@ -4261,6 +4436,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             matchedTaskIds.add(snap.id);
             const nextWeeklyHistory = { ...(t.weeklyHistory || {}) };
             delete nextWeeklyHistory[targetWeekKey];
+
+            const mergedLogs = mergeTaskActivityLogs(
+              t.activityLogs,
+              snap.activityLogs,
+              taskAuditVaultRef.current[t.id],
+              [
+                {
+                  id: `log-rb-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+                  ...rollbackLogBase,
+                },
+              ]
+            );
 
             const restored: Task = {
               ...t,
@@ -4275,6 +4462,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               isSubmittedLate: snap.isSubmittedLate,
               weeklyHistory:
                 Object.keys(nextWeeklyHistory).length > 0 ? nextWeeklyHistory : undefined,
+              activityLogs: mergedLogs,
             };
             changedTasks.push(restored);
             return restored;
@@ -4289,6 +4477,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const entry = t.weeklyHistory[targetWeekKey];
             const nextWeeklyHistory = { ...t.weeklyHistory };
             delete nextWeeklyHistory[targetWeekKey];
+            const mergedLogs = mergeTaskActivityLogs(
+              t.activityLogs,
+              taskAuditVaultRef.current[t.id],
+              [
+                {
+                  id: `log-rb-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+                  ...rollbackLogBase,
+                },
+              ]
+            );
             const restored: Task = {
               ...t,
               parentTaskId: undefined,
@@ -4300,6 +4498,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               status: entry.status || 'To do',
               weeklyHistory:
                 Object.keys(nextWeeklyHistory).length > 0 ? nextWeeklyHistory : undefined,
+              activityLogs: mergedLogs,
             };
             changedTasks.push(restored);
             return restored;
@@ -4311,11 +4510,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         // Re-insert any snapshot tasks that were missing from live tasks
         snapshotTasks.forEach((st) => {
           if (!matchedTaskIds.has(st.id) && !restoredTasksList.some((x) => x.id === st.id)) {
+            const mergedLogs = mergeTaskActivityLogs(
+              st.activityLogs,
+              taskAuditVaultRef.current[st.id],
+              [
+                {
+                  id: `log-rb-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+                  ...rollbackLogBase,
+                },
+              ]
+            );
             const restored: Task = {
               ...st,
               parentTaskId: undefined,
               weekNumber: targetWeek,
               year: targetYear,
+              activityLogs: mergedLogs,
             };
             restoredTasksList.push(restored);
             changedTasks.push(restored);
@@ -4404,8 +4614,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const sundayNoon = getWeekSundayNoon(targetWeek, targetYear);
     const deadline = getWeekDeadline(targetWeek, targetYear);
-    const now = new Date(simulatedTime);
-    const isPastDeadline = now.getTime() > deadline.getTime();
+    const deadlineMs = deadline.getTime();
+    const weekStartMs = deadlineMs - 7 * 24 * 60 * 60 * 1000;
+    const now = isManualSimulatedTimeRef.current ? new Date(simulatedTime) : new Date();
+    const isPastDeadline = now.getTime() > deadlineMs;
 
     const userEffortMap = new Map<
       string,
@@ -4465,18 +4677,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const isCompleted100 = (task.completionPercentage || 0) >= 100;
 
       // Rule:
-      // 1. Task đã hoàn thành 100% tiến trình mặc định coi là đã báo cáo xong (không cần bấm lại vào CN).
+      // 1. Task đã hoàn thành 100% tiến trình từ trước 22:00 CN mặc định coi là đã báo cáo đúng hạn.
       // 2. Task < 100% phải bấm báo cáo trong cổng báo cáo CN (>= 12:00 CN):
-      //    - Bấm trước 22:00 CN -> Đúng hạn
-      //    - Bấm sau 22:00 CN (trước khi chốt tuần) -> Nộp muộn
-      //    - Đến lúc chốt tuần vẫn chưa bấm báo cáo -> Chưa nộp
+      //    - Đã bấm trước 22:00 CN (dù sau 22:00 CN có cập nhật lại) -> Đúng hạn
+      //    - Chưa bấm trước 22:00 CN mà bấm sau 22:00 CN (trước khi chốt tuần) -> Báo cáo muộn
+      //    - Đến lúc chốt tuần vẫn chưa bấm báo cáo -> Chưa báo cáo
       const isSubmittedInReportWindow =
         hasValidSubmitTime && submittedMs! >= sundayNoon.getTime();
       const isTaskReported = isCompleted100 || isSubmittedInReportWindow;
+      const hadOnTimeReport = normalizeActivityLogsList(
+        task.activityLogs as TaskActivityLog[] | Record<string, TaskActivityLog> | undefined
+      ).some((log) => {
+        if (log.actionType !== 'REPORT_SUBMIT' || !log.timestamp) return false;
+        const ts = new Date(log.timestamp).getTime();
+        return !Number.isNaN(ts) && ts >= weekStartMs && ts <= deadlineMs;
+      });
+      const isCompleted100BeforeDeadline =
+        isCompleted100 && (!hasValidSubmitTime || submittedMs! <= deadlineMs);
       const isTaskLateSubmission =
         isTaskReported &&
+        !isCompleted100BeforeDeadline &&
         (Boolean(task.isSubmittedLate) ||
-          (hasValidSubmitTime && submittedMs! > deadline.getTime()));
+          (hasValidSubmitTime && submittedMs! > deadlineMs && !hadOnTimeReport));
 
       // Credit individual member effort and status to every participant
       activeUsers.forEach((u) => {
@@ -4737,13 +4959,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
 
           // Check if the task already reached 100% or had an on-time REPORT_SUBMIT before 22:00 CN
-          const hadOnTimeReport = Array.isArray(snapTask.activityLogs)
-            ? snapTask.activityLogs.some((log) => {
-                if (log.actionType !== 'REPORT_SUBMIT' || !log.timestamp) return false;
-                const ts = new Date(log.timestamp).getTime();
-                return !Number.isNaN(ts) && ts >= weekStartMs && ts <= deadlineMs;
-              })
-            : false;
+          const hadOnTimeReport = normalizeActivityLogsList(
+            snapTask.activityLogs as TaskActivityLog[] | Record<string, TaskActivityLog> | undefined
+          ).some((log) => {
+            if (log.actionType !== 'REPORT_SUBMIT' || !log.timestamp) return false;
+            const ts = new Date(log.timestamp).getTime();
+            return !Number.isNaN(ts) && ts >= weekStartMs && ts <= deadlineMs;
+          });
 
           // If task was already Done 100% BEFORE 22:00 CN (no post-deadline submit), it is on time
           const isCompleted100BeforeDeadline =
@@ -5047,11 +5269,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         taskUpdates.priority = updates.priority === 'Urgent' ? 'High' : updates.priority === 'High' ? 'High' : updates.priority === 'Medium' ? 'Medium' : 'Low';
       }
       if (Object.keys(taskUpdates).length > 0) {
-        const updatedTask = { ...existingTask, ...taskUpdates, updatedAt: now };
+        const syncLog: TaskActivityLog = {
+          id: `log-ticket-sync-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          timestamp: now,
+          authorName,
+          authorAccount,
+          authorRole,
+          actionType: 'GENERAL_UPDATE',
+          summary: `Đồng bộ cập nhật từ Request [${currentTicket.code}]`,
+        };
+        const updatedTask: Task = {
+          ...existingTask,
+          ...taskUpdates,
+          updatedBy: `${authorName} (@${authorAccount})`,
+          updatedAt: now,
+          activityLogs: [syncLog, ...(existingTask.activityLogs || [])],
+        };
         const newTasks = [...tasks];
         newTasks[linkedTaskIndex] = updatedTask;
         setTasks(newTasks);
-        await set(ref(database, `${DB_ROOT_NODE}/tasks/${existingTask.id}`), updatedTask);
+        saveLocalTasksCache(newTasks);
+        await saveTaskToFirebase(updatedTask);
       }
     }
   };
@@ -5236,11 +5474,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (t) => (ticket.createdTaskId && t.id === ticket.createdTaskId) || (t.ticketId && t.ticketId === ticket.id)
       );
       if (existingTaskIndex !== -1) {
+        const prevTask = tasks[existingTaskIndex];
+        const unassignLog: TaskActivityLog = {
+          id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          timestamp: now,
+          authorName: authSession?.name || 'Leader',
+          authorAccount: authSession?.account || 'leader',
+          authorRole: authSession?.role || 'Leader',
+          actionType: 'ASSIGNEE_CHANGE',
+          summary: `Hủy phân công Request [${ticket.code}] (trước đó: ${prevTask.assigneeAccount ? `@${prevTask.assigneeAccount}` : 'Chưa gán'})`,
+        };
         const updatedTask: Task = {
-          ...tasks[existingTaskIndex],
+          ...prevTask,
           assigneeAccount: '',
           status: 'To do',
+          updatedBy: `${authSession?.name || 'Leader'} (@${authSession?.account || 'leader'})`,
           updatedAt: now,
+          activityLogs: [unassignLog, ...(prevTask.activityLogs || [])],
         };
         const newTasks = [...tasks];
         newTasks[existingTaskIndex] = updatedTask;
@@ -5305,13 +5555,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
     if (linkedTaskIndex !== -1) {
       const linkedTask = tasks[linkedTaskIndex];
+      const resolveLog: TaskActivityLog = {
+        id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: now,
+        authorName: authSession?.name || 'Thành viên',
+        authorAccount: authSession?.account || 'member',
+        authorRole: authSession?.role || 'Member',
+        actionType: 'GENERAL_UPDATE',
+        summary: `Hoàn tất qua Request [${ticket.code}]: Trạng thái "${linkedTask.status}" ➔ "Done" • Tiến độ ${linkedTask.completionPercentage || 0}% ➔ 100%`,
+      };
       const updatedTask: Task = {
         ...linkedTask,
         status: 'Done',
         completionPercentage: 100,
         notes: resolutionNote || linkedTask.notes,
-        lastSubmittedAt: now,
+        lastSubmittedAt: linkedTask.lastSubmittedAt || now,
+        updatedBy: `${authSession?.name || 'Thành viên'} (@${authSession?.account || 'member'})`,
         updatedAt: now,
+        activityLogs: [resolveLog, ...(linkedTask.activityLogs || [])],
       };
       const newTasks = [...tasks];
       newTasks[linkedTaskIndex] = updatedTask;

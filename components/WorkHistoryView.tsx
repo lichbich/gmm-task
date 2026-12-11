@@ -10,7 +10,7 @@ import { TaskShareButton } from './common/TaskShareButton';
 import { TaskSupportersBadge } from './common/TaskSupportersBadge';
 import { FormattedTaskTitle } from './common/FormattedTaskTitle';
 import { stripMarkdownForSearch } from '../lib/textFormattingHelper';
-import { calculateTaskAccumulatedEffort, getTaskForWeekView, getWeeklyHistoryKey } from '../lib/taskEffortHelper';
+import { calculateTaskAccumulatedEffort, getTaskForWeekView, getWeeklyHistoryKey, normalizeActivityLogsList } from '../lib/taskEffortHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
 import { readUrlFilterParam, useSyncFilterUrl } from '../lib/sahoUrl';
 import {
@@ -256,6 +256,48 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
     if (award.topEffortRank === 2) return '+50K';
     if (award.topEffortRank === 3) return '+20K';
     return '';
+  };
+
+  // Evaluate report status (Đúng hạn / Báo cáo muộn / Chưa báo cáo) FOR EACH INDIVIDUAL TASK ROW
+  // so that only the exact late/missing task displays the violation badge instead of flagging all tasks!
+  const getTaskReportStatusInArchive = (
+    task: Task,
+    weekNo: number,
+    year: number,
+    isContainerParent: boolean = false
+  ): { isMissing: boolean; isLate: boolean } => {
+    // Container parent tasks with subtasks are aggregated automatically — only leaf tasks & subtasks carry violations
+    if (isContainerParent) {
+      return { isMissing: false, isLate: false };
+    }
+
+    const sundayNoonMs = getWeekSundayNoon(weekNo, year).getTime();
+    const deadlineMs = getWeekDeadline(weekNo, year).getTime();
+    const weekStartMs = deadlineMs - 7 * 24 * 60 * 60 * 1000;
+
+    const submittedMs = task.lastSubmittedAt ? new Date(task.lastSubmittedAt).getTime() : null;
+    const hasValidSubmit = submittedMs !== null && !Number.isNaN(submittedMs);
+    const isCompleted100 = (task.completionPercentage || 0) >= 100;
+    const isSubmittedInWindow = hasValidSubmit && submittedMs! >= sundayNoonMs;
+    const isTaskReported = isCompleted100 || isSubmittedInWindow;
+
+    const hadOnTimeReport = normalizeActivityLogsList(task.activityLogs as any).some((log) => {
+      if (log.actionType !== 'REPORT_SUBMIT' || !log.timestamp) return false;
+      const ts = new Date(log.timestamp).getTime();
+      return !Number.isNaN(ts) && ts >= weekStartMs && ts <= deadlineMs;
+    });
+
+    const isCompleted100BeforeDeadline =
+      isCompleted100 && (!hasValidSubmit || submittedMs! <= deadlineMs);
+
+    const isMissing = !isTaskReported;
+    const isLate =
+      isTaskReported &&
+      !isCompleted100BeforeDeadline &&
+      (Boolean(task.isSubmittedLate) ||
+        (hasValidSubmit && submittedMs! > deadlineMs && !hadOnTimeReport));
+
+    return { isMissing, isLate };
   };
 
   // PO & Admin & PM check: PO, Admin, PM can finalize week & create archives
@@ -1237,11 +1279,13 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                                             (currentAcc || '').trim().toLowerCase()
                                           );
                                           const isTopEffort = Boolean(assigneeAward?.isTopEffort);
-                                          const isMissing = Boolean(assigneeAward?.isMissingReport);
-                                          const isLateSub =
-                                            Boolean(assigneeAward?.isLateSubmission) ||
-                                            Boolean(t.isSubmittedLate) ||
-                                            (Boolean(assigneeAward?.isLate) && !isMissing);
+                                          const { isMissing, isLate: isLateSub } =
+                                            getTaskReportStatusInArchive(
+                                              t,
+                                              activeArchive.weekNumber,
+                                              activeArchive.year || 2026,
+                                              archivedParentIdsWithSubtasks.has(t.id)
+                                            );
                                           const bonusLabel = formatAwardBonus(assigneeAward);
 
                                           return (
@@ -1454,11 +1498,13 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                                   (currentAcc || '').trim().toLowerCase()
                                 );
                                 const isTopEffort = Boolean(assigneeAward?.isTopEffort);
-                                const isMissing = Boolean(assigneeAward?.isMissingReport);
-                                const isLateSub =
-                                  Boolean(assigneeAward?.isLateSubmission) ||
-                                  Boolean(t.isSubmittedLate) ||
-                                  (Boolean(assigneeAward?.isLate) && !isMissing);
+                                const { isMissing, isLate: isLateSub } =
+                                  getTaskReportStatusInArchive(
+                                    t,
+                                    activeArchive.weekNumber,
+                                    activeArchive.year || 2026,
+                                    archivedParentIdsWithSubtasks.has(t.id)
+                                  );
                                 const bonusLabel = formatAwardBonus(assigneeAward);
                                 const effectiveEffort = t.completionPercentage === 0 ? 0 : getMemberTaskEffort(t, currentAcc);
                                 const accEffort = calculateTaskAccumulatedEffort(t, tasks, weeklyArchives);

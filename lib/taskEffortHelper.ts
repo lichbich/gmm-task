@@ -600,8 +600,71 @@ export const calculateTaskAccumulatedEffort = (
 };
 
 /**
+ * Generates a safe, collision-resistant Firebase RTDB key for a single TaskActivityLog entry
+ * (never contains `.`, `#`, `$`, `[`, `]`, or `/`).
+ */
+export const toSafeActivityLogKey = (log: TaskActivityLog): string => {
+  const raw = String(log?.id || `${log?.timestamp || 'ts'}_${log?.actionType || 'log'}`)
+    .trim()
+    .replace(/[.#$\[\]\/]/g, '_');
+  return raw || `log_${Date.now()}`;
+};
+
+/**
+ * Normalizes `activityLogs` from either an Array or a Firebase RTDB Record map into an array.
+ */
+export const normalizeActivityLogsList = (
+  raw: TaskActivityLog[] | Record<string, TaskActivityLog> | undefined | null
+): TaskActivityLog[] => {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.filter((item): item is TaskActivityLog => Boolean(item && typeof item === 'object'));
+  }
+  if (typeof raw === 'object') {
+    return Object.values(raw).filter(
+      (item): item is TaskActivityLog => Boolean(item && typeof item === 'object')
+    );
+  }
+  return [];
+};
+
+/**
+ * Losslessly merges and deduplicates multiple `activityLogs` collections (newest first),
+ * never truncating or dropping historical logs.
+ */
+export const mergeTaskActivityLogs = (
+  ...sources: Array<TaskActivityLog[] | Record<string, TaskActivityLog> | undefined | null>
+): TaskActivityLog[] => {
+  const seenLogIds = new Set<string>();
+  const seenSignatures = new Set<string>();
+  const combinedLogs: TaskActivityLog[] = [];
+
+  const addLog = (log: TaskActivityLog) => {
+    if (!log || typeof log !== 'object') return;
+    if (log.id && seenLogIds.has(log.id)) return;
+
+    const signature = `${log.timestamp || ''}_${log.actionType || ''}_${log.summary || ''}_${log.authorAccount || ''}`;
+    if (seenSignatures.has(signature)) return;
+
+    if (log.id) seenLogIds.add(log.id);
+    seenSignatures.add(signature);
+    combinedLogs.push(log);
+  };
+
+  sources.forEach((src) => {
+    normalizeActivityLogsList(src).forEach(addLog);
+  });
+
+  return combinedLogs.sort((a, b) => {
+    const tA = new Date(a.timestamp || 0).getTime() || 0;
+    const tB = new Date(b.timestamp || 0).getTime() || 0;
+    return tB - tA;
+  });
+};
+
+/**
  * Consolidates and deduplicates activity logs across the entire multi-week chain of a task
- * (including historical archive snapshots and active tasks).
+ * (including ALL historical archive snapshots and active tasks — never overwriting older archive logs).
  */
 export const getTaskChainActivityLogs = (
   targetTask?: Task | null,
@@ -610,21 +673,18 @@ export const getTaskChainActivityLogs = (
 ): TaskActivityLog[] => {
   if (!targetTask) return [];
 
-  // 1. Gather all tasks from weekly archives snapshots
-  const allCandidatesMap = new Map<string, Task>();
+  // 1. Gather EVERY snapshot from weekly archives + live tasks + targetTask without overwriting by ID,
+  // so logs preserved in older weekly archive snapshots are always retained even if a live copy changed.
+  const allCandidates: Task[] = [];
+  (allTasks || []).forEach((t) => {
+    if (t) allCandidates.push(t);
+  });
   (archives || []).forEach((archive) => {
     (archive.tasksSnapshot || []).forEach((st) => {
-      allCandidatesMap.set(st.id, st);
+      if (st) allCandidates.push(st);
     });
   });
-
-  // Overwrite with live tasks (live tasks have the latest real-time data)
-  (allTasks || []).forEach((t) => {
-    allCandidatesMap.set(t.id, t);
-  });
-
-  // Ensure targetTask itself is present
-  allCandidatesMap.set(targetTask.id, targetTask);
+  allCandidates.push(targetTask);
 
   const rootId = targetTask.parentTaskId || targetTask.id;
   const normTitle = (targetTask.title || '').trim().toLowerCase();
@@ -632,7 +692,7 @@ export const getTaskChainActivityLogs = (
   const normRole = (targetTask.role || '').trim().toLowerCase();
 
   // 2. Filter tasks that belong to this task chain
-  const chainTasks = Array.from(allCandidatesMap.values()).filter((t) => {
+  const chainTasks = allCandidates.filter((t) => {
     if (t.id === targetTask.id) return true;
     if (rootId && (t.id === rootId || t.parentTaskId === rootId)) return true;
     if (targetTask.parentTaskId && t.id === targetTask.parentTaskId) return true;
@@ -650,30 +710,19 @@ export const getTaskChainActivityLogs = (
   });
 
   // 3. Consolidate activity logs with deduplication
-  const seenLogIds = new Set<string>();
-  const seenSignatures = new Set<string>();
-  const combinedLogs: TaskActivityLog[] = [];
-
-  const addLog = (log: TaskActivityLog) => {
-    if (!log) return;
-    if (log.id && seenLogIds.has(log.id)) return;
-
-    // Signature to deduplicate identical logs that might have different generated IDs
-    const signature = `${log.timestamp}_${log.actionType}_${log.summary}_${log.authorAccount || ''}`;
-    if (seenSignatures.has(signature)) return;
-
-    if (log.id) seenLogIds.add(log.id);
-    seenSignatures.add(signature);
-    combinedLogs.push(log);
-  };
+  const directSources: Array<TaskActivityLog[] | Record<string, TaskActivityLog>> = [];
+  const legacyFallbacks: TaskActivityLog[] = [];
 
   chainTasks.forEach((t) => {
-    if (Array.isArray(t.activityLogs) && t.activityLogs.length > 0) {
-      t.activityLogs.forEach((log) => addLog(log));
+    const normalized = normalizeActivityLogsList(
+      t.activityLogs as TaskActivityLog[] | Record<string, TaskActivityLog> | undefined
+    );
+    if (normalized.length > 0) {
+      directSources.push(normalized);
     } else {
       // Legacy fallback
       if (t.updatedAt && t.updatedAt !== t.createdAt) {
-        addLog({
+        legacyFallbacks.push({
           id: `legacy-update-${t.id}`,
           timestamp: t.updatedAt,
           authorName: t.assigneeAccount || 'Người phụ trách',
@@ -684,7 +733,7 @@ export const getTaskChainActivityLogs = (
         });
       }
       if (t.createdAt) {
-        addLog({
+        legacyFallbacks.push({
           id: `legacy-create-${t.id}`,
           timestamp: t.createdAt,
           authorName: t.createdBy || 'Admin',
@@ -697,7 +746,5 @@ export const getTaskChainActivityLogs = (
     }
   });
 
-  return combinedLogs.sort(
-    (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-  );
+  return mergeTaskActivityLogs(...directSources, legacyFallbacks);
 };

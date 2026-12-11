@@ -18,7 +18,8 @@ import {
   resolveTaskCanonicalRole,
   writeRtdbNode,
 } from '@/lib/telegramService';
-import type { User } from '@/types/task';
+import type { TaskActivityLog, User } from '@/types/task';
+import { mergeTaskActivityLogs, toSafeActivityLogKey } from '@/lib/taskEffortHelper';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -214,6 +215,16 @@ export async function POST(req: NextRequest) {
 
       if (action === 'APPROVED') {
         const targetWeek = task.requestedWeekNumber || task.weekNumber;
+        const approveLog: TaskActivityLog = {
+          id: `log-tg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          timestamp: nowIso,
+          authorName: actorUser.name,
+          authorAccount: actorUser.account,
+          authorRole: actorUser.role || 'Leader',
+          actionType: 'ASSIGNEE_CHANGE',
+          summary: `Duyệt yêu cầu nhận task cho @${requesterAccount} (qua Telegram)${targetWeek ? ` • Tuần ${targetWeek}` : ''}`,
+        };
+        const nextLogs = mergeTaskActivityLogs([approveLog], task.activityLogs);
         await patchRtdbNode(
           `tasks/${encodeURIComponent(taskRec.key)}`,
           {
@@ -221,8 +232,15 @@ export async function POST(req: NextRequest) {
             assignmentRequestStatus: 'APPROVED',
             ...(targetWeek ? { weekNumber: targetWeek } : {}),
             requestedWeekNumber: null,
+            updatedBy: `${actorUser.name} (@${actorUser.account})`,
             updatedAt: nowIso,
+            activityLogs: nextLogs,
           },
+          dbRootNode
+        );
+        await writeRtdbNode(
+          `taskAuditLogs/${encodeURIComponent(task.id || taskRec.key)}/${encodeURIComponent(toSafeActivityLogKey(approveLog))}`,
+          approveLog,
           dbRootNode
         );
 
@@ -237,14 +255,31 @@ export async function POST(req: NextRequest) {
           dbRootNode
         );
       } else {
+        const rejectLog: TaskActivityLog = {
+          id: `log-tg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          timestamp: nowIso,
+          authorName: actorUser.name,
+          authorAccount: actorUser.account,
+          authorRole: actorUser.role || 'Leader',
+          actionType: 'ASSIGNEE_CHANGE',
+          summary: `Từ chối yêu cầu nhận task của @${requesterAccount} (qua Telegram)`,
+        };
+        const nextLogs = mergeTaskActivityLogs([rejectLog], task.activityLogs);
         await patchRtdbNode(
           `tasks/${encodeURIComponent(taskRec.key)}`,
           {
             assignmentRequestStatus: 'REJECTED',
             assignmentRequestedBy: null,
             requestedWeekNumber: null,
+            updatedBy: `${actorUser.name} (@${actorUser.account})`,
             updatedAt: nowIso,
+            activityLogs: nextLogs,
           },
+          dbRootNode
+        );
+        await writeRtdbNode(
+          `taskAuditLogs/${encodeURIComponent(task.id || taskRec.key)}/${encodeURIComponent(toSafeActivityLogKey(rejectLog))}`,
+          rejectLog,
           dbRootNode
         );
 
