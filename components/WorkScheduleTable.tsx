@@ -25,6 +25,7 @@ import { TaskDiscussionModal } from './TaskDiscussionModal';
 import { TicketDetailModal } from './TicketDetailModal';
 import { calculateTaskAccumulatedEffort, getTaskForWeekView } from '../lib/taskEffortHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
+import { resolveTaskDisplayRole } from '../lib/taskPrefixHelper';
 import {
   Search,
   Plus,
@@ -578,21 +579,8 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
           if (!matchTitle && !matchCode && !matchSubtask) return false;
         }
         if (subTab === 'ALL_TASKS' && selectedRole !== 'ALL') {
-          const isTaskRole = isSpecializationMatchingRole(t.role, selectedRole);
-          const isSupporterInRole = Boolean(
-            t.supporterAccounts &&
-              t.supporterAccounts.some((supAcc) => {
-                const supUser = users.find((u) => u.account.trim().toLowerCase() === supAcc.trim().toLowerCase());
-                const supRoles =
-                  supUser?.specializations && supUser.specializations.length > 0
-                    ? supUser.specializations
-                    : supUser?.role
-                    ? [supUser.role]
-                    : [];
-                return supRoles.some((r) => isSpecializationMatchingRole(r, selectedRole));
-              })
-          );
-          if (!isTaskRole && !isSupporterInRole) return false;
+          const taskCanonicalRole = resolveTaskDisplayRole(t.title, t.role, roles);
+          if (!isSpecializationMatchingRole(taskCanonicalRole, selectedRole)) return false;
         }
         if (selectedAccount !== 'ALL') {
           const accLower = selectedAccount.toLowerCase();
@@ -727,52 +715,22 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     };
 
     filteredTasks.forEach((t) => {
-      // 1. Add to primary task role group
-      const primaryKey = findMatchingRoleKey(t.role);
+      // Strictly place every task under the role matching its title prefix / task role
+      // so tasks prefixed "FE | ..." NEVER spill into another team's row (e.g. OPS)
+      // even when a collaborator holds multiple specializations.
+      const taskCanonicalRole = resolveTaskDisplayRole(t.title, t.role, roles) || t.role;
+      const primaryKey = findMatchingRoleKey(taskCanonicalRole);
       const list = roleMap.get(primaryKey);
       if (list) {
         if (!list.some((item) => item.id === t.id)) {
           list.push(t);
         }
       } else {
-        const existing = roleMap.get(t.role) || [];
+        const existing = roleMap.get(taskCanonicalRole) || [];
         if (!existing.some((item) => item.id === t.id)) {
           existing.push(t);
         }
-        roleMap.set(t.role, existing);
-      }
-
-      // 2. Also add to Collab members' role groups so Collab tasks appear under their team/account!
-      if (t.supporterAccounts && t.supporterAccounts.length > 0) {
-        t.supporterAccounts.forEach((supAcc) => {
-          const cleanSupAcc = supAcc.trim();
-          if (t.assigneeAccount && cleanSupAcc.toLowerCase() === t.assigneeAccount.trim().toLowerCase()) return;
-          const supUser = users.find((u) => u.account.trim().toLowerCase() === cleanSupAcc.toLowerCase());
-          if (!supUser) return;
-
-          const supRoles =
-            supUser.specializations && supUser.specializations.length > 0
-              ? supUser.specializations
-              : supUser.role
-              ? [supUser.role]
-              : [t.role];
-
-          supRoles.forEach((sRole) => {
-            const sKey = findMatchingRoleKey(sRole);
-            const sList = roleMap.get(sKey);
-            if (sList) {
-              if (!sList.some((item) => item.id === t.id)) {
-                sList.push(t);
-              }
-            } else {
-              const existing = roleMap.get(sRole) || [];
-              if (!existing.some((item) => item.id === t.id)) {
-                existing.push(t);
-              }
-              roleMap.set(sRole, existing);
-            }
-          });
-        });
+        roleMap.set(taskCanonicalRole, existing);
       }
     });
 
@@ -789,7 +747,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     });
 
     return groups;
-  }, [filteredTasks, ROLE_ORDER, users, getRoleOrderRank]);
+  }, [filteredTasks, ROLE_ORDER, roles, getRoleOrderRank]);
 
   const [activeRoleInView, setActiveRoleInView] = useState<string>('');
   const [showFloatingRoleBar, setShowFloatingRoleBar] = useState<boolean>(false);
@@ -946,81 +904,55 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
         const tasksByAccountMap = new Map<string, Task[]>();
         group.tasks.forEach((t) => {
           const primaryAcc = (t.assigneeAccount || '').trim();
+          let assignedToAnyAccount = false;
 
-          // 1. Primary assignee
+          // 1. Primary assignee (task already strictly belongs to `group.role` by prefix/role)
           if (primaryAcc && primaryAcc.toLowerCase() !== 'unassigned') {
             const primaryUser = userByAccountMap.get(primaryAcc.toLowerCase());
-            const primaryRoles =
-              primaryUser?.specializations && primaryUser.specializations.length > 0
-                ? primaryUser.specializations
-                : primaryUser?.role
-                ? [primaryUser.role]
-                : [t.role];
-            const isPrimaryInThisRole =
-              primaryRoles.some((r) => isSpecializationMatchingRole(r, group.role)) ||
-              isSpecializationMatchingRole(t.role, group.role);
-
-            if (isPrimaryInThisRole) {
-              const list = tasksByAccountMap.get(primaryAcc) || [];
-              if (!list.some((item) => item.id === t.id)) {
-                list.push(t);
-                tasksByAccountMap.set(primaryAcc, list);
-              }
+            const targetPrimaryAcc = primaryUser?.account || primaryAcc;
+            const list = tasksByAccountMap.get(targetPrimaryAcc) || [];
+            if (!list.some((item) => item.id === t.id)) {
+              list.push(t);
+              tasksByAccountMap.set(targetPrimaryAcc, list);
             }
+            assignedToAnyAccount = true;
           }
 
-          // 2. Collab members who belong to this role
+          // 2. Collab members appear inside THIS task's own role row (never spilling into another role row)
           if (t.supporterAccounts && t.supporterAccounts.length > 0) {
             t.supporterAccounts.forEach((supAcc) => {
               const cleanSupAcc = supAcc.trim();
+              if (!cleanSupAcc) return;
               if (primaryAcc && cleanSupAcc.toLowerCase() === primaryAcc.toLowerCase()) return;
               const supUser = userByAccountMap.get(cleanSupAcc.toLowerCase());
-              const supRoles =
-                supUser?.specializations && supUser.specializations.length > 0
-                  ? supUser.specializations
-                  : supUser?.role
-                  ? [supUser.role]
-                  : [t.role];
-
-              const isMemberInThisRole = supRoles.some((r) => isSpecializationMatchingRole(r, group.role));
-              if (
-                isMemberInThisRole ||
-                (!supUser?.specializations?.length && isSpecializationMatchingRole(t.role, group.role))
-              ) {
-                const targetAcc = supUser?.account || cleanSupAcc;
-                const list = tasksByAccountMap.get(targetAcc) || [];
-                if (!list.some((item) => item.id === t.id)) {
-                  list.push(t);
-                  tasksByAccountMap.set(targetAcc, list);
-                }
+              const targetAcc = supUser?.account || cleanSupAcc;
+              const list = tasksByAccountMap.get(targetAcc) || [];
+              if (!list.some((item) => item.id === t.id)) {
+                list.push(t);
+                tasksByAccountMap.set(targetAcc, list);
               }
+              assignedToAnyAccount = true;
             });
           }
 
-          // 3. Fallback: If task has no primary assignee and no supporters matched this group, but t.role matches group.role
-          if (!primaryAcc || primaryAcc.toLowerCase() === 'unassigned') {
-            const hasAnyMatchedSupporter =
-              t.supporterAccounts &&
-              t.supporterAccounts.some((supAcc) => {
-                const supUser = userByAccountMap.get(supAcc.trim().toLowerCase());
-                const supRoles =
-                  supUser?.specializations && supUser.specializations.length > 0
-                    ? supUser.specializations
-                    : [t.role];
-                return supRoles.some((r) => isSpecializationMatchingRole(r, group.role));
-              });
-            if (!hasAnyMatchedSupporter && isSpecializationMatchingRole(t.role, group.role)) {
-              const unassignedKey = '';
-              const list = tasksByAccountMap.get(unassignedKey) || [];
-              if (!list.some((item) => item.id === t.id)) {
-                list.push(t);
-                tasksByAccountMap.set(unassignedKey, list);
-              }
+          // 3. Fallback: unassigned task
+          if (!assignedToAnyAccount) {
+            const unassignedKey = '';
+            const list = tasksByAccountMap.get(unassignedKey) || [];
+            if (!list.some((item) => item.id === t.id)) {
+              list.push(t);
+              tasksByAccountMap.set(unassignedKey, list);
             }
           }
         });
 
-        const rawAccountGroups = Array.from(tasksByAccountMap.entries()).sort(([accA], [accB]) => {
+        const rawAccountGroups = Array.from(tasksByAccountMap.entries())
+          .filter(([acc]) =>
+            selectedAccount === 'ALL'
+              ? true
+              : acc.trim().toLowerCase() === selectedAccount.trim().toLowerCase()
+          )
+          .sort(([accA], [accB]) => {
           if (!accA) return 1;
           if (!accB) return -1;
           const userA = userByAccountMap.get(accA.toLowerCase());
@@ -1114,6 +1046,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     userByAccountMap,
     getRoleUnassignedData,
     subtasksByParentIdMap,
+    selectedAccount,
   ]);
 
   const taskSttMap = preparedScheduleData.taskSttMap;

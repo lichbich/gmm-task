@@ -12,6 +12,7 @@ import { FormattedTaskTitle } from './common/FormattedTaskTitle';
 import { stripMarkdownForSearch } from '../lib/textFormattingHelper';
 import { calculateTaskAccumulatedEffort, getTaskForWeekView, getWeeklyHistoryKey, normalizeActivityLogsList } from '../lib/taskEffortHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
+import { resolveTaskDisplayRole } from '../lib/taskPrefixHelper';
 import { readUrlFilterParam, useSyncFilterUrl } from '../lib/sahoUrl';
 import {
   History,
@@ -563,15 +564,11 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
     };
 
     archivedTasksSnapshot.forEach((t) => {
-      if (roleFilter !== 'ALL' && !isSpecializationMatchingRole(t.role, roleFilter)) {
-        // Still allow supporters matching roleFilter
-        (t.supporterAccounts || []).forEach((sp) => {
-          const u = userByAccLowerMap.get(sp.trim().toLowerCase());
-          if (u?.specializations?.some((s) => isSpecializationMatchingRole(s, roleFilter))) {
-            registerAccount(sp);
-          }
-        });
-        return;
+      if (roleFilter !== 'ALL') {
+        const taskCanonicalRole = resolveTaskDisplayRole(t.title, t.role, roles) || t.role;
+        if (!isSpecializationMatchingRole(taskCanonicalRole, roleFilter)) {
+          return;
+        }
       }
       registerAccount(t.assigneeAccount);
       (t.supporterAccounts || []).forEach((sp) => registerAccount(sp));
@@ -594,7 +591,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
         subLabel: m.specs.length > 0 ? `@${m.account} · ${m.specs.join(', ')}` : `@${m.account}`,
       })),
     ];
-  }, [archivedTasksSnapshot, roleFilter, memberFilter, userByAccLowerMap]);
+  }, [archivedTasksSnapshot, roleFilter, memberFilter, userByAccLowerMap, roles]);
 
   // Filter archived tasks by search (title, code, role, account & full Vietnamese name), role & member
   const filteredArchivedTasks = React.useMemo(() => {
@@ -616,12 +613,9 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
     };
 
     return archivedTasksSnapshot.filter((t) => {
-      if (roleFilter !== 'ALL' && !isSpecializationMatchingRole(t.role, roleFilter)) {
-        const hasMatchingSupporterRole = (t.supporterAccounts || []).some((sp) => {
-          const u = userByAccLowerMap.get(sp.trim().toLowerCase());
-          return u?.specializations?.some((s) => isSpecializationMatchingRole(s, roleFilter));
-        });
-        if (!hasMatchingSupporterRole) return false;
+      if (roleFilter !== 'ALL') {
+        const taskCanonicalRole = resolveTaskDisplayRole(t.title, t.role, roles) || t.role;
+        if (!isSpecializationMatchingRole(taskCanonicalRole, roleFilter)) return false;
       }
 
       if (memberFilterLower) {
@@ -645,9 +639,9 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
       }
       return true;
     });
-  }, [archivedTasksSnapshot, roleFilter, memberFilter, searchQuery, userByAccLowerMap]);
+  }, [archivedTasksSnapshot, roleFilter, memberFilter, searchQuery, userByAccLowerMap, roles]);
 
-  // Group filtered archived tasks by Role and sort in standard engineering order (including Collab members)
+  // Group filtered archived tasks strictly by each task's prefix/canonical role
   const tasksByRole = React.useMemo(() => {
     const roleMap = new Map<string, Task[]>();
 
@@ -661,54 +655,19 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
     };
 
     filteredArchivedTasks.forEach((t) => {
-      // 1. Add to primary task role group
-      const primaryKey = findMatchingRoleKey(t.role);
+      const taskCanonicalRole = resolveTaskDisplayRole(t.title, t.role, roles) || t.role;
+      const primaryKey = findMatchingRoleKey(taskCanonicalRole);
       const list = roleMap.get(primaryKey);
       if (list) {
         if (!list.some((item) => item.id === t.id)) {
           list.push(t);
         }
       } else {
-        const existing = roleMap.get(t.role) || [];
+        const existing = roleMap.get(taskCanonicalRole) || [];
         if (!existing.some((item) => item.id === t.id)) {
           existing.push(t);
         }
-        roleMap.set(t.role, existing);
-      }
-
-      // 2. Also add to Collab members' role groups so Collab tasks appear under their team/account!
-      if (t.supporterAccounts && t.supporterAccounts.length > 0) {
-        t.supporterAccounts.forEach((supAcc) => {
-          const cleanSupAcc = supAcc.trim();
-          if (t.assigneeAccount && cleanSupAcc.toLowerCase() === t.assigneeAccount.trim().toLowerCase()) return;
-          if (memberFilter !== 'ALL' && cleanSupAcc.toLowerCase() !== memberFilter.trim().toLowerCase()) return;
-          const supUser = users.find((u) => u.account.trim().toLowerCase() === cleanSupAcc.toLowerCase());
-          if (!supUser) return;
-
-          const supRoles =
-            supUser.specializations && supUser.specializations.length > 0
-              ? supUser.specializations
-              : supUser.role
-              ? [supUser.role]
-              : [t.role];
-
-          supRoles.forEach((sRole) => {
-            if (roleFilter !== 'ALL' && !isSpecializationMatchingRole(sRole, roleFilter)) return;
-            const sKey = findMatchingRoleKey(sRole);
-            const sList = roleMap.get(sKey);
-            if (sList) {
-              if (!sList.some((item) => item.id === t.id)) {
-                sList.push(t);
-              }
-            } else {
-              const existing = roleMap.get(sRole) || [];
-              if (!existing.some((item) => item.id === t.id)) {
-                existing.push(t);
-              }
-              roleMap.set(sRole, existing);
-            }
-          });
-        });
+        roleMap.set(taskCanonicalRole, existing);
       }
     });
 
@@ -722,7 +681,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
     });
 
     return groups;
-  }, [filteredArchivedTasks, users, memberFilter, roleFilter, getRoleOrderRank]);
+  }, [filteredArchivedTasks, roles, getRoleOrderRank]);
 
   const completedCount = React.useMemo(() => {
     return archivedTasksSnapshot.filter((t) => (t.completionPercentage || 0) >= 100).length;
@@ -973,74 +932,44 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                           const tasksByAccountMap = new Map<string, Task[]>();
                         roleTasks.forEach((t) => {
                           const primaryAcc = (t.assigneeAccount || '').trim();
+                          let assignedToAnyAccount = false;
 
-                          // 1. Primary assignee
+                          // 1. Primary assignee (task already belongs strictly to `roleCode` by prefix/role)
                           if (primaryAcc && primaryAcc.toLowerCase() !== 'unassigned') {
                             const primaryUser = users.find((u) => u.account.trim().toLowerCase() === primaryAcc.toLowerCase());
-                            const primaryRoles =
-                              primaryUser?.specializations && primaryUser.specializations.length > 0
-                                ? primaryUser.specializations
-                                : [t.role];
-                            const isPrimaryInThisRole =
-                              primaryRoles.some((r) => isSpecializationMatchingRole(r, roleCode)) ||
-                              isSpecializationMatchingRole(t.role, roleCode);
-
-                            if (isPrimaryInThisRole) {
-                              const list = tasksByAccountMap.get(primaryAcc) || [];
-                              if (!list.some((item) => item.id === t.id)) {
-                                list.push(t);
-                                tasksByAccountMap.set(primaryAcc, list);
-                              }
+                            const targetPrimaryAcc = primaryUser?.account || primaryAcc;
+                            const list = tasksByAccountMap.get(targetPrimaryAcc) || [];
+                            if (!list.some((item) => item.id === t.id)) {
+                              list.push(t);
+                              tasksByAccountMap.set(targetPrimaryAcc, list);
                             }
+                            assignedToAnyAccount = true;
                           }
 
-                          // 2. Collab members who belong to this role
+                          // 2. Collab members appear inside THIS task's own role group
                           if (t.supporterAccounts && t.supporterAccounts.length > 0) {
                             t.supporterAccounts.forEach((supAcc) => {
                               const cleanSupAcc = supAcc.trim();
+                              if (!cleanSupAcc) return;
                               if (primaryAcc && cleanSupAcc.toLowerCase() === primaryAcc.toLowerCase()) return;
                               const supUser = users.find((u) => u.account.trim().toLowerCase() === cleanSupAcc.toLowerCase());
-                              const supRoles =
-                                supUser?.specializations && supUser.specializations.length > 0
-                                  ? supUser.specializations
-                                  : supUser?.role
-                                  ? [supUser.role]
-                                  : [t.role];
-
-                              const isMemberInThisRole = supRoles.some((r) => isSpecializationMatchingRole(r, roleCode));
-                              if (
-                                isMemberInThisRole ||
-                                (!supUser?.specializations?.length && isSpecializationMatchingRole(t.role, roleCode))
-                              ) {
-                                const targetAcc = supUser?.account || cleanSupAcc;
-                                const list = tasksByAccountMap.get(targetAcc) || [];
-                                if (!list.some((item) => item.id === t.id)) {
-                                  list.push(t);
-                                  tasksByAccountMap.set(targetAcc, list);
-                                }
+                              const targetAcc = supUser?.account || cleanSupAcc;
+                              const list = tasksByAccountMap.get(targetAcc) || [];
+                              if (!list.some((item) => item.id === t.id)) {
+                                list.push(t);
+                                tasksByAccountMap.set(targetAcc, list);
                               }
+                              assignedToAnyAccount = true;
                             });
                           }
 
-                          // 3. Fallback: If task has no primary assignee and no supporters matched this group, but t.role matches roleCode
-                          if (!primaryAcc || primaryAcc.toLowerCase() === 'unassigned') {
-                            const hasAnyMatchedSupporter =
-                              t.supporterAccounts &&
-                              t.supporterAccounts.some((supAcc) => {
-                                const supUser = users.find((u) => u.account.trim().toLowerCase() === supAcc.trim().toLowerCase());
-                                const supRoles =
-                                  supUser?.specializations && supUser.specializations.length > 0
-                                    ? supUser.specializations
-                                    : [t.role];
-                                return supRoles.some((r) => isSpecializationMatchingRole(r, roleCode));
-                              });
-                            if (!hasAnyMatchedSupporter && isSpecializationMatchingRole(t.role, roleCode)) {
-                              const unassignedKey = '';
-                              const list = tasksByAccountMap.get(unassignedKey) || [];
-                              if (!list.some((item) => item.id === t.id)) {
-                                list.push(t);
-                                tasksByAccountMap.set(unassignedKey, list);
-                              }
+                          // 3. Fallback: unassigned task
+                          if (!assignedToAnyAccount) {
+                            const unassignedKey = '';
+                            const list = tasksByAccountMap.get(unassignedKey) || [];
+                            if (!list.some((item) => item.id === t.id)) {
+                              list.push(t);
+                              tasksByAccountMap.set(unassignedKey, list);
                             }
                           }
                         });
@@ -1367,74 +1296,44 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                     const tasksByAccountMap = new Map<string, Task[]>();
                     roleTasks.forEach((t) => {
                       const primaryAcc = (t.assigneeAccount || '').trim();
+                      let assignedToAnyAccount = false;
 
-                      // 1. Primary assignee
+                      // 1. Primary assignee (task already belongs strictly to `roleCode` by prefix/role)
                       if (primaryAcc && primaryAcc.toLowerCase() !== 'unassigned') {
                         const primaryUser = users.find((u) => u.account.trim().toLowerCase() === primaryAcc.toLowerCase());
-                        const primaryRoles =
-                          primaryUser?.specializations && primaryUser.specializations.length > 0
-                            ? primaryUser.specializations
-                            : [t.role];
-                        const isPrimaryInThisRole =
-                          primaryRoles.some((r) => isSpecializationMatchingRole(r, roleCode)) ||
-                          isSpecializationMatchingRole(t.role, roleCode);
-
-                        if (isPrimaryInThisRole) {
-                          const list = tasksByAccountMap.get(primaryAcc) || [];
-                          if (!list.some((item) => item.id === t.id)) {
-                            list.push(t);
-                            tasksByAccountMap.set(primaryAcc, list);
-                          }
+                        const targetPrimaryAcc = primaryUser?.account || primaryAcc;
+                        const list = tasksByAccountMap.get(targetPrimaryAcc) || [];
+                        if (!list.some((item) => item.id === t.id)) {
+                          list.push(t);
+                          tasksByAccountMap.set(targetPrimaryAcc, list);
                         }
+                        assignedToAnyAccount = true;
                       }
 
-                      // 2. Collab members who belong to this role
+                      // 2. Collab members appear inside THIS task's own role group
                       if (t.supporterAccounts && t.supporterAccounts.length > 0) {
                         t.supporterAccounts.forEach((supAcc) => {
                           const cleanSupAcc = supAcc.trim();
+                          if (!cleanSupAcc) return;
                           if (primaryAcc && cleanSupAcc.toLowerCase() === primaryAcc.toLowerCase()) return;
                           const supUser = users.find((u) => u.account.trim().toLowerCase() === cleanSupAcc.toLowerCase());
-                          const supRoles =
-                            supUser?.specializations && supUser.specializations.length > 0
-                              ? supUser.specializations
-                              : supUser?.role
-                              ? [supUser.role]
-                              : [t.role];
-
-                          const isMemberInThisRole = supRoles.some((r) => isSpecializationMatchingRole(r, roleCode));
-                          if (
-                            isMemberInThisRole ||
-                            (!supUser?.specializations?.length && isSpecializationMatchingRole(t.role, roleCode))
-                          ) {
-                            const targetAcc = supUser?.account || cleanSupAcc;
-                            const list = tasksByAccountMap.get(targetAcc) || [];
-                            if (!list.some((item) => item.id === t.id)) {
-                              list.push(t);
-                              tasksByAccountMap.set(targetAcc, list);
-                            }
+                          const targetAcc = supUser?.account || cleanSupAcc;
+                          const list = tasksByAccountMap.get(targetAcc) || [];
+                          if (!list.some((item) => item.id === t.id)) {
+                            list.push(t);
+                            tasksByAccountMap.set(targetAcc, list);
                           }
+                          assignedToAnyAccount = true;
                         });
                       }
 
-                      // 3. Fallback: If task has no primary assignee and no supporters matched this group, but t.role matches roleCode
-                      if (!primaryAcc || primaryAcc.toLowerCase() === 'unassigned') {
-                        const hasAnyMatchedSupporter =
-                          t.supporterAccounts &&
-                          t.supporterAccounts.some((supAcc) => {
-                            const supUser = users.find((u) => u.account.trim().toLowerCase() === supAcc.trim().toLowerCase());
-                            const supRoles =
-                              supUser?.specializations && supUser.specializations.length > 0
-                                ? supUser.specializations
-                                : [t.role];
-                            return supRoles.some((r) => isSpecializationMatchingRole(r, roleCode));
-                          });
-                        if (!hasAnyMatchedSupporter && isSpecializationMatchingRole(t.role, roleCode)) {
-                          const unassignedKey = '';
-                          const list = tasksByAccountMap.get(unassignedKey) || [];
-                          if (!list.some((item) => item.id === t.id)) {
-                            list.push(t);
-                            tasksByAccountMap.set(unassignedKey, list);
-                          }
+                      // 3. Fallback: unassigned task
+                      if (!assignedToAnyAccount) {
+                        const unassignedKey = '';
+                        const list = tasksByAccountMap.get(unassignedKey) || [];
+                        if (!list.some((item) => item.id === t.id)) {
+                          list.push(t);
+                          tasksByAccountMap.set(unassignedKey, list);
                         }
                       }
                     });

@@ -281,3 +281,56 @@ export function ensureTaskTitlePrefix(
   // 4. If no recognized prefix was present, prepend targetPrefix
   return `${targetPrefix}${trimmed}`;
 }
+
+/**
+ * Resolves the canonical role code of a task strictly from its title prefix first
+ * (e.g. "FE | ..." -> "FE", "OPS | ..." -> "OPS"), falling back to `fallbackRole` (`task.role`).
+ * Guarantees a task with prefix "FE | ..." is ALWAYS classified under role FE regardless of
+ * what other specializations its assignee or collaborators hold.
+ */
+export function resolveTaskDisplayRole(
+  title?: string,
+  fallbackRole?: string,
+  roles?: RoleItem[]
+): string {
+  const mapTokenToCanonicalRole = (token: string): string => {
+    const trimmed = token.trim();
+    const tUpper = trimmed.toUpperCase();
+    const tLower = trimmed.toLowerCase();
+    const tNorm = normalizeRoleToken(trimmed);
+
+    if (roles && roles.length > 0) {
+      const exactCode = roles.find((r) => r.code?.trim().toUpperCase() === tUpper);
+      if (exactCode?.code) return exactCode.code.trim();
+
+      const byName = roles.find((r) => r.name?.trim().toLowerCase() === tLower);
+      if (byName?.code) return byName.code.trim();
+
+      if (tNorm) {
+        const byNorm = roles.find(
+          (r) =>
+            normalizeRoleToken(r.code) === tNorm ||
+            normalizeRoleToken(r.name) === tNorm
+        );
+        if (byNorm?.code) return byNorm.code.trim();
+      }
+    }
+
+    return tUpper || trimmed;
+  };
+
+  const trimmedTitle = (title || '').trim();
+  if (trimmedTitle) {
+    const pipeMatch = trimmedTitle.match(/^([A-Za-z0-9_.\-&/]+)\s*\|\s*/);
+    if (pipeMatch && isRecognizedRoleToken(pipeMatch[1], roles)) {
+      return mapTokenToCanonicalRole(pipeMatch[1]);
+    }
+
+    const bracketMatch = trimmedTitle.match(/^\[([A-Za-z0-9_.\-&/]+)\]\s*/);
+    if (bracketMatch && isRecognizedRoleToken(bracketMatch[1], roles)) {
+      return mapTokenToCanonicalRole(bracketMatch[1]);
+    }
+  }
+
+  return fallbackRole ? mapTokenToCanonicalRole(fallbackRole) : '';
+}
