@@ -63,11 +63,13 @@ export const metadata: Metadata = {
   },
   icons: {
     icon: [
+      { url: "/favicon-48.png", sizes: "48x48", type: "image/png" },
+      { url: "/favicon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/favicon.ico", sizes: "48x48", type: "image/x-icon" },
       { url: "/favicon.svg", type: "image/svg+xml" },
-      { url: "/logo.png", type: "image/png" },
     ],
-    shortcut: "/favicon.svg",
-    apple: "/logo.png",
+    shortcut: "/favicon.ico",
+    apple: "/favicon-192.png",
   },
   manifest: "/manifest.json",
 };
@@ -75,6 +77,17 @@ export const metadata: Metadata = {
 const sahoBrandJsonLd = {
   "@context": "https://schema.org",
   "@graph": [
+    {
+      "@type": "Organization",
+      name: "Saho Task",
+      url: SITE_URL,
+      logo: {
+        "@type": "ImageObject",
+        url: `${SITE_URL}/favicon-192.png`,
+        width: 192,
+        height: 192,
+      },
+    },
     {
       "@type": "WebSite",
       name: "Saho Task",
@@ -87,6 +100,7 @@ const sahoBrandJsonLd = {
       applicationCategory: "BusinessApplication",
       operatingSystem: "Web",
       url: SITE_URL,
+      image: `${SITE_URL}/favicon-192.png`,
       description:
         "Hệ thống quản lý task, milestones, lịch sử công việc và báo cáo tiến độ đội ngũ Saho / GMM.",
     },

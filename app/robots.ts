@@ -7,7 +7,15 @@ export default function robots(): MetadataRoute.Robots {
     rules: [
       {
         userAgent: '*',
-        allow: ['/', '/favicon.svg', '/logo.png', '/api/og'],
+        allow: [
+          '/',
+          '/favicon.ico',
+          '/favicon-48.png',
+          '/favicon-192.png',
+          '/favicon.svg',
+          '/logo.png',
+          '/api/og',
+        ],
         disallow: [
           '/api/',
           '/task/',
