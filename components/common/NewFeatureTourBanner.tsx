@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import { Sparkles, X, ArrowRight } from 'lucide-react';
+import { Megaphone, X, ArrowRight } from 'lucide-react';
 import { startSubtaskTour, isTourCompleted, markTourCompleted } from '../../lib/tours/tourService';
 
 interface NewFeatureTourBannerProps {
@@ -46,7 +46,7 @@ export const NewFeatureTourBanner: React.FC<NewFeatureTourBannerProps> = ({
     >
       <div className="flex items-start gap-3">
         <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-indigo-600/30">
-          <Sparkles className="w-4 h-4 animate-spin-slow" />
+          <Megaphone className="w-4 h-4" />
         </div>
 
         <div className="flex-1 min-w-0">

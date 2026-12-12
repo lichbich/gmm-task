@@ -42,7 +42,6 @@ import {
   ChevronUp,
   ChevronDown,
   Activity,
-  Sparkles,
   FileText,
   Edit3,
   Save,
@@ -506,7 +505,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
     switch (actionType) {
       case 'CREATE':
         return {
-          icon: <Sparkles className="w-3.5 h-3.5 text-indigo-500" />,
+          icon: <Plus className="w-3.5 h-3.5 text-indigo-500" />,
           label: 'Khởi tạo',
           badgeClass:
             'bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border-indigo-200/80 dark:border-indigo-800/80',
@@ -1033,7 +1032,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
                   className="text-[11px] font-semibold text-[#1890FF] dark:text-[#40A9FF] hover:text-[#096DD9] flex items-center gap-1 hover:underline transition cursor-pointer shrink-0"
                 >
                   <Edit3 className="w-3 h-3" />
-                  {liveTicket.description ? 'Chỉnh sửa nội dung' : '+ Thêm mô tả'}
+                  {liveTicket.description ? 'Chỉnh sửa nội dung' : 'Thêm mô tả'}
                 </button>
               )}
             </div>
@@ -1147,6 +1146,9 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
                       onPreviewImage={(url) => setLightboxImage({ url, alt: 'Ảnh đính kèm' })}
                       allowToggleCheckboxes={canEdit}
                       onToggleCheckbox={handleToggleCheckbox}
+                      collapsible={true}
+                      maxCollapsedHeight={280}
+                      resetKey={liveTicket.id}
                     />
                   </div>
                 ) : (

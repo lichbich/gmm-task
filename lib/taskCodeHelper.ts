@@ -379,7 +379,7 @@ export function promoteSubtasksToStandalone(
       authorAccount,
       authorRole,
       actionType: 'GENERAL_UPDATE',
-      summary: `Tách thành việc độc lập do task cha bị xóa. Mã mới: [${newStandaloneCode}] (Mã cũ: [${oldCode}])`,
+      summary: `Tách thành việc độc lập do Main task bị xóa. Mã mới: [${newStandaloneCode}] (Mã cũ: [${oldCode}])`,
     };
 
     const promotedTask: Task = {

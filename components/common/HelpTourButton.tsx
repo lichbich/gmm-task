@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Compass, Sparkles, CheckCircle2, ChevronRight, HelpCircle, RotateCcw } from 'lucide-react';
+import { Compass, CheckCircle2, ChevronRight, HelpCircle, RotateCcw } from 'lucide-react';
 import {
   startSubtaskTour,
   startMilestonesTour,
@@ -97,7 +97,7 @@ export const HelpTourButton: React.FC<HelpTourButtonProps> = ({
         <div className="absolute right-0 mt-2 w-72 sm:w-80 bg-white dark:bg-slate-900 rounded-[12px] shadow-[0_12px_32px_rgba(29,32,42,0.12)] border border-[#E8E9EF] dark:border-slate-800 p-2.5 z-50 animate-in fade-in zoom-in-95 duration-150">
           <div className="px-2.5 py-2 border-b border-[#E8E9EF] dark:border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-1.5">
-              <Sparkles className="w-4 h-4 text-[#1890FF] dark:text-sky-400" />
+              <Compass className="w-4 h-4 text-[#1890FF] dark:text-sky-400" />
               <span className="text-xs font-bold text-[#1D202A] dark:text-slate-100">
                 Tour Hướng Dẫn Tương Tác
               </span>
@@ -112,7 +112,7 @@ export const HelpTourButton: React.FC<HelpTourButtonProps> = ({
               className="w-full flex items-start gap-3 p-2.5 rounded-[8px] hover:bg-[rgba(64,169,255,0.08)] text-left transition group cursor-pointer"
             >
               <div className="w-7 h-7 rounded-[8px] bg-[rgba(24,144,255,0.14)] text-[#1890FF] dark:text-sky-400 flex items-center justify-center shrink-0 mt-0.5 group-hover:scale-105 transition-transform">
-                <Sparkles className="w-3.5 h-3.5" />
+                <Compass className="w-3.5 h-3.5" />
               </div>
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-1.5">

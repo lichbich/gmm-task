@@ -73,7 +73,7 @@ import { Modal } from './common/Modal';
 import { AIWeeklySummaryModal } from './AIWeeklySummaryModal';
 import { isAIFeatureEnabled } from '../lib/geminiService';
 import { isSubtask, isParentTask, getSubtasksOfParent, calculateParentMetrics } from '../lib/subtaskHelper';
-import { readUrlFilterParam, useSyncFilterUrl } from '../lib/sahoUrl';
+import { readUrlFilterParam, useSyncFilterUrl, subscribeSahoRoutePopState } from '../lib/sahoUrl';
 
 interface WorkScheduleTableProps {
   onOpenTaskModal?: (
@@ -752,6 +752,14 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
   const [activeRoleInView, setActiveRoleInView] = useState<string>('');
   const [showFloatingRoleBar, setShowFloatingRoleBar] = useState<boolean>(false);
   const [isAIWeeklySummaryOpen, setIsAIWeeklySummaryOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    return subscribeSahoRoutePopState(({ parsed, handledInPlace }) => {
+      if (!handledInPlace && parsed.modal?.kind === 'ai-summary') {
+        setIsAIWeeklySummaryOpen(true);
+      }
+    });
+  }, []);
   const tableContainerRef = useRef<HTMLDivElement>(null);
   const isProgrammaticScrollRef = useRef<boolean>(false);
   const scrollTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -1177,7 +1185,8 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     displayIdx: number,
     forAccount?: string,
     isNestedSubtask?: boolean,
-    hasVisibleSubtasks?: boolean
+    hasVisibleSubtasks?: boolean,
+    isLastSubtask?: boolean
   ) => {
     const todayStr = getTodayDateOnlyString(simulatedTime);
     const sundayNoon = getWeekSundayNoon(t.weekNumber || selectedWeek, t.year || selectedYear);
@@ -1191,17 +1200,17 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     const parentMetrics = parentMetricsMap.get(t.id) || null;
     const isCollapsed = collapsedParentIds.has(t.id);
 
-    const effStatus = (parentMetrics && !t.isManualOverride)
+    const effStatus = parentMetrics
       ? parentMetrics.status
       : getEffectiveTaskStatus(t);
     const accEffort = accumulatedEffortMap.get(t.id) || calculateTaskAccumulatedEffort(t, tasks, weeklyArchives);
-    const displayEst = (parentMetrics && !t.isManualOverride)
+    const displayEst = parentMetrics
       ? parentMetrics.totalEstimatedEffort
       : (t.estimatedEffort ?? 0);
-    const displayActual = (parentMetrics && !t.isManualOverride)
+    const displayActual = parentMetrics
       ? parentMetrics.totalActualEffort
       : (t.actualEffort ?? displayEst);
-    const displayPct = (parentMetrics && !t.isManualOverride)
+    const displayPct = parentMetrics
       ? parentMetrics.completionPercentage
       : (t.completionPercentage ?? 0);
 
@@ -1218,6 +1227,8 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     const isDueToday = hasEndDate && !isTaskDone && t.endDate! === todayStr;
     const linkedTicket = getLinkedTicket(t);
     const isTicketTask = Boolean(linkedTicket || t.ticketId || (t.title && t.title.startsWith('[REQ-')));
+    const showTreeStemDown = Boolean(hasSub && hasVisibleSubtasks && !isCollapsed);
+    const subCellBorder = isNestedSubtask ? 'border-t border-slate-100/70 dark:border-slate-800/60' : '';
 
     return (
       <tr
@@ -1226,122 +1237,169 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
           handleTaskClick(t);
         }}
         className={`hover:bg-[rgba(64,169,255,0.04)] dark:hover:bg-slate-800/70 transition cursor-pointer group ${
-          isOverdue
+          isNestedSubtask ? '!border-t-0 ' : ''
+        }${
+          isOverdue && !isParent
             ? 'bg-[rgba(255,77,79,0.05)] dark:bg-red-950/20'
-            : isNestedSubtask
-            ? 'bg-[#F8FAFB] dark:bg-slate-900/40 hover:bg-[rgba(24,144,255,0.06)] dark:hover:bg-sky-950/30'
             : ''
         }`}
       >
         {/* STT */}
         <td className="py-3 px-4 text-center font-mono font-medium">
-          {isNestedSubtask ? (
-            <span className="text-[#1890FF] dark:text-sky-400 font-bold text-xs select-none">↳</span>
-          ) : (
+          {isNestedSubtask ? null : (
             <span className="text-[#838899] dark:text-slate-400">{displayIdx}</span>
           )}
         </td>
 
         {/* Task Name */}
-        <td className="py-3 px-4 font-medium text-slate-800 dark:text-slate-100">
-          <div className="flex flex-col gap-1">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {isNestedSubtask && (
-                <div className="flex items-center gap-1 mr-0.5">
-                  <span className="text-indigo-400 font-mono text-xs select-none">└── ↳</span>
-                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/80 text-indigo-800 dark:text-indigo-300 font-bold shrink-0">
-                    Subtask
-                  </span>
-                </div>
-              )}
-              {hasSub && hasVisibleSubtasks !== false && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleParentCollapse(t.id);
-                  }}
-                  className="p-1 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition text-slate-500 dark:text-slate-400 shrink-0"
-                  title={isCollapsed ? 'Mở rộng xem các subtask' : 'Thu gọn các subtask'}
-                >
-                  {isCollapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                </button>
-              )}
-              <span className="line-clamp-2 font-semibold text-slate-800 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition">
-                <FormattedTaskTitle title={t.title} />
-              </span>
-              {hasSub && (
-                <span
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (hasVisibleSubtasks !== false) {
-                      toggleParentCollapse(t.id);
-                    } else {
-                      handleTaskClick(t);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/80 text-[#1890FF] dark:text-sky-300 font-medium text-[10px] shrink-0 cursor-pointer hover:bg-[rgba(24,144,255,0.2)]"
-                  title={
-                    hasVisibleSubtasks !== false
-                      ? `${taskSubtasks.length} subtask trực thuộc. Bấm để ${isCollapsed ? 'mở rộng' : 'thu gọn'}`
-                      : `${taskSubtasks.length} subtask trực thuộc (giao cho thành viên khác). Bấm để xem chi tiết task cha`
-                  }
-                >
-                  <Layers className="w-3 h-3 text-[#1890FF] dark:text-sky-400 shrink-0" />
-                  {taskSubtasks.length} Subtask{hasVisibleSubtasks !== false && isCollapsed ? ' (đang ẩn)' : ''}
-                </span>
-              )}
-              {isSub && !isNestedSubtask && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded-[4px] bg-[rgba(24,144,255,0.10)] dark:bg-sky-950/80 text-[#1890FF] dark:text-sky-300 font-medium shrink-0">
-                  ↳ Thuộc: {t.subtaskParentTitle || 'Task lớn'}
-                </span>
-              )}
-              {isTicketTask && (
-                <span
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-[rgba(179,127,235,0.16)] dark:bg-purple-950/80 text-[#9254DE] dark:text-purple-300 font-medium text-[10px] shrink-0"
-                  title="Nhiệm vụ được tạo từ Ticket yêu cầu liên team"
-                >
-                  <TicketIcon className="w-3 h-3 text-[#9254DE] dark:text-purple-400 shrink-0" />
-                  Ticket yêu cầu
-                </span>
-              )}
-              {t.priority === 'High' && (
-                <span
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-[rgba(255,77,79,0.16)] dark:bg-red-950/80 text-[#FF4D4F] dark:text-red-300 font-medium text-[10px] shrink-0"
-                  title="Mức độ ưu tiên: Cao"
-                >
-                  <Flame className="w-3 h-3 text-[#FF4D4F] fill-[#FF4D4F]" />
-                  Ưu tiên cao
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {(() => {
-                const milestone = t.milestoneId ? milestoneByIdMap.get(t.milestoneId) : undefined;
-                return milestone ? (
-                  <span
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-[rgba(24,144,255,0.10)] dark:bg-sky-950/80 text-[#096DD9] dark:text-sky-300 font-medium text-[10px]"
-                    title={`Thuộc Milestone: ${milestone.title}`}
-                  >
-                    <Flag className="w-2.5 h-2.5 text-[#1890FF] dark:text-sky-400 shrink-0" />
-                    {milestone.title}
-                  </span>
+        <td
+          className={`relative font-medium text-slate-800 dark:text-slate-100 ${
+            isNestedSubtask ? 'py-2.5 pl-[46px] pr-4' : 'py-3 px-4'
+          }`}
+        >
+          {/* Parent downward vertical tree stem */}
+          {!isNestedSubtask && showTreeStemDown && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute left-[25.5px] top-[34px] bottom-0 w-[1.5px] bg-[#D0D5DF] dark:bg-slate-700"
+            />
+          )}
+
+          {/* Nested subtask tree trunk + minimal arrow connector */}
+          {isNestedSubtask && (
+            <>
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none absolute left-[25.5px] top-0 w-[1.5px] bg-[#D0D5DF] dark:bg-slate-700 ${
+                  isLastSubtask ? 'h-[calc(50%-5px)]' : 'bottom-0'
+                }`}
+              />
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 18 14"
+                fill="none"
+                className="pointer-events-none absolute left-[25.5px] top-1/2 -translate-y-1/2 w-[17px] h-[14px] text-[#C5CBD8] dark:text-slate-600"
+              >
+                {isLastSubtask ? (
+                  <path
+                    d="M0.75 0 V3 Q0.75 7 4.75 7 H15 M11.75 3.75 L15.25 7 L11.75 10.25"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
                 ) : (
+                  <path
+                    d="M0.75 7 H15 M11.75 3.75 L15.25 7 L11.75 10.25"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                )}
+              </svg>
+            </>
+          )}
+
+          <div className={isNestedSubtask ? 'flex flex-col gap-1' : 'flex items-start gap-2'}>
+            {!isNestedSubtask && hasSub && hasVisibleSubtasks !== false && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleParentCollapse(t.id);
+                }}
+                className="w-5 h-5 mt-0.5 flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition text-[#838899] hover:text-[#1D202A] dark:text-slate-400 shrink-0 cursor-pointer"
+                title={isCollapsed ? 'Mở rộng xem các subtask' : 'Thu gọn các subtask'}
+              >
+                {isCollapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+            )}
+
+            <div className="min-w-0 flex-1 flex flex-col gap-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="line-clamp-2 font-semibold text-slate-800 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition">
+                  <FormattedTaskTitle title={t.title} />
+                </span>
+                {hasSub && (
                   <span
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-[#F3F4F7] dark:bg-slate-800 text-[#838899] dark:text-slate-400 text-[10px]"
-                    title="Task độc lập, không gắn vào Milestone cụ thể"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (hasVisibleSubtasks !== false) {
+                        toggleParentCollapse(t.id);
+                      } else {
+                        handleTaskClick(t);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/80 text-[#1890FF] dark:text-sky-300 font-medium text-[10px] shrink-0 cursor-pointer hover:bg-[rgba(24,144,255,0.2)]"
+                    title={
+                      hasVisibleSubtasks !== false
+                        ? `${taskSubtasks.length} subtask trực thuộc. Bấm để ${isCollapsed ? 'mở rộng' : 'thu gọn'}`
+                        : `${taskSubtasks.length} subtask trực thuộc (giao cho thành viên khác). Bấm để xem chi tiết Main task`
+                    }
                   >
-                    <FolderOpen className="w-2.5 h-2.5 text-[#A2A6B4] shrink-0" />
-                    Ngoài Milestone
+                    <Layers className="w-3 h-3 text-[#1890FF] dark:text-sky-400 shrink-0" />
+                    {taskSubtasks.length} Subtask{hasVisibleSubtasks !== false && isCollapsed ? ' (đang ẩn)' : ''}
                   </span>
-                );
-              })()}
+                )}
+                {isParent && !hasSub && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-[rgba(24,144,255,0.10)] dark:bg-sky-950/80 text-[#1890FF] dark:text-sky-300 font-medium text-[10px] shrink-0">
+                    <FolderOpen className="w-3 h-3 shrink-0" />
+                    Main task
+                  </span>
+                )}
+                {isSub && !isNestedSubtask && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-[4px] bg-[rgba(24,144,255,0.10)] dark:bg-sky-950/80 text-[#1890FF] dark:text-sky-300 font-medium shrink-0">
+                    ↳ Thuộc: {t.subtaskParentTitle || 'Main task'}
+                  </span>
+                )}
+                {isTicketTask && (
+                  <span
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-[rgba(179,127,235,0.16)] dark:bg-purple-950/80 text-[#9254DE] dark:text-purple-300 font-medium text-[10px] shrink-0"
+                    title="Nhiệm vụ được tạo từ Ticket yêu cầu liên team"
+                  >
+                    <TicketIcon className="w-3 h-3 text-[#9254DE] dark:text-purple-400 shrink-0" />
+                    Ticket yêu cầu
+                  </span>
+                )}
+                {t.priority === 'High' && (
+                  <span
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-[rgba(255,77,79,0.16)] dark:bg-red-950/80 text-[#FF4D4F] dark:text-red-300 font-medium text-[10px] shrink-0"
+                    title="Mức độ ưu tiên: Cao"
+                  >
+                    <Flame className="w-3 h-3 text-[#FF4D4F] fill-[#FF4D4F]" />
+                    Ưu tiên cao
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {(() => {
+                  const milestone = t.milestoneId ? milestoneByIdMap.get(t.milestoneId) : undefined;
+                  return milestone ? (
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-[rgba(24,144,255,0.10)] dark:bg-sky-950/80 text-[#096DD9] dark:text-sky-300 font-medium text-[10px]"
+                      title={`Thuộc Milestone: ${milestone.title}`}
+                    >
+                      <Flag className="w-2.5 h-2.5 text-[#1890FF] dark:text-sky-400 shrink-0" />
+                      {milestone.title}
+                    </span>
+                  ) : (
+                    <span
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-[#F3F4F7] dark:bg-slate-800 text-[#838899] dark:text-slate-400 text-[10px]"
+                      title="Task độc lập, không gắn vào Milestone cụ thể"
+                    >
+                      <FolderOpen className="w-2.5 h-2.5 text-[#A2A6B4] shrink-0" />
+                      Ngoài Milestone
+                    </span>
+                  );
+                })()}
+              </div>
             </div>
           </div>
         </td>
 
         {/* Role Badge */}
-        <td className="py-3 px-3">
+        <td className={`py-3 px-3 ${subCellBorder}`}>
           <span
             className={`inline-block text-[10px] font-semibold px-2 py-0.5 rounded-[4px] border ${getRoleStyle(
               t.role
@@ -1351,166 +1409,174 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
           </span>
         </td>
 
-        {/* Effort */}
-        <td className="py-3 px-3 text-center font-mono">
-          <div className="flex flex-col items-center">
-            {(() => {
-              const currentEffort = forAccount
-                ? getMemberTaskEffort(t, forAccount)
-                : (isReported ? displayActual : (displayActual > 0 ? displayActual : displayEst));
+        {/* Effort (hidden on Main task rows) */}
+        <td className={`py-3 px-3 text-center font-mono ${subCellBorder}`}>
+          {!isParent && (
+            <div className="flex flex-col items-center">
+              {(() => {
+                const currentEffort = forAccount
+                  ? getMemberTaskEffort(t, forAccount)
+                  : (isReported ? displayActual : (displayActual > 0 ? displayActual : displayEst));
 
-              if (isReported) {
-                return (
-                  <>
-                    <span className="font-bold text-[#1890FF] dark:text-sky-400">
-                      {currentEffort}h
-                    </span>
-                    {displayEst !== undefined && currentEffort !== displayEst && (
-                      <span className="text-[9px] text-slate-400 dark:text-slate-400">
-                        est: {displayEst}h
+                if (isReported) {
+                  return (
+                    <>
+                      <span className="font-bold text-[#1890FF] dark:text-sky-400">
+                        {currentEffort}h
                       </span>
-                    )}
-                  </>
-                );
-              }
+                      {displayEst !== undefined && currentEffort !== displayEst && (
+                        <span className="text-[9px] text-slate-400 dark:text-slate-400">
+                          est: {displayEst}h
+                        </span>
+                      )}
+                    </>
+                  );
+                }
 
-              if (currentEffort > 0) {
+                if (currentEffort > 0) {
+                  return (
+                    <>
+                      <span className="font-medium text-slate-700 dark:text-slate-300">
+                        {currentEffort}h
+                      </span>
+                      {displayEst !== undefined && currentEffort !== displayEst && (
+                        <span className="text-[9px] text-slate-400 dark:text-slate-400">
+                          est: {displayEst}h
+                        </span>
+                      )}
+                    </>
+                  );
+                }
+
                 return (
                   <>
                     <span className="font-medium text-slate-700 dark:text-slate-300">
-                      {currentEffort}h
+                      {displayEst}h
                     </span>
-                    {displayEst !== undefined && currentEffort !== displayEst && (
-                      <span className="text-[9px] text-slate-400 dark:text-slate-400">
-                        est: {displayEst}h
-                      </span>
-                    )}
+                    <span className="text-[9px] text-slate-400 dark:text-slate-500">
+                      (est)
+                    </span>
                   </>
                 );
-              }
+              })()}
 
-              return (
-                <>
-                  <span className="font-medium text-slate-700 dark:text-slate-300">
-                    {displayEst}h
-                  </span>
-                  <span className="text-[9px] text-slate-400 dark:text-slate-500">
-                    (est)
-                  </span>
-                </>
-              );
-            })()}
-
-            {accEffort.hasMultiWeekHistory && (
-              <span
-                className="inline-block mt-0.5 px-1.5 py-0.2 rounded-[4px] text-[9px] font-bold bg-[rgba(24,144,255,0.12)] text-[#1890FF] dark:bg-sky-950/80 dark:text-sky-300 cursor-default"
-                title={`Tổng Effort qua ${accEffort.chainTaskCount} tuần: ${accEffort.totalEffort}h (${accEffort.weeklyBreakdown.map(wb => `T${wb.weekNumber}: ${wb.effort}h`).join(' + ')})`}
-              >
-                Tổng: {accEffort.totalEffort}h
-              </span>
-            )}
-          </div>
+              {accEffort.hasMultiWeekHistory && (
+                <span
+                  className="inline-block mt-0.5 px-1.5 py-0.2 rounded-[4px] text-[9px] font-bold bg-[rgba(24,144,255,0.12)] text-[#1890FF] dark:bg-sky-950/80 dark:text-sky-300 cursor-default"
+                  title={`Tổng Effort qua ${accEffort.chainTaskCount} tuần: ${accEffort.totalEffort}h (${accEffort.weeklyBreakdown.map(wb => `T${wb.weekNumber}: ${wb.effort}h`).join(' + ')})`}
+                >
+                  Tổng: {accEffort.totalEffort}h
+                </span>
+              )}
+            </div>
+          )}
         </td>
 
-        {/* Status */}
-        <td className="py-3 px-3 text-center">
-          <SahoStatusTag
-            variant={effStatus === 'Done' ? 'success' : effStatus === 'In Progress' ? 'info' : 'neutral'}
-            showDot
-          >
-            {effStatus}
-          </SahoStatusTag>
+        {/* Status (hidden on Main task rows for clean list view) */}
+        <td className={`py-3 px-3 text-center ${subCellBorder}`}>
+          {!isParent && (
+            <SahoStatusTag
+              variant={effStatus === 'Done' ? 'success' : effStatus === 'In Progress' ? 'info' : 'neutral'}
+              showDot
+            >
+              {effStatus}
+            </SahoStatusTag>
+          )}
         </td>
 
-        {/* Account & Supporters */}
-        <td className="py-3 px-3 font-medium">
-          <div className="space-y-1">
-            {(() => {
-              const primaryAcc = t.assigneeAccount || (hasSub ? t.subtaskReviewerAccount : '');
-              const isForAccountSupporter = Boolean(
-                forAccount &&
-                (t.supporterAccounts || []).some((s) => s.trim().toLowerCase() === forAccount.trim().toLowerCase())
-              );
-              const displayAcc =
-                forAccount && (!isSubtask || isForAccountSupporter || !primaryAcc)
-                  ? forAccount
-                  : primaryAcc;
-              const collabs = (parentMetrics && parentMetrics.collaboratorAccounts.length > 0)
-                ? parentMetrics.collaboratorAccounts
-                : (t.supporterAccounts || []);
-
-              if (displayAcc) {
-                const userObj = userByAccountMap.get(displayAcc.toLowerCase());
-                const userRole = userObj ? getUserRoleInSpec(userObj, t.role) : 'Member';
-                const isAccountDisabled = Boolean(
-                  userObj && (userObj.disabled || userObj.status === 'disabled')
+        {/* Account & Supporters (hidden on Main task rows) */}
+        <td className={`py-3 px-3 font-medium ${subCellBorder}`}>
+          {!isParent && (
+            <div className="space-y-1">
+              {(() => {
+                const primaryAcc = t.assigneeAccount || (hasSub ? t.subtaskReviewerAccount : '');
+                const isForAccountSupporter = Boolean(
+                  forAccount &&
+                  (t.supporterAccounts || []).some((s) => s.trim().toLowerCase() === forAccount.trim().toLowerCase())
                 );
-                return (
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <UserAvatar
-                        user={userObj}
-                        account={displayAcc}
-                        size="xs"
-                        shape="circle"
-                      />
-                      <span className={getUserRoleColorClass(userRole)}>{displayAcc}</span>
-                      {isAccountDisabled && (
-                        <span
-                          className="px-1.5 py-0.2 rounded bg-rose-50 dark:bg-rose-950/80 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[9px] font-bold shrink-0"
-                          title="Tài khoản đã bị khóa — task chưa hoàn thành sẽ tự động hủy phụ trách từ tuần tiếp theo"
-                        >
-                          Đã khóa
-                        </span>
+                const displayAcc =
+                  forAccount && (!isSubtask || isForAccountSupporter || !primaryAcc)
+                    ? forAccount
+                    : primaryAcc;
+                const collabs = (parentMetrics && parentMetrics.collaboratorAccounts.length > 0)
+                  ? parentMetrics.collaboratorAccounts
+                  : (t.supporterAccounts || []);
+
+                if (displayAcc) {
+                  const userObj = userByAccountMap.get(displayAcc.toLowerCase());
+                  const userRole = userObj ? getUserRoleInSpec(userObj, t.role) : 'Member';
+                  const isAccountDisabled = Boolean(
+                    userObj && (userObj.disabled || userObj.status === 'disabled')
+                  );
+                  return (
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <UserAvatar
+                          user={userObj}
+                          account={displayAcc}
+                          size="xs"
+                          shape="circle"
+                        />
+                        <span className={getUserRoleColorClass(userRole)}>{displayAcc}</span>
+                        {isAccountDisabled && (
+                          <span
+                            className="px-1.5 py-0.2 rounded bg-rose-50 dark:bg-rose-950/80 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[9px] font-bold shrink-0"
+                            title="Tài khoản đã bị khóa — task chưa hoàn thành sẽ tự động hủy phụ trách từ tuần tiếp theo"
+                          >
+                            Đã khóa
+                          </span>
+                        )}
+                      </div>
+
+                      {collabs.length > 0 && (
+                        <div className="pt-0.5">
+                          <TaskSupportersBadge
+                            supporterAccounts={collabs}
+                            users={users}
+                            primaryAssignee={primaryAcc}
+                            currentViewingAccount={forAccount}
+                            size="sm"
+                          />
+                        </div>
                       )}
                     </div>
+                  );
+                }
 
+                return (
+                  <div className="space-y-1">
+                    <span className="text-amber-600 dark:text-amber-400 font-semibold flex items-center gap-1 text-[11px]">
+                      <UserX className="w-3.5 h-3.5" /> Task trống
+                    </span>
                     {collabs.length > 0 && (
                       <div className="pt-0.5">
                         <TaskSupportersBadge
                           supporterAccounts={collabs}
                           users={users}
-                          primaryAssignee={primaryAcc}
-                          currentViewingAccount={forAccount}
                           size="sm"
                         />
                       </div>
                     )}
                   </div>
                 );
-              }
-
-              return (
-                <div className="space-y-1">
-                  <span className="text-amber-600 dark:text-amber-400 font-semibold flex items-center gap-1 text-[11px]">
-                    <UserX className="w-3.5 h-3.5" /> Task trống
-                  </span>
-                  {collabs.length > 0 && (
-                    <div className="pt-0.5">
-                      <TaskSupportersBadge
-                        supporterAccounts={collabs}
-                        users={users}
-                        size="sm"
-                      />
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-          </div>
+              })()}
+            </div>
+          )}
         </td>
 
-        {/* Completion Progress Bar */}
-        <td className="py-3 px-3">
-          <SahoProgressLine
-            value={displayPct}
-            size="md"
-            status={displayPct === 100 ? 'success' : displayPct > 0 ? 'normal' : 'normal'}
-          />
+        {/* Completion Progress Bar (hidden on Main task rows) */}
+        <td className={`py-3 px-3 ${subCellBorder}`}>
+          {!isParent && (
+            <SahoProgressLine
+              value={displayPct}
+              size="md"
+              status={displayPct === 100 ? 'success' : displayPct > 0 ? 'normal' : 'normal'}
+            />
+          )}
         </td>
 
         {/* End Date (Hạn hoàn thành) */}
-        <td className="py-3 px-3 text-center">
+        <td className={`py-3 px-3 text-center ${subCellBorder}`}>
           {hasEndDate ? (
             isOverdue ? (
               <span
@@ -1551,7 +1617,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
         </td>
 
         {/* Action Buttons */}
-        <td className="py-3 px-4 text-right" onClick={(e) => e.stopPropagation()}>
+        <td className={`py-3 px-4 text-right ${subCellBorder}`} onClick={(e) => e.stopPropagation()}>
           <div className="flex items-center justify-end gap-1.5">
             {/* Quick Share / Copy Link Button */}
             <TaskShareButton task={t} variant="icon" align="right" />
@@ -1613,8 +1679,8 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
               </button>
             )}
 
-            {/* Leader/Advisor/Admin/PM Quick Add Subtask Button */}
-            {(currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser)) && !isNestedSubtask && (
+            {/* Leader/Advisor/Admin/PM Quick Add Subtask Button (Strictly ONLY for Main task rows) */}
+            {(currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser)) && isParent && !isNestedSubtask && (
               <button
                 data-tour="quick-add-subtask-btn"
                 onClick={(e) => {
@@ -1622,7 +1688,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
                   onOpenTaskModal?.(undefined, t.weekNumber || selectedWeek, undefined, t.role, t);
                 }}
                 className="p-1.5 bg-[#F3F4F7] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.12)] hover:text-[#1890FF] dark:hover:text-sky-400 text-[#838899] dark:text-slate-400 rounded-[8px] transition-all cursor-pointer"
-                title="Thêm Subtask trực thuộc cho task này"
+                title="Tạo subtask mới trong Main task này"
               >
                 <CornerDownRight className="w-3.5 h-3.5" />
               </button>
@@ -1683,17 +1749,17 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     const parentMetrics = parentMetricsMap.get(t.id) || null;
     const isCollapsed = collapsedParentIds.has(t.id);
 
-    const effStatus = (parentMetrics && !t.isManualOverride)
+    const effStatus = parentMetrics
       ? parentMetrics.status
       : getEffectiveTaskStatus(t);
     const accEffort = accumulatedEffortMap.get(t.id) || calculateTaskAccumulatedEffort(t, tasks, weeklyArchives);
-    const displayEst = (parentMetrics && !t.isManualOverride)
+    const displayEst = parentMetrics
       ? parentMetrics.totalEstimatedEffort
       : (t.estimatedEffort ?? 0);
-    const displayActual = (parentMetrics && !t.isManualOverride)
+    const displayActual = parentMetrics
       ? parentMetrics.totalActualEffort
       : (t.actualEffort ?? displayEst);
-    const displayPct = (parentMetrics && !t.isManualOverride)
+    const displayPct = parentMetrics
       ? parentMetrics.completionPercentage
       : (t.completionPercentage ?? 0);
 
@@ -1728,11 +1794,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
         {/* Top Header: STT, Role, Priority, Status */}
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 flex-wrap">
-            {isNestedSubtask ? (
-              <span className="font-mono text-xs font-bold text-[#1890FF] bg-[rgba(24,144,255,0.12)] px-2 py-0.5 rounded-[4px]">
-                ↳ Subtask
-              </span>
-            ) : (
+            {!isNestedSubtask && (
               <span className="font-mono text-xs font-bold text-[#838899] bg-[#F3F4F7] dark:bg-slate-800 px-2 py-0.5 rounded-[4px]">
                 #{displayIdx}
               </span>
@@ -1752,7 +1814,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
                 title={
                   hasVisibleSubtasks !== false
                     ? `${taskSubtasks.length} subtask trực thuộc. Bấm để ${isCollapsed ? 'mở rộng' : 'thu gọn'}`
-                    : `${taskSubtasks.length} subtask trực thuộc (giao cho thành viên khác). Bấm để xem chi tiết task cha`
+                    : `${taskSubtasks.length} subtask trực thuộc (giao cho thành viên khác). Bấm để xem chi tiết Main task`
                 }
               >
                 <Layers className="w-3 h-3 text-[#1890FF] shrink-0" />
@@ -1761,7 +1823,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
             )}
             {isSub && !isNestedSubtask && (
               <span className="text-[10px] px-2 py-0.5 rounded-[4px] bg-[rgba(24,144,255,0.10)] text-[#1890FF] font-semibold">
-                ↳ Thuộc: {t.subtaskParentTitle || 'Task lớn'}
+                ↳ Thuộc: {t.subtaskParentTitle || 'Main task'}
               </span>
             )}
             {isTicketTask && (
@@ -1789,9 +1851,11 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
             )}
           </div>
 
-          <span className={`whitespace-nowrap px-2.5 py-0.5 text-[10px] font-bold rounded-full border ${getStatusBadge(effStatus)}`}>
-            {effStatus}
-          </span>
+          {!isParent && (
+            <span className={`whitespace-nowrap px-2.5 py-0.5 text-[10px] font-bold rounded-full border ${getStatusBadge(effStatus)}`}>
+              {effStatus}
+            </span>
+          )}
         </div>
 
         {/* Task Title (Clickable) */}
@@ -1819,118 +1883,124 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
           </div>
         </div>
 
-        {/* Stats Box: Assignee, Supporters, Effort, Progress */}
-        <div className="bg-slate-50/80 dark:bg-slate-800/60 p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 space-y-2">
-          <div className="flex items-center justify-between text-xs">
-            {/* Assignee & Supporters */}
-            <div className="space-y-1">
-              <div className="flex items-center gap-1.5">
-                {(() => {
-                  const primaryAcc = t.assigneeAccount || (hasSub ? t.subtaskReviewerAccount : '');
-                  const isForAccountSupporter = Boolean(
-                    forAccount &&
-                    (t.supporterAccounts || []).some((s) => s.trim().toLowerCase() === forAccount.trim().toLowerCase())
-                  );
-                  const displayAcc =
-                    forAccount && (!isSubtask || isForAccountSupporter || !primaryAcc)
-                      ? forAccount
-                      : primaryAcc;
-                  if (displayAcc) {
-                    const userObj = userByAccountMap.get(displayAcc.toLowerCase());
-                    const userRole = userObj ? getUserRoleInSpec(userObj, t.role) : 'Member';
-                    return (
-                      <>
-                        <UserAvatar
-                          user={userObj}
-                          account={displayAcc}
+        {/* Stats Box: Assignee, Supporters, Effort, Progress (hidden on Main task unless End Date is set) */}
+        {(!isParent || hasEndDate) && (
+          <div className="bg-slate-50/80 dark:bg-slate-800/60 p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 space-y-2">
+            {!isParent && (
+              <>
+                <div className="flex items-center justify-between text-xs">
+                  {/* Assignee & Supporters */}
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5">
+                      {(() => {
+                        const primaryAcc = t.assigneeAccount || (hasSub ? t.subtaskReviewerAccount : '');
+                        const isForAccountSupporter = Boolean(
+                          forAccount &&
+                          (t.supporterAccounts || []).some((s) => s.trim().toLowerCase() === forAccount.trim().toLowerCase())
+                        );
+                        const displayAcc =
+                          forAccount && (!isSubtask || isForAccountSupporter || !primaryAcc)
+                            ? forAccount
+                            : primaryAcc;
+                        if (displayAcc) {
+                          const userObj = userByAccountMap.get(displayAcc.toLowerCase());
+                          const userRole = userObj ? getUserRoleInSpec(userObj, t.role) : 'Member';
+                          return (
+                            <>
+                              <UserAvatar
+                                user={userObj}
+                                account={displayAcc}
+                                size="xs"
+                                shape="circle"
+                              />
+                              <span className={`text-xs ${getUserRoleColorClass(userRole)}`}>
+                                {displayAcc}
+                              </span>
+                            </>
+                          );
+                        }
+                        return (
+                          <span className="text-amber-600 dark:text-amber-400 font-semibold flex items-center gap-1 text-[11px]">
+                            <UserX className="w-3 h-3" /> Chưa giao
+                          </span>
+                        );
+                      })()}
+                    </div>
+
+                    {(() => {
+                      const collabs = (parentMetrics && parentMetrics.collaboratorAccounts.length > 0)
+                        ? parentMetrics.collaboratorAccounts
+                        : (t.supporterAccounts || []);
+                      return collabs.length > 0 ? (
+                        <TaskSupportersBadge
+                          supporterAccounts={collabs}
+                          users={users}
+                          primaryAssignee={t.assigneeAccount || t.subtaskReviewerAccount}
+                          currentViewingAccount={forAccount}
                           size="xs"
-                          shape="circle"
                         />
-                        <span className={`text-xs ${getUserRoleColorClass(userRole)}`}>
-                          {displayAcc}
-                        </span>
-                      </>
-                    );
-                  }
-                  return (
-                    <span className="text-amber-600 dark:text-amber-400 font-semibold flex items-center gap-1 text-[11px]">
-                      <UserX className="w-3 h-3" /> Chưa giao
+                      ) : null;
+                    })()}
+                  </div>
+
+                  {/* Effort */}
+                  <div className="text-right">
+                    <span className="text-[11px] text-[#838899] mr-1">Effort:</span>
+                    <span className="font-mono font-bold text-[#1890FF] dark:text-sky-400 text-xs">
+                      {(() => {
+                        const currentEffort = forAccount
+                          ? getMemberTaskEffort(t, forAccount)
+                          : (isReported ? displayActual : (displayActual > 0 ? displayActual : displayEst));
+                        return `${currentEffort}h`;
+                      })()}
                     </span>
-                  );
-                })()}
-              </div>
-
-              {(() => {
-                const collabs = (parentMetrics && parentMetrics.collaboratorAccounts.length > 0)
-                  ? parentMetrics.collaboratorAccounts
-                  : (t.supporterAccounts || []);
-                return collabs.length > 0 ? (
-                  <TaskSupportersBadge
-                    supporterAccounts={collabs}
-                    users={users}
-                    primaryAssignee={t.assigneeAccount || t.subtaskReviewerAccount}
-                    currentViewingAccount={forAccount}
-                    size="xs"
-                  />
-                ) : null;
-              })()}
-            </div>
-
-            {/* Effort */}
-            <div className="text-right">
-              <span className="text-[11px] text-[#838899] mr-1">Effort:</span>
-              <span className="font-mono font-bold text-[#1890FF] dark:text-sky-400 text-xs">
-                {(() => {
-                  const currentEffort = forAccount
-                    ? getMemberTaskEffort(t, forAccount)
-                    : (isReported ? displayActual : (displayActual > 0 ? displayActual : displayEst));
-                  return `${currentEffort}h`;
-                })()}
-              </span>
-              {displayEst !== undefined && (
-                <span className="text-[10px] text-[#A2A6B4] ml-1 font-mono">
-                  (est: {displayEst}h)
-                </span>
-              )}
-              {accEffort.hasMultiWeekHistory && (
-                <div className="text-[9.5px] font-bold text-[#1890FF] dark:text-sky-400 font-mono">
-                  (Tổng: {accEffort.totalEffort}h)
+                    {displayEst !== undefined && (
+                      <span className="text-[10px] text-[#A2A6B4] ml-1 font-mono">
+                        (est: {displayEst}h)
+                      </span>
+                    )}
+                    {accEffort.hasMultiWeekHistory && (
+                      <div className="text-[9.5px] font-bold text-[#1890FF] dark:text-sky-400 font-mono">
+                        (Tổng: {accEffort.totalEffort}h)
+                      </div>
+                    )}
+                  </div>
                 </div>
+
+                {/* Progress Bar */}
+                <SahoProgressLine value={displayPct} size="sm" status={displayPct === 100 ? 'success' : 'normal'} />
+              </>
+            )}
+
+            {/* End Date row */}
+            <div className={`flex items-center justify-between text-xs ${!isParent ? 'pt-1.5 border-t border-slate-100 dark:border-slate-800' : ''}`}>
+              <span className="text-[11px] text-slate-400 dark:text-slate-400">Hạn chót (End Date):</span>
+              {hasEndDate ? (
+                isOverdue ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-bold font-mono bg-red-100 dark:bg-red-950/80 text-red-700 dark:text-red-300 border border-red-300 dark:border-red-800">
+                    <AlertCircle className="w-3 h-3 text-red-600 dark:text-red-400 shrink-0" />
+                    {formatDateOnlyDisplay(t.endDate)} (Quá hạn)
+                  </span>
+                ) : isDueToday ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-bold font-mono bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800">
+                    <Clock className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                    {formatDateOnlyDisplay(t.endDate)} (Hôm nay)
+                  </span>
+                ) : isTaskDone ? (
+                  <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                    {formatDateOnlyDisplay(t.endDate)}
+                  </span>
+                ) : (
+                  <span className="text-xs font-mono font-semibold text-slate-700 dark:text-slate-300">
+                    {formatDateOnlyDisplay(t.endDate)}
+                  </span>
+                )
+              ) : (
+                <span className="text-xs font-mono text-slate-400 dark:text-slate-500">-</span>
               )}
             </div>
           </div>
-
-          {/* Progress Bar */}
-          <SahoProgressLine value={displayPct} size="sm" status={displayPct === 100 ? 'success' : 'normal'} />
-
-          {/* End Date row */}
-          <div className="flex items-center justify-between text-xs pt-1.5 border-t border-slate-100 dark:border-slate-800">
-            <span className="text-[11px] text-slate-400 dark:text-slate-400">Hạn chót (End Date):</span>
-            {hasEndDate ? (
-              isOverdue ? (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-bold font-mono bg-red-100 dark:bg-red-950/80 text-red-700 dark:text-red-300 border border-red-300 dark:border-red-800">
-                  <AlertCircle className="w-3 h-3 text-red-600 dark:text-red-400 shrink-0" />
-                  {formatDateOnlyDisplay(t.endDate)} (Quá hạn)
-                </span>
-              ) : isDueToday ? (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-bold font-mono bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800">
-                  <Clock className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
-                  {formatDateOnlyDisplay(t.endDate)} (Hôm nay)
-                </span>
-              ) : isTaskDone ? (
-                <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                  {formatDateOnlyDisplay(t.endDate)}
-                </span>
-              ) : (
-                <span className="text-xs font-mono font-semibold text-slate-700 dark:text-slate-300">
-                  {formatDateOnlyDisplay(t.endDate)}
-                </span>
-              )
-            ) : (
-              <span className="text-xs font-mono text-slate-400 dark:text-slate-500">-</span>
-            )}
-          </div>
-        </div>
+        )}
 
         {/* Action Buttons Row */}
         <div className="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-slate-800 gap-2">
@@ -1956,12 +2026,12 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
           <div className="flex items-center gap-1.5">
             <TaskShareButton task={t} variant="icon" align="left" />
 
-            {/* Quick Add Subtask Button */}
-            {(currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser)) && !isNestedSubtask && (
+            {/* Quick Add Subtask Button (Strictly ONLY for Main task rows) */}
+            {(currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser)) && isParent && !isNestedSubtask && (
               <button
                 onClick={() => onOpenTaskModal?.(undefined, t.weekNumber || selectedWeek, undefined, t.role, t)}
                 className="p-2 bg-slate-100 dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/80 hover:text-indigo-600 dark:hover:text-indigo-400 text-slate-600 dark:text-slate-300 rounded-xl transition shadow-2xs active:scale-95 cursor-pointer"
-                title="Thêm Subtask trực thuộc cho task này"
+                title="Tạo subtask mới trong Main task này"
               >
                 <CornerDownRight className="w-3.5 h-3.5" />
               </button>
@@ -2528,8 +2598,15 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
                                   <React.Fragment key={t.id}>
                                     {renderTaskRow(t, displayIdx, accGroup.acc || undefined, false, visibleSubtasks.length > 0)}
                                     {!isCollapsed &&
-                                      visibleSubtasks.map((st) =>
-                                        renderTaskRow(st, displayIdx, accGroup.acc || undefined, true)
+                                      visibleSubtasks.map((st, stIdx) =>
+                                        renderTaskRow(
+                                          st,
+                                          displayIdx,
+                                          accGroup.acc || undefined,
+                                          true,
+                                          false,
+                                          stIdx === visibleSubtasks.length - 1
+                                        )
                                       )}
                                   </React.Fragment>
                                 );
@@ -2549,8 +2626,15 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
                           <React.Fragment key={t.id}>
                             {renderTaskRow(t, displayIdx, currentUser?.account, false, visibleSubtasks.length > 0)}
                             {!isCollapsed &&
-                              visibleSubtasks.map((st) =>
-                                renderTaskRow(st, displayIdx, currentUser?.account, true)
+                              visibleSubtasks.map((st, stIdx) =>
+                                renderTaskRow(
+                                  st,
+                                  displayIdx,
+                                  currentUser?.account,
+                                  true,
+                                  false,
+                                  stIdx === visibleSubtasks.length - 1
+                                )
                               )}
                           </React.Fragment>
                         );
@@ -2669,7 +2753,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
                                 <React.Fragment key={t.id}>
                                   {renderMobileTaskCard(t, displayIdx, accGroup.acc || undefined, false, visibleSubtasks.length > 0)}
                                   {!isCollapsed && visibleSubtasks.length > 0 && (
-                                    <div className="pl-3 border-l-2 border-indigo-200 dark:border-indigo-800 space-y-2 mt-1">
+                                    <div className="pl-3.5 border-l-[1.5px] border-[#D0D5DF] dark:border-slate-700 space-y-2 mt-1">
                                       {visibleSubtasks.map((st) =>
                                         renderMobileTaskCard(st, displayIdx, accGroup.acc || undefined, true)
                                       )}
@@ -2693,7 +2777,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
                     <React.Fragment key={t.id}>
                       {renderMobileTaskCard(t, displayIdx, currentUser?.account, false, visibleSubtasks.length > 0)}
                       {!isCollapsed && visibleSubtasks.length > 0 && (
-                        <div className="pl-3 border-l-2 border-indigo-200 dark:border-indigo-800 space-y-2 mt-1">
+                        <div className="pl-3.5 border-l-[1.5px] border-[#D0D5DF] dark:border-slate-700 space-y-2 mt-1">
                           {visibleSubtasks.map((st) =>
                             renderMobileTaskCard(st, displayIdx, currentUser?.account, true)
                           )}
@@ -2857,7 +2941,10 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
         task={viewingDetailTask}
         isOpen={!!viewingDetailTask}
         onClose={() => setViewingDetailTask(null)}
-        onOpenReport={(t) => setReportingTask(t)}
+        onOpenReport={(t) => {
+          setViewingDetailTask(null);
+          setReportingTask(t);
+        }}
         onEditTask={(t) => {
           setViewingDetailTask(null);
           onOpenTaskModal?.(

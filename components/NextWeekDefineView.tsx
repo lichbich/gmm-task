@@ -1610,6 +1610,7 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
           task={viewingDetailTask}
           isOpen={!!viewingDetailTask}
           onClose={() => setViewingDetailTask(null)}
+          onSelectTask={(t) => setViewingDetailTask(t)}
           onEditTask={(t) => {
             setViewingDetailTask(null);
             onOpenTaskModal(

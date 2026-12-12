@@ -2,7 +2,7 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
-import { parseSahoRoute, readUrlFilterParam, useSyncFilterUrl } from '../lib/sahoUrl';
+import { parseSahoRoute, readUrlFilterParam, useSyncFilterUrl, subscribeSahoRoutePopState } from '../lib/sahoUrl';
 import { Ticket, TicketStatus, TicketPriority, getUserRoleColorClass, getUserRoleInSpec, isUserAdminOrPM, isRoleMatched } from '../types/task';
 import { TicketCreateModal } from './TicketCreateModal';
 import { TicketDetailModal } from './TicketDetailModal';
@@ -111,6 +111,23 @@ export const TicketsView: React.FC<TicketsViewProps> = ({
       );
       if (found) setSelectedTicket(found);
     }
+  }, [tickets]);
+
+  useEffect(() => {
+    return subscribeSahoRoutePopState(({ parsed, handledInPlace }) => {
+      if (handledInPlace || !parsed.modal) return;
+      if (parsed.modal.kind === 'request-create') {
+        setIsCreateModalOpen(true);
+      } else if (parsed.modal.kind === 'request-detail' && parsed.modal.id) {
+        const targetId = decodeURIComponent(parsed.modal.id).trim().toLowerCase();
+        const found = tickets.find(
+          (t) =>
+            t.id.toLowerCase() === targetId ||
+            (t.code && t.code.toLowerCase() === targetId)
+        );
+        if (found) setSelectedTicket(found);
+      }
+    });
   }, [tickets]);
 
   // Handle auto-opening ticket from prop (one-shot consumption)

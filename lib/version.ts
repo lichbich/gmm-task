@@ -1,7 +1,8 @@
 // Application Version & Build Identification
 
-export const APP_VERSION = '3.1.0';
-export const APP_RELEASE_NOTE = 'Nâng cấp Bảng Xếp Hạng Thưởng/Phạt (đồng hạng Top 3, lửa Top 1, trang Bonus & Minus), chuyển lưu ảnh mã hóa AES-256 sang ImgBB, lọc thành viên & đồng bộ Role trang Lịch sử, siết quy tắc Chốt tuần từ 22:00 CN (chuyển tuần mới ngay) & Rollback trước 00:00 Thứ 2';
+export const APP_VERSION = '3.2.0';
+export const APP_RELEASE_DATE = '12/12/2026';
+export const APP_RELEASE_NOTE = 'Ra mắt Main task & cấu trúc cây Subtask tối giản, tổng hợp Effort hoàn toàn từ Subtask, cảnh báo sắp xếp effort cũ, Add to Main task và đồng bộ điều hướng Back/Forward.';
 
 export const BUILD_ID = `saho-v${APP_VERSION}`;
 

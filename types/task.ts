@@ -413,12 +413,14 @@ export interface Task {
   activityLogs?: TaskActivityLog[]; // Nhật ký lịch sử các lần cập nhật task
   ticketId?: string; // ID của request ticket liên kết nếu task được sinh ra từ ticket
   // --- SUBTASK HIERARCHY SYSTEM ---
-  isParentTask?: boolean; // true nếu đây là Task lớn chứa các Subtasks
-  isSubtask?: boolean; // true nếu đây là Subtask trực thuộc một Task lớn
-  subtaskParentId?: string; // ID của Task lớn mà subtask này trực thuộc
-  subtaskParentTitle?: string; // Tên Task lớn (để hiển thị badge ngữ cảnh nhanh)
-  subtaskReviewerAccount?: string; // Người review / Leader của Task lớn
-  isManualOverride?: boolean; // true nếu Leader chủ động sửa % hoặc effort thủ công trên task lớn
+  isParentTask?: boolean; // true nếu đây là Main task chứa các Subtask
+  isSubtask?: boolean; // true nếu đây là Subtask trực thuộc một Main task
+  subtaskParentId?: string; // ID của Main task mà subtask này trực thuộc
+  subtaskParentTitle?: string; // Tên Main task
+  subtaskReviewerAccount?: string; // Người phụ trách / Reviewer của Main task
+  isManualOverride?: boolean; // Legacy field (deprecated)
+  legacyParentEffort?: number; // Effort riêng cũ tồn dư trước khi chuyển sang Main task (chỉ hiển thị cảnh báo khi > tổng subtask)
+  legacyEffortResolved?: boolean; // true sau khi người dùng đã xác nhận sắp xếp lại effort cho các subtask
 }
 
 export interface TelegramConfig {

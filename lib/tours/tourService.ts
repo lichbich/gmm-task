@@ -89,7 +89,7 @@ export function startSubtaskTour(options?: {
         popover: {
           title: '🌟 Cây Công Việc & Subtask',
           description:
-            'Tab Milestones & Break Tasks là nơi trực quan nhất để quản lý các công việc lớn và các công việc con (Subtask) phân cấp theo dạng cây.',
+            'Tab Milestones & Break Tasks là nơi trực quan nhất để quản lý các Main task và Subtask phân cấp theo dạng cây.',
           side: 'bottom',
           align: 'center',
         },
@@ -97,9 +97,9 @@ export function startSubtaskTour(options?: {
       {
         element: '[data-tour="subtask-parent-row"]',
         popover: {
-          title: '🌲 Phân Cấp Task Cha & Con',
+          title: '🌲 Phân Cấp Main task & Subtask',
           description:
-            'Task cha sẽ hiển thị số lượng Subtask trực thuộc. Bấm vào icon mũi tên (hoặc hàng) để mở rộng hoặc thu gọn các công việc con thụt đầu dòng bên trong.',
+            'Main task sẽ hiển thị số lượng Subtask trực thuộc. Bấm vào icon mũi tên (hoặc hàng) để mở rộng hoặc thu gọn các Subtask bên trong.',
           side: 'bottom',
           align: 'start',
         },
@@ -109,7 +109,7 @@ export function startSubtaskTour(options?: {
         popover: {
           title: '🔄 Tự Động Tính Toán Tiến Độ & Giờ Làm',
           description:
-            'Tiến độ % và số giờ làm việc (Ước tính & Thực tế) của Task cha sẽ TỰ ĐỘNG tổng hợp từ toàn bộ các Subtask con. Bạn không cần phải tính toán hay cập nhật thủ công!',
+            'Tiến độ % và số giờ làm việc (Ước tính & Thực tế) của Main task được tổng hợp từ toàn bộ các Subtask con. Bạn không cần phải tính toán hay cập nhật thủ công!',
           side: 'left',
           align: 'center',
         },
@@ -119,7 +119,7 @@ export function startSubtaskTour(options?: {
         popover: {
           title: '⚡ Tạo Subtask Nhanh',
           description:
-            'Bấm vào icon mũi tên cong để tạo nhanh một công việc con trực thuộc cho task này. Hệ thống sẽ tự động gán task cha và đồng bộ quyền liên quan.',
+            'Bấm vào icon mũi tên cong để tạo mới một Subtask trực thuộc Main task này. Hệ thống sẽ tự động liên kết và đồng bộ quyền liên quan.',
           side: 'top',
           align: 'center',
         },

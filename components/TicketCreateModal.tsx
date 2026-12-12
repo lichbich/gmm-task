@@ -12,7 +12,6 @@ import {
   Link as LinkIcon,
   Plus,
   Trash2,
-  Sparkles,
   Flame,
   Layers,
   Image as ImageIcon,
@@ -271,7 +270,7 @@ export const TicketCreateModal: React.FC<TicketCreateModalProps> = ({
       size="2xl"
       icon={
         <div className="w-9 h-9 rounded-[8px] bg-[#1890FF] text-white flex items-center justify-center">
-          <Sparkles className="w-5 h-5" />
+          <Send className="w-4 h-4" />
         </div>
       }
       title="Tạo Request Ticket Liên Team"

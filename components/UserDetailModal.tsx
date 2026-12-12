@@ -17,7 +17,6 @@ import {
   Trash2,
   CheckSquare,
   Square,
-  Sparkles,
   ShieldCheck,
   Award,
   CreditCard,
@@ -179,7 +178,24 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     onClose,
     liveUser
       ? `${isEditingProfile ? 'Sửa ' : ''}${liveUser.name} (@${liveUser.account})`
-      : undefined
+      : undefined,
+    (_fullUrl, parsed) => {
+      if (!liveUser) return false;
+      if (
+        (parsed.modal?.kind === 'user-detail' || parsed.modal?.kind === 'user-edit') &&
+        parsed.modal.id
+      ) {
+        const targetId = decodeURIComponent(parsed.modal.id).trim().toLowerCase();
+        if (
+          targetId === liveUser.account.toLowerCase() ||
+          targetId === liveUser.id.toLowerCase()
+        ) {
+          setIsEditingProfile(parsed.modal.kind === 'user-edit' && currentUser?.role === 'Admin');
+          return true;
+        }
+      }
+      return false;
+    }
   );
 
   const [errorMsg, setErrorMsg] = useState('');
@@ -440,7 +456,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
         return {
           badge: 'bg-amber-100 text-amber-700 border-amber-300',
           gradient: 'from-amber-500 to-orange-600',
-          icon: <Sparkles className="w-3.5 h-3.5 text-amber-600" />,
+          icon: <Award className="w-3.5 h-3.5 text-amber-600" />,
         };
       case 'Advisor':
         return {
@@ -860,7 +876,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
                   <div className="sm:col-span-2 pt-3 space-y-2.5 border-t border-purple-200/80">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                       <label className="text-xs font-bold text-purple-950 block flex items-center gap-1.5">
-                        <Sparkles className="w-3.5 h-3.5 text-purple-600" />
+                        <Shield className="w-3.5 h-3.5 text-purple-600" />
                         Phân Quyền Vai Trò Cho Từng Nghiệp Vụ Chuyên Môn:
                       </label>
                       <span className="text-[11px] text-purple-700 font-medium italic">
@@ -1174,7 +1190,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
                       }}
                       className="px-2.5 py-1 bg-purple-600 hover:bg-purple-500 text-white rounded-lg text-xs font-bold transition shrink-0 active:scale-95 flex items-center justify-center gap-1 cursor-pointer"
                     >
-                      <Sparkles className="w-3.5 h-3.5" />
+                      <Copy className="w-3.5 h-3.5" />
                       <span>Dán Clipboard</span>
                     </button>
                   </div>

@@ -24,7 +24,8 @@ import {
   User,
   Users,
   Calendar,
-  Sparkles,
+  ArrowRight,
+  Plus,
   Flame,
   Check,
   Info,
@@ -44,8 +45,10 @@ import {
   CornerDownRight,
   Link2,
   Lock,
+  FolderPlus,
 } from 'lucide-react';
 import { LinkExistingTasksModal } from './common/LinkExistingTasksModal';
+import { AddToGroupModal } from './common/AddToGroupModal';
 import {
   isSubtask,
   isParentTask,
@@ -82,7 +85,7 @@ import { FormattedTaskTitle } from './common/FormattedTaskTitle';
 import { calculateTaskAccumulatedEffort, getTaskChainActivityLogs, findWeeklyHistoryEntry, normalizeWeekNumberForYear, getWeeklyHistoryKey, getTaskForWeekView } from '../lib/taskEffortHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
 import { ensureTaskTitlePrefix } from '../lib/taskPrefixHelper';
-import { useSyncModalUrl, getTaskRouteIdentifier } from '../lib/sahoUrl';
+import { useSyncModalUrl, getTaskRouteIdentifier, findTaskByRouteIdentifier } from '../lib/sahoUrl';
 
 interface TaskDetailModalProps {
   task: Task | null;
@@ -157,6 +160,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
     milestones,
     updateTaskNotes,
     updateTask,
+    dismissGroupLegacyEffort,
     canEditTask,
     canReportTask,
     canDeleteTask,
@@ -358,6 +362,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
   const [notesText, setNotesText] = useState('');
   const [quickComment, setQuickComment] = useState('');
   const [isLinkModalOpen, setIsLinkModalOpen] = useState(false);
+  const [isAddToGroupOpen, setIsAddToGroupOpen] = useState(false);
   const [isSaved, setIsSaved] = useState(false);
   const [replyingTo, setReplyingTo] = useState<{
     author: string;
@@ -443,7 +448,17 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
     isOpen && Boolean(liveTask),
     liveTask ? `/task/${getTaskRouteIdentifier(liveTask)}` : null,
     onClose,
-    liveTask ? `${liveTask.code || liveTask.title}` : undefined
+    liveTask ? `${liveTask.code || liveTask.title}` : undefined,
+    (_fullUrl, parsed) => {
+      if (parsed.modal?.kind === 'task-detail' && parsed.modal.id && onSelectTask) {
+        const found = findTaskByRouteIdentifier(parsed.modal.id, tasks, weeklyArchives);
+        if (found) {
+          onSelectTask(found);
+          return true;
+        }
+      }
+      return false;
+    }
   );
 
   const handleNavigateTo = (callback: () => void) => {
@@ -568,6 +583,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
       setReplyingTo(null);
       setHighlightedNoteIndex(null);
       setIsHistoryOpen(false);
+      setIsAddToGroupOpen(false);
     }
   }, [liveTask?.id]);
 
@@ -625,10 +641,11 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
     );
   }, [liveTask, tasks, isViewingHistoricalWeek, activeHistoryEntry]);
   const hasSubtasks = subtasksList.length > 0;
+  const isGroupTask = Boolean(liveTask && (liveTask.isParentTask || hasSubtasks));
   const parentMetrics = useMemo(() => {
-    if (!task || !hasSubtasks) return null;
+    if (!task || !isGroupTask) return null;
     return calculateParentMetrics(task, subtasksList);
-  }, [task, hasSubtasks, subtasksList]);
+  }, [task, isGroupTask, subtasksList]);
 
   if (!task || !liveTask) return null;
 
@@ -693,34 +710,43 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
       : liveTask.weekNumber;
 
   const displayCompletionPct =
-    !isViewingHistoricalWeek && hasSubtasks && !task.isManualOverride && parentMetrics
+    !isViewingHistoricalWeek && isGroupTask && parentMetrics
       ? parentMetrics.completionPercentage
       : (task.completionPercentage || 0);
 
   const displayActualEffort =
-    !isViewingHistoricalWeek && hasSubtasks && !task.isManualOverride && parentMetrics
+    !isViewingHistoricalWeek && isGroupTask && parentMetrics
       ? parentMetrics.totalActualEffort
       : (task.actualEffort || 0);
 
   const displayEstimatedEffort =
-    !isViewingHistoricalWeek && hasSubtasks && !task.isManualOverride && parentMetrics
+    !isViewingHistoricalWeek && isGroupTask && parentMetrics
       ? parentMetrics.totalEstimatedEffort
       : (task.estimatedEffort || 0);
 
   const isTaskFullyDone =
     displayCompletionPct >= 100 ||
-    (!isViewingHistoricalWeek && hasSubtasks && !task.isManualOverride && parentMetrics
+    (!isViewingHistoricalWeek && isGroupTask && parentMetrics
       ? parentMetrics.status === 'Done'
       : task.status === 'Done');
 
   const effectiveDisplayStatus =
-    !isViewingHistoricalWeek && hasSubtasks && !task.isManualOverride && parentMetrics
+    !isViewingHistoricalWeek && isGroupTask && parentMetrics
       ? parentMetrics.status
       : isTaskFullyDone
         ? 'Done'
         : displayCompletionPct > 0 || task.status === 'In Progress'
           ? 'In Progress'
           : task.status;
+
+  const legacyExcessEffort =
+    isGroupTask &&
+    !isViewingHistoricalWeek &&
+    typeof liveTask.legacyParentEffort === 'number' &&
+    !liveTask.legacyEffortResolved &&
+    liveTask.legacyParentEffort > displayActualEffort
+      ? liveTask.legacyParentEffort
+      : null;
 
   // Last updater name fallback
   const lastUpdaterDisplay =
@@ -897,7 +923,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
     switch (actionType) {
       case 'CREATE':
         return {
-          icon: <Sparkles className="w-3.5 h-3.5 text-indigo-500" />,
+          icon: <Plus className="w-3.5 h-3.5 text-indigo-500" />,
           label: 'Khởi tạo',
           badgeClass: 'bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border-indigo-200/80 dark:border-indigo-800/80',
         };
@@ -940,6 +966,13 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
           <span className="px-2.5 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/80 text-indigo-600 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/80 text-xs font-semibold">
             {task.role}
           </span>
+
+          {isGroupTask && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/80 text-[#1890FF] dark:text-[#40A9FF] border border-[rgba(24,144,255,0.28)] dark:border-sky-800/80 text-xs font-semibold">
+              <FolderOpen className="w-3 h-3" />
+              <span>Main task</span>
+            </span>
+          )}
 
           {/* Priority badge */}
           {priority === 'High' ? (
@@ -1078,11 +1111,22 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
       }
       afterModal={
         <>
-          {liveTask && (
+          {liveTask && isGroupTask && (
             <LinkExistingTasksModal
               parentTask={liveTask}
               isOpen={isLinkModalOpen}
               onClose={() => setIsLinkModalOpen(false)}
+            />
+          )}
+
+          {liveTask && !isGroupTask && !isSubtask(liveTask) && (
+            <AddToGroupModal
+              task={liveTask}
+              isOpen={isAddToGroupOpen}
+              onClose={() => setIsAddToGroupOpen(false)}
+              onSuccess={(groupTask) => {
+                onSelectTask?.(groupTask);
+              }}
             />
           )}
 
@@ -1273,7 +1317,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                       }}
                       className="px-4 py-2 bg-[#1890FF] hover:bg-[#40A9FF] active:bg-[#096DD9] text-white font-semibold rounded-[8px] text-xs shadow-sm shadow-[#1890FF]/20 shrink-0 transition active:scale-95 cursor-pointer flex items-center justify-center gap-1.5"
                     >
-                      <Sparkles className="w-3.5 h-3.5" />
+                      <ArrowRight className="w-3.5 h-3.5" />
                       <span>Chuyển sang Tuần {selectedWeek} (Hiện tại)</span>
                     </button>
                   </div>
@@ -1300,7 +1344,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                     className="text-[11px] font-semibold text-[#1890FF] dark:text-[#40A9FF] hover:text-[#096DD9] flex items-center gap-1 hover:underline transition cursor-pointer"
                   >
                     <Edit3 className="w-3 h-3" />
-                    {task.description ? 'Chỉnh sửa mô tả' : '+ Thêm mô tả'}
+                    {task.description ? 'Chỉnh sửa mô tả' : 'Thêm mô tả'}
                   </button>
                 )}
               </div>
@@ -1359,6 +1403,9 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                         onPreviewImage={(url) => setLightboxImage({ url, alt: 'Ảnh đính kèm' })}
                         allowToggleCheckboxes={true}
                         onToggleCheckbox={(lineIndex) => handleToggleCheckbox(lineIndex)}
+                        collapsible={true}
+                        maxCollapsedHeight={280}
+                        resetKey={task.id}
                       />
                     </div>
                   ) : (
@@ -1391,12 +1438,12 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                   </div>
                   <div className="min-w-0">
                     <div className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
-                      Subtask trực thuộc task lớn
+                      Thuộc Main task
                     </div>
                     <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
                       {(() => {
                         const parentObj = task.subtaskParentId ? tasks.find((t) => t.id === task.subtaskParentId) : null;
-                        return parentObj?.title || task.subtaskParentTitle || 'Task lớn';
+                        return parentObj?.title || task.subtaskParentTitle || 'Main task';
                       })()}
                     </div>
                     {(task.subtaskReviewerAccount) && (
@@ -1414,139 +1461,126 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                       onClick={() => onSelectTask(parentObj)}
                       className="px-3 py-1.5 bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[#F3F4F7] dark:hover:bg-slate-700 text-[#1D202A] dark:text-slate-200 font-semibold text-xs rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#A2A6B4] shadow-2xs shrink-0 transition cursor-pointer active:scale-95"
                     >
-                      Xem task cha
+                      Xem Main task
                     </button>
                   ) : null;
                 })()}
               </div>
             )}
 
-            {/* Subtasks List Section (If task is a parent task or has subtasks) */}
-            {task && subtasksList.length > 0 && (
-                <div className="bg-white dark:bg-slate-850 p-3.5 sm:p-4 rounded-2xl border border-indigo-100 dark:border-indigo-900/60 space-y-3">
+            {/* Subtasks List Section (For Main task — even when empty) */}
+            {task && isGroupTask && (
+                <div className="bg-white dark:bg-slate-850 p-3.5 sm:p-4 rounded-2xl border border-[#E8E9EF] dark:border-indigo-900/60 space-y-3">
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <div className="flex items-center gap-2">
-                      <Layers className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                      <FolderOpen className="w-4 h-4 text-[#1890FF] dark:text-[#40A9FF]" />
                       <span className="font-bold text-xs text-slate-800 dark:text-slate-100">
-                        Danh sách Subtask ({subtasksList.length})
+                        Main task ({subtasksList.length})
                       </span>
-                      {!task.isManualOverride ? (
-                        <span className="text-[9.5px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-semibold">
-                          Tự động tổng hợp
-                        </span>
-                      ) : (
-                        <span className="text-[9.5px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold">
-                          Ghi đè thủ công
-                        </span>
-                      )}
                     </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setIsLinkModalOpen(true)}
-                        className="px-2.5 py-1 bg-[#F8FAFB] hover:bg-[#F3F4F7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#1D202A] dark:text-slate-200 text-xs font-semibold rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#A2A6B4] transition flex items-center gap-1 active:scale-95 cursor-pointer shadow-2xs"
-                        title="Chọn thêm các task có sẵn để gộp vào task này"
-                      >
-                        <Link2 className="w-3.5 h-3.5 text-[#1890FF]" />
-                        <span>+ Gộp task có sẵn</span>
-                      </button>
-                      {onOpenCreateSubtask && (
+                    {!isViewingHistoricalWeek && isEditable && (
+                      <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => onOpenCreateSubtask(liveTask)}
-                          className="px-2.5 py-1 bg-[rgba(24,144,255,0.10)] hover:bg-[rgba(24,144,255,0.18)] text-[#1890FF] dark:text-[#40A9FF] text-xs font-semibold rounded-[8px] border border-[rgba(24,144,255,0.25)] transition flex items-center gap-1 active:scale-95 cursor-pointer shadow-2xs"
+                          onClick={() => setIsLinkModalOpen(true)}
+                          className="px-2.5 py-1 bg-[#F8FAFB] hover:bg-[#F3F4F7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#1D202A] dark:text-slate-200 text-xs font-semibold rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#A2A6B4] transition flex items-center gap-1 active:scale-95 cursor-pointer shadow-2xs"
+                          title="Chọn thêm các task có sẵn để đưa vào Main task này"
                         >
-                          <CornerDownRight className="w-3.5 h-3.5" />
-                          <span>+ Thêm Subtask</span>
+                          <Link2 className="w-3.5 h-3.5 text-[#1890FF]" />
+                          <span>Thêm subtask</span>
                         </button>
-                      )}
-                    </div>
+                        {onOpenCreateSubtask && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenCreateSubtask(liveTask)}
+                            className="px-2.5 py-1 bg-[rgba(24,144,255,0.10)] hover:bg-[rgba(24,144,255,0.18)] text-[#1890FF] dark:text-[#40A9FF] text-xs font-semibold rounded-[8px] border border-[rgba(24,144,255,0.25)] transition flex items-center gap-1 active:scale-95 cursor-pointer shadow-2xs"
+                          >
+                            <CornerDownRight className="w-3.5 h-3.5" />
+                            <span>Tạo subtask mới</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
 
-                  <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-100 dark:border-slate-800 rounded-xl overflow-hidden">
-                    {subtasksList.map((st) => {
-                      const stUser = users.find((u) => u.account.toLowerCase() === (st.assigneeAccount || '').toLowerCase());
-                      return (
-                        <div
-                          key={st.id}
-                          onClick={() => onSelectTask?.(st)}
-                          className={`p-2.5 flex items-center justify-between gap-3 text-xs bg-slate-50/50 dark:bg-slate-900/40 hover:bg-indigo-50/60 dark:hover:bg-slate-800/80 transition ${onSelectTask ? 'cursor-pointer' : ''
-                            }`}
-                        >
-                          <div className="flex items-center gap-2 min-w-0 flex-1">
-                            <span className="text-indigo-400 font-mono text-xs select-none">↳</span>
-                            {st.code && (
-                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded font-bold bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 shrink-0">
-                                {st.code}
-                              </span>
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <div className="font-semibold text-slate-800 dark:text-slate-100 truncate">
-                                {st.title}
-                              </div>
-                              <div className="flex items-center gap-2 text-[10px] text-slate-400 mt-0.5">
-                                <span>Effort: <strong className="font-mono text-indigo-600 dark:text-indigo-400">{st.actualEffort || st.estimatedEffort}h</strong></span>
-                                <span>•</span>
-                                <span>Tiến độ: <strong className="font-mono text-slate-600 dark:text-slate-300">{st.completionPercentage || 0}%</strong></span>
+                  {subtasksList.length === 0 ? (
+                    <div className="py-5 px-4 text-center rounded-xl border border-dashed border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-900/40 text-xs text-[#838899] dark:text-slate-400">
+                      Main task chưa có subtask nào. Dùng nút "Thêm subtask" hoặc "Tạo subtask mới" ở phía trên.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-100 dark:border-slate-800 rounded-xl overflow-hidden">
+                      {subtasksList.map((st) => {
+                        const stUser = users.find((u) => u.account.toLowerCase() === (st.assigneeAccount || '').toLowerCase());
+                        return (
+                          <div
+                            key={st.id}
+                            onClick={() => onSelectTask?.(st)}
+                            className={`p-2.5 flex items-center justify-between gap-3 text-xs bg-slate-50/50 dark:bg-slate-900/40 hover:bg-indigo-50/60 dark:hover:bg-slate-800/80 transition ${onSelectTask ? 'cursor-pointer' : ''
+                              }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <span className="text-indigo-400 font-mono text-xs select-none">↳</span>
+                              {st.code && (
+                                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded font-bold bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 shrink-0">
+                                  {st.code}
+                                </span>
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                                  {st.title}
+                                </div>
+                                <div className="flex items-center gap-2 text-[10px] text-slate-400 mt-0.5">
+                                  <span>Effort: <strong className="font-mono text-indigo-600 dark:text-indigo-400">{st.actualEffort || 0}h</strong> <span className="text-slate-400">/ {st.estimatedEffort || 0}h Est</span></span>
+                                  <span>•</span>
+                                  <span>Tiến độ: <strong className="font-mono text-slate-600 dark:text-slate-300">{st.completionPercentage || 0}%</strong></span>
+                                </div>
                               </div>
                             </div>
-                          </div>
 
-                          <div className="flex items-center gap-2 shrink-0">
-                            {st.assigneeAccount ? (
-                              <div className="flex items-center gap-1">
-                                <UserAvatar user={stUser} account={st.assigneeAccount} size="xs" shape="circle" />
-                                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                                  {st.assigneeAccount}
-                                </span>
-                              </div>
-                            ) : (
-                              <span className="text-[10px] text-amber-500 font-medium">Chưa gán</span>
-                            )}
+                            <div className="flex items-center gap-2 shrink-0">
+                              {st.assigneeAccount ? (
+                                <div className="flex items-center gap-1">
+                                  <UserAvatar user={stUser} account={st.assigneeAccount} size="xs" shape="circle" />
+                                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                                    {st.assigneeAccount}
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="text-[10px] text-amber-500 font-medium">Chưa gán</span>
+                              )}
 
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${st.status === 'Done' || (st.completionPercentage || 0) >= 100
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950 dark:text-emerald-300'
-                              : st.status === 'In Progress' || (st.completionPercentage || 0) > 0
-                                ? 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950 dark:text-blue-300'
-                                : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-400'
-                              }`}>
-                              {st.status || 'To do'}
-                            </span>
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${st.status === 'Done' || (st.completionPercentage || 0) >= 100
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950 dark:text-emerald-300'
+                                : st.status === 'In Progress' || (st.completionPercentage || 0) > 0
+                                  ? 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950 dark:text-blue-300'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-400'
+                                }`}>
+                                {st.status || 'To do'}
+                              </span>
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 
-          {/* Quick Subtask conversion / Link existing tasks for standalone tasks */}
-          {task && !isSubtask(task) && subtasksList.length === 0 && (
-            <div className="bg-slate-50 dark:bg-slate-800/40 p-3 rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3 text-xs">
-              <div className="flex items-center gap-2 text-slate-500 dark:text-slate-400 min-w-0">
-                <Layers className="w-4 h-4 text-indigo-500 shrink-0" />
-                <span className="truncate">Chưa có Subtask. Bạn có thể gộp các task lẻ có sẵn vào task này.</span>
+          {/* Add to Group bar for standalone regular tasks */}
+          {task && !isSubtask(task) && !isGroupTask && isEditable && !isViewingHistoricalWeek && (
+            <div className="bg-[#F8FAFB] dark:bg-slate-800/40 px-3.5 py-2.5 rounded-[12px] border border-[#E8E9EF] dark:border-slate-700 flex items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2 text-[#838899] dark:text-slate-400 min-w-0">
+                <FolderPlus className="w-4 h-4 text-[#1890FF] shrink-0" />
+                <span className="truncate">Đưa task này vào một Main task để gom nhóm đầu việc.</span>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setIsLinkModalOpen(true)}
-                  className="px-2.5 py-1 bg-[#F8FAFB] dark:bg-slate-800 hover:bg-[#F3F4F7] dark:hover:bg-slate-700 text-[#1D202A] dark:text-slate-200 font-semibold rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#A2A6B4] shadow-2xs transition active:scale-95 flex items-center gap-1 cursor-pointer"
-                >
-                  <Link2 className="w-3.5 h-3.5 text-[#1890FF]" />
-                  <span>Gộp task có sẵn</span>
-                </button>
-                {onOpenCreateSubtask && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenCreateSubtask(liveTask)}
-                    className="px-2.5 py-1 bg-[#1890FF] hover:bg-[#40A9FF] active:bg-[#096DD9] text-white font-semibold rounded-[8px] shadow-2xs transition active:scale-95 flex items-center gap-1 cursor-pointer"
-                  >
-                    <CornerDownRight className="w-3.5 h-3.5" />
-                    <span>+ Subtask mới</span>
-                  </button>
-                )}
-              </div>
+              <button
+                type="button"
+                onClick={() => setIsAddToGroupOpen(true)}
+                className="px-3 py-1.5 bg-[#1890FF] hover:bg-[#40A9FF] active:bg-[#096DD9] text-white font-semibold rounded-[8px] shadow-2xs transition active:scale-95 flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                <span>Add to Main task</span>
+              </button>
             </div>
           )}
 
@@ -1699,23 +1733,26 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                       <div
                         key={idx}
                         id={`task-detail-note-${idx}`}
-                        className={`rounded-xl p-2.5 text-xs leading-relaxed whitespace-pre-wrap space-y-1.5 transition-all duration-300 min-w-0 break-words [overflow-wrap:anywhere] ${isHighlighted
+                        className={`rounded-xl p-2.5 text-xs leading-relaxed whitespace-pre-wrap space-y-1.5 mr-2 transition-all duration-300 min-w-0 break-words [overflow-wrap:anywhere] ${isHighlighted
                           ? 'animate-note-jump ring-2 ring-indigo-500 shadow-xl bg-indigo-100/95 dark:bg-indigo-900/90'
                           : 'bg-white dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200'
                           }`}
                       >
-                        <div className="break-words [overflow-wrap:anywhere] min-w-0">{renderFormattedMessage(line, users)}</div>
-                        <div className="flex items-center justify-end pt-1 border-t border-slate-100 dark:border-slate-700/60">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="font-semibold text-[11px] px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300">
+                            Ghi chú ban đầu
+                          </span>
                           <button
                             type="button"
-                            onClick={() => handleStartReply(creatorDisplay || 'Ghi chú ban đầu', line, idx)}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 transition cursor-pointer"
+                            onClick={() => handleStartReply('Ghi chú ban đầu', line, idx)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/80 transition cursor-pointer"
                             title="Trả lời ghi chú này"
                           >
                             <Reply className="w-3 h-3" />
                             <span>Trả lời</span>
                           </button>
                         </div>
+                        <div className="pl-1 break-words [overflow-wrap:anywhere] min-w-0">{renderFormattedMessage(line, users)}</div>
                       </div>
                     );
                   })
@@ -2009,7 +2046,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                     <span>Thành viên Collab ({task.supporterAccounts.length}):</span>
                   </span>
                   <span className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 font-mono">
-                    Tổng task: {task.actualEffort || 0}h
+                    Tổng task: {displayActualEffort}h
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -2102,6 +2139,35 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                 />
               </div>
             </div>
+
+            {/* Legacy Own Effort Alert — shown ONLY when existing Main task had standalone own effort > subtask sum */}
+            {legacyExcessEffort !== null && (
+              <div className="p-3 rounded-xl bg-amber-50/95 dark:bg-amber-950/40 border border-amber-300/90 dark:border-amber-800/80 space-y-2 text-xs">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1 text-amber-900 dark:text-amber-200 leading-relaxed">
+                    <p className="font-semibold">
+                      Task hiện tại đã chuyển thành Main task và không còn chứa effort riêng.
+                    </p>
+                    <p className="text-[11px] text-amber-800 dark:text-amber-300/90">
+                      Trước đó task ghi nhận <strong className="font-mono">{legacyExcessEffort}h</strong> riêng, hiện tổng các subtask là <strong className="font-mono">{displayActualEffort}h</strong>. Vui lòng sắp xếp lại số effort cho các subtask tương ứng.
+                    </p>
+                  </div>
+                </div>
+                {isEditable && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => dismissGroupLegacyEffort(liveTask.id)}
+                      className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold rounded-[8px] transition active:scale-95 cursor-pointer flex items-center gap-1"
+                    >
+                      <Check className="w-3 h-3" />
+                      <span>Đã sắp xếp xong</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Multi-week Accumulated Effort Breakdown & Immutable Weekly History Map */}
             {(accumulatedEffort.hasMultiWeekHistory || Object.keys(liveTask.weeklyHistory || {}).length > 0) && (

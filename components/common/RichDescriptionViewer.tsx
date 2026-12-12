@@ -1,8 +1,8 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { DecryptedImage } from './DecryptedImage';
-import { CheckSquare, Square, Copy, Check, Code as CodeIcon } from 'lucide-react';
+import { CheckSquare, Square, Copy, Check, Code as CodeIcon, ChevronDown, ChevronUp } from 'lucide-react';
 
 interface RichDescriptionViewerProps {
   content: string;
@@ -10,6 +10,9 @@ interface RichDescriptionViewerProps {
   onPreviewImage?: (url: string) => void;
   onToggleCheckbox?: (lineIndex: number, newChecked: boolean) => void;
   allowToggleCheckboxes?: boolean;
+  collapsible?: boolean;
+  maxCollapsedHeight?: number;
+  resetKey?: string;
 }
 
 const MARKDOWN_IMAGE_REGEX = /^!\[(.*?)\]\((https?:\/\/[^\s\)]+)\)$/;
@@ -199,7 +202,40 @@ export const RichDescriptionViewer: React.FC<RichDescriptionViewerProps> = ({
   onPreviewImage,
   onToggleCheckbox,
   allowToggleCheckboxes = false,
+  collapsible = false,
+  maxCollapsedHeight = 280,
+  resetKey,
 }) => {
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [isOverflowing, setIsOverflowing] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+
+  const currentKey = resetKey ?? '__default__';
+  const isExpanded = expandedKey === currentKey;
+
+  useEffect(() => {
+    if (!collapsible) {
+      setIsOverflowing(false);
+      return;
+    }
+    const el = contentRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      // 32px buffer so descriptions barely exceeding the threshold stay fully visible
+      setIsOverflowing(el.scrollHeight > maxCollapsedHeight + 32);
+    };
+
+    measure();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+  }, [collapsible, maxCollapsedHeight, content, currentKey]);
+
   if (!content || !content.trim()) {
     return <span className="text-slate-400 dark:text-slate-500 italic text-xs">Chưa có mô tả chi tiết.</span>;
   }
@@ -422,9 +458,78 @@ export const RichDescriptionViewer: React.FC<RichDescriptionViewerProps> = ({
     i++;
   }
 
+  const shouldCollapse = collapsible && isOverflowing && !isExpanded;
+
+  const handleToggleExpand = () => {
+    if (isExpanded) {
+      setExpandedKey(null);
+      // Scroll top of description box gently into view if it scrolled off-screen
+      requestAnimationFrame(() => {
+        const box = containerRef.current;
+        if (box) {
+          const rect = box.getBoundingClientRect();
+          if (rect.top < 80) {
+            box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
+        }
+      });
+    } else {
+      setExpandedKey(currentKey);
+    }
+  };
+
+  if (!collapsible) {
+    return (
+      <div className={`space-y-1.5 text-xs text-slate-800 dark:text-slate-200 leading-relaxed font-sans min-w-0 break-words [overflow-wrap:anywhere] overflow-x-hidden ${className}`}>
+        {renderedElements}
+      </div>
+    );
+  }
+
   return (
-    <div className={`space-y-1.5 text-xs text-slate-800 dark:text-slate-200 leading-relaxed font-sans min-w-0 break-words [overflow-wrap:anywhere] overflow-x-hidden ${className}`}>
-      {renderedElements}
+    <div ref={containerRef} className="min-w-0">
+      <div
+        className={`relative overflow-hidden transition-[max-height] duration-300 ease-in-out ${
+          shouldCollapse ? '' : ''
+        }`}
+        style={shouldCollapse ? { maxHeight: `${maxCollapsedHeight}px` } : undefined}
+      >
+        <div
+          ref={contentRef}
+          className={`space-y-1.5 text-xs text-slate-800 dark:text-slate-200 leading-relaxed font-sans min-w-0 break-words [overflow-wrap:anywhere] overflow-x-hidden ${className}`}
+        >
+          {renderedElements}
+        </div>
+
+        {shouldCollapse && (
+          <div
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-white via-white/90 to-transparent dark:from-slate-800 dark:via-slate-800/90 dark:to-transparent"
+            aria-hidden="true"
+          />
+        )}
+      </div>
+
+      {isOverflowing && (
+        <div className="flex items-center justify-center pt-2.5 mt-1 border-t border-slate-100 dark:border-slate-700/70">
+          <button
+            type="button"
+            onClick={handleToggleExpand}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-[11px] font-semibold text-[#1890FF] dark:text-[#40A9FF] bg-[#F8FAFB] dark:bg-slate-900/70 hover:bg-[#E6F7FF] dark:hover:bg-slate-700/80 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#91D5FF] dark:hover:border-sky-600 transition cursor-pointer"
+          >
+            {isExpanded ? (
+              <>
+                <ChevronUp className="w-3.5 h-3.5" />
+                <span>Thu gọn</span>
+              </>
+            ) : (
+              <>
+                <ChevronDown className="w-3.5 h-3.5" />
+                <span>Xem thêm</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

@@ -8,6 +8,7 @@ import {
   readUrlFilterParam,
   buildFilterUrl,
   useSyncFilterUrl,
+  subscribeSahoRoutePopState,
 } from '../lib/sahoUrl';
 import {
   Milestone,
@@ -292,21 +293,18 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
 
   React.useEffect(() => {
     if (typeof window === 'undefined') return;
-    const handlePop = () => {
-      const parsed = parseSahoRoute(window.location.pathname, window.location.search);
+    return subscribeSahoRoutePopState(({ parsed, search }) => {
       if (parsed.taskTab === 'milestones') {
         if (parsed.milestoneSubTab) {
           setSubTabState(parsed.milestoneSubTab);
         }
-        const params = new URLSearchParams(window.location.search);
+        const params = new URLSearchParams(search);
         const urlRole = params.get('role');
         if (urlRole) setAdminSelectedRole(urlRole);
         setAssigneeFilter(params.get('member') || 'ALL');
         setSearchQuery(params.get('q') || '');
       }
-    };
-    window.addEventListener('popstate', handlePop);
-    return () => window.removeEventListener('popstate', handlePop);
+    });
   }, []);
 
   // Keep active filters synced to URL query string
@@ -947,6 +945,22 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
     }
   }, [milestones]);
 
+  React.useEffect(() => {
+    return subscribeSahoRoutePopState(({ parsed, handledInPlace }) => {
+      if (handledInPlace || !parsed.modal) return;
+      if (parsed.modal.kind === 'milestone-create') {
+        setSubTabState('MILESTONES');
+        setIsAddMsOpen(true);
+      } else if (parsed.modal.kind === 'milestone-edit' && parsed.modal.id) {
+        const found = milestones.find((m) => m.id === parsed.modal?.id);
+        if (found) {
+          setSubTabState('MILESTONES');
+          handleStartEditMilestone(found);
+        }
+      }
+    });
+  }, [milestones]);
+
   // Helper to check if a task is fully Done in Milestone/Adhoc (Must be >= 100% progress)
   const isTaskDoneInMilestone = (t: Task): boolean => {
     if (t.completionPercentage !== undefined) {
@@ -1053,7 +1067,14 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
     setIsTaskModalOpen(true);
   };
 
-  const renderTaskRow = (t: Task, idx: number, isDone: boolean, milestoneId?: string, isNestedSubtask?: boolean) => {
+  const renderTaskRow = (
+    t: Task,
+    idx: number,
+    isDone: boolean,
+    milestoneId?: string,
+    isNestedSubtask?: boolean,
+    isLastSubtask?: boolean
+  ) => {
     const isDragging = draggedMilestoneTaskId === t.id;
     const isOver = dragOverTaskId === t.id && !isDragging;
     const canToggle = canToggleTaskCheck(t);
@@ -1071,16 +1092,18 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
     const isCollapsed = searchQuery.trim() ? false : collapsedParentIds.has(t.id);
     const parentMetrics = hasSub ? calculateParentMetrics(t, taskSubtasks) : null;
     const isSub = Boolean(t.isSubtask || t.subtaskParentId);
-    const displayEst = (hasSub && !t.isManualOverride && parentMetrics)
+    const visibleChildSubtasks = hasSub ? taskSubtasks.filter((st) => isTaskSearchMatch(st)) : [];
+    const showTreeStemDown = hasSub && !isCollapsed && visibleChildSubtasks.length > 0;
+    const displayEst = (hasSub && parentMetrics)
       ? parentMetrics.totalEstimatedEffort
       : t.estimatedEffort;
-    const displayActual = (hasSub && !t.isManualOverride && parentMetrics)
+    const displayActual = (hasSub && parentMetrics)
       ? parentMetrics.totalActualEffort
       : (t.actualEffort || 0);
-    const displayPct = (hasSub && !t.isManualOverride && parentMetrics)
+    const displayPct = (hasSub && parentMetrics)
       ? parentMetrics.completionPercentage
       : (t.completionPercentage || 0);
-    const effStatus = (hasSub && !t.isManualOverride && parentMetrics)
+    const effStatus = (hasSub && parentMetrics)
       ? parentMetrics.status
       : (t.status || 'To do');
     const isEffectiveDone = effStatus === 'Done' || displayPct >= 100 || isDone;
@@ -1144,9 +1167,9 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
           }}
           onClick={() => handleTaskClick(t)}
           data-tour={hasSub || idx === 0 ? 'subtask-parent-row' : undefined}
-          className={`px-4 py-3 transition-colors hidden md:flex items-center justify-between gap-4 text-xs cursor-pointer group select-none ${
+          className={`relative px-4 py-3 transition-colors hidden md:flex items-center justify-between gap-4 text-xs cursor-pointer group select-none ${
             isNestedSubtask
-              ? 'pl-11 bg-[#F8FAFB]/75 dark:bg-slate-900/50 border-l-2 border-l-[#1890FF] hover:bg-[#F3F4F7]/70 dark:hover:bg-slate-800/50'
+              ? 'pl-[52px] !border-t-0 bg-white dark:bg-slate-900 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
               : isDone
               ? 'bg-[#F8FAFB]/45 dark:bg-slate-900/40 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
               : 'bg-white dark:bg-slate-900 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
@@ -1157,6 +1180,47 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
           }`}
           title={isDone ? 'Bấm để xem chi tiết task đã hoàn thành' : 'Kéo thả để sắp xếp thứ tự ưu tiên, hoặc bấm để xem chi tiết'}
         >
+          {/* Minimal tree connector lines */}
+          {!isNestedSubtask && showTreeStemDown && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute left-[28px] top-[34px] bottom-0 w-[1.5px] bg-[#D0D5DF] dark:bg-slate-700"
+            />
+          )}
+          {isNestedSubtask && (
+            <>
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none absolute left-[28px] top-0 w-[1.5px] bg-[#D0D5DF] dark:bg-slate-700 ${
+                  isLastSubtask ? 'h-[calc(50%-5px)]' : 'bottom-0'
+                }`}
+              />
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 18 14"
+                fill="none"
+                className="pointer-events-none absolute left-[28px] top-1/2 -translate-y-1/2 w-[17px] h-[14px] text-[#C5CBD8] dark:text-slate-600"
+              >
+                {isLastSubtask ? (
+                  <path
+                    d="M0.75 0 V3 Q0.75 7 4.75 7 H15 M11.75 3.75 L15.25 7 L11.75 10.25"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                ) : (
+                  <path
+                    d="M0.75 7 H15 M11.75 3.75 L15.25 7 L11.75 10.25"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                )}
+              </svg>
+            </>
+          )}
           {/* Left: Drag Handle, Checkbox, Index & Title */}
           <div className="flex items-center gap-3 flex-1 min-w-0">
             {!isDone && milestoneId && (currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser)) && (
@@ -1210,9 +1274,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
               <Check className={`w-3 h-3 ${(!milestoneId ? selectedAdhocTaskIds.has(t.id) : isDone) ? 'stroke-[3]' : 'stroke-[2]'}`} />
             </button>
 
-            {isNestedSubtask ? (
-              <span className="text-[#1890FF] font-mono text-xs font-bold pl-0.5 shrink-0">↳</span>
-            ) : (
+            {!isNestedSubtask && (
               <span className="w-6 text-center font-mono text-[#A2A6B4] font-medium shrink-0 text-[11px] tabular-nums">
                 #{idx + 1}
               </span>
@@ -1253,14 +1315,15 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
                     </span>
                   </SahoStatusTag>
                 )}
-                {isNestedSubtask && (
+                {isParent && !hasSub && (
                   <SahoStatusTag variant="info" shape="tag" size="sm" className="shrink-0">
-                    Subtask
+                    <FolderOpen className="w-2.5 h-2.5" />
+                    <span>Main task</span>
                   </SahoStatusTag>
                 )}
                 {isSub && !isNestedSubtask && (
                   <SahoStatusTag variant="neutral" shape="tag" size="sm" className="shrink-0 max-w-[180px] truncate">
-                    ↳ {t.subtaskParentTitle || 'Task lớn'}
+                    ↳ {t.subtaskParentTitle || 'Main task'}
                   </SahoStatusTag>
                 )}
                 {(() => {
@@ -1318,59 +1381,69 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
               </div>
             )}
 
-            {/* Assignee Cell */}
+            {/* Assignee Cell (hidden on Main task rows) */}
             <div className="w-[144px] flex items-center gap-2 min-w-0">
-              {isMyPendingRequest ? (
-                <SahoStatusTag variant="warning" size="sm" className="truncate">
-                  Bạn xin nhận (T{t.requestedWeekNumber || selectedWeek})
-                </SahoStatusTag>
-              ) : isOtherPendingRequest ? (
-                <SahoStatusTag variant="warning" size="sm" className="truncate">
-                  @{t.assignmentRequestedBy} xin nhận
-                </SahoStatusTag>
-              ) : isUnassigned ? (
-                <span className="text-[11px] text-[#A2A6B4] italic flex items-center gap-1.5">
-                  <span className="w-5 h-5 rounded-full bg-[#F3F4F7] dark:bg-slate-800 border border-dashed border-[#C7CBD6] dark:border-slate-700 inline-flex items-center justify-center shrink-0">
-                    <UserIcon className="w-3 h-3 text-[#A2A6B4]" />
+              {!isParent && (
+                isMyPendingRequest ? (
+                  <SahoStatusTag variant="warning" size="sm" className="truncate">
+                    Bạn xin nhận (T{t.requestedWeekNumber || selectedWeek})
+                  </SahoStatusTag>
+                ) : isOtherPendingRequest ? (
+                  <SahoStatusTag variant="warning" size="sm" className="truncate">
+                    @{t.assignmentRequestedBy} xin nhận
+                  </SahoStatusTag>
+                ) : isUnassigned ? (
+                  <span className="text-[11px] text-[#A2A6B4] italic flex items-center gap-1.5">
+                    <span className="w-5 h-5 rounded-full bg-[#F3F4F7] dark:bg-slate-800 border border-dashed border-[#C7CBD6] dark:border-slate-700 inline-flex items-center justify-center shrink-0">
+                      <UserIcon className="w-3 h-3 text-[#A2A6B4]" />
+                    </span>
+                    <span>Chưa gán</span>
                   </span>
-                  <span>Chưa gán</span>
-                </span>
-              ) : (
-                <div className="flex items-center gap-2 min-w-0">
-                  <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
-                  <span
-                    className={`text-[12px] font-medium truncate ${getUserRoleColorClass(assigneeUser?.role)}`}
-                    title={assigneeUser?.name ? `${assigneeUser.name} (@${t.assigneeAccount})` : t.assigneeAccount}
-                  >
-                    {t.assigneeAccount}
-                  </span>
-                </div>
+                ) : (
+                  <div className="flex items-center gap-2 min-w-0">
+                    <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
+                    <span
+                      className={`text-[12px] font-medium truncate ${getUserRoleColorClass(assigneeUser?.role)}`}
+                      title={assigneeUser?.name ? `${assigneeUser.name} (@${t.assigneeAccount})` : t.assigneeAccount}
+                    >
+                      {t.assigneeAccount}
+                    </span>
+                  </div>
+                )
               )}
             </div>
 
-            {/* Effort Cell */}
+            {/* Effort Cell (hidden on Main task rows) */}
             <div
               data-tour={hasSub || idx === 0 ? 'subtask-metrics-cell' : undefined}
               className="w-[56px] text-right font-mono font-semibold text-[12px] text-[#1D202A] dark:text-slate-200 tabular-nums shrink-0"
-              title={displayActual > 0 ? `Thực tế ${displayActual}h / Ước tính ${displayEst}h` : `Ước tính ${displayEst}h`}
+              title={
+                isParent
+                  ? undefined
+                  : displayActual > 0
+                  ? `Thực tế ${displayActual}h / Ước tính ${displayEst}h`
+                  : `Ước tính ${displayEst}h`
+              }
             >
-              {displayEst}h
+              {!isParent ? `${displayEst}h` : ''}
             </div>
 
-            {/* Status Pill (Figma LabelState with 6px dot) */}
+            {/* Status Pill (hidden on Main task rows) */}
             <div className="w-[120px] flex justify-end shrink-0">
-              {isEffectiveDone ? (
-                <SahoStatusTag variant="success" showDot size="sm">
-                  Done
-                </SahoStatusTag>
-              ) : effStatus === 'In Progress' || displayPct > 0 ? (
-                <SahoStatusTag variant="info" showDot size="sm">
-                  {displayPct > 0 ? `In Progress · ${displayPct}%` : 'In Progress'}
-                </SahoStatusTag>
-              ) : (
-                <SahoStatusTag variant="neutral" showDot size="sm">
-                  {effStatus}
-                </SahoStatusTag>
+              {!isParent && (
+                isEffectiveDone ? (
+                  <SahoStatusTag variant="success" showDot size="sm">
+                    Done
+                  </SahoStatusTag>
+                ) : effStatus === 'In Progress' || displayPct > 0 ? (
+                  <SahoStatusTag variant="info" showDot size="sm">
+                    {displayPct > 0 ? `In Progress · ${displayPct}%` : 'In Progress'}
+                  </SahoStatusTag>
+                ) : (
+                  <SahoStatusTag variant="neutral" showDot size="sm">
+                    {effStatus}
+                  </SahoStatusTag>
+                )
               )}
             </div>
 
@@ -1464,7 +1537,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
           onClick={() => handleTaskClick(t)}
           className={`md:hidden p-3.5 transition-colors space-y-2.5 cursor-pointer ${
             isNestedSubtask
-              ? 'pl-7 bg-[#F8FAFB]/80 dark:bg-slate-900/50 border-l-2 border-l-[#1890FF]'
+              ? 'pl-7 bg-white dark:bg-slate-900 border-l-[1.5px] border-l-[#D0D5DF] dark:border-l-slate-700'
               : isDone
               ? 'bg-[#F8FAFB]/60 dark:bg-slate-900/50 border-l-2 border-l-[#0AB185]'
               : 'bg-white dark:bg-slate-900'
@@ -1537,18 +1610,20 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
               )}
             </div>
 
-            {isEffectiveDone ? (
-              <SahoStatusTag variant="success" showDot size="sm" className="shrink-0">
-                Done
-              </SahoStatusTag>
-            ) : effStatus === 'In Progress' || displayPct > 0 ? (
-              <SahoStatusTag variant="info" showDot size="sm" className="shrink-0">
-                {displayPct > 0 ? `${displayPct}%` : 'In Progress'}
-              </SahoStatusTag>
-            ) : (
-              <SahoStatusTag variant="neutral" showDot size="sm" className="shrink-0">
-                {effStatus}
-              </SahoStatusTag>
+            {!isParent && (
+              isEffectiveDone ? (
+                <SahoStatusTag variant="success" showDot size="sm" className="shrink-0">
+                  Done
+                </SahoStatusTag>
+              ) : effStatus === 'In Progress' || displayPct > 0 ? (
+                <SahoStatusTag variant="info" showDot size="sm" className="shrink-0">
+                  {displayPct > 0 ? `${displayPct}%` : 'In Progress'}
+                </SahoStatusTag>
+              ) : (
+                <SahoStatusTag variant="neutral" showDot size="sm" className="shrink-0">
+                  {effStatus}
+                </SahoStatusTag>
+              )
             )}
           </div>
 
@@ -1586,20 +1661,24 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
 
           <div className="flex items-center justify-between text-xs pt-2 border-t border-[#E8E9EF]/80 dark:border-slate-800 gap-2 flex-wrap">
             <div className="text-[11px] text-[#838899] flex items-center gap-2 flex-wrap">
-              {isMyPendingRequest ? (
-                <SahoStatusTag variant="warning" size="sm">Bạn đã xin nhận</SahoStatusTag>
-              ) : isOtherPendingRequest ? (
-                <SahoStatusTag variant="warning" size="sm">@{t.assignmentRequestedBy} xin nhận</SahoStatusTag>
-              ) : isUnassigned ? (
-                <span className="text-[#A2A6B4] italic">Chưa gán</span>
-              ) : (
-                <span className="inline-flex items-center gap-1.5">
-                  <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
-                  <strong className={getUserRoleColorClass(assigneeUser?.role)}>{t.assigneeAccount}</strong>
-                </span>
+              {!isParent && (
+                <>
+                  {isMyPendingRequest ? (
+                    <SahoStatusTag variant="warning" size="sm">Bạn đã xin nhận</SahoStatusTag>
+                  ) : isOtherPendingRequest ? (
+                    <SahoStatusTag variant="warning" size="sm">@{t.assignmentRequestedBy} xin nhận</SahoStatusTag>
+                  ) : isUnassigned ? (
+                    <span className="text-[#A2A6B4] italic">Chưa gán</span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5">
+                      <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
+                      <strong className={getUserRoleColorClass(assigneeUser?.role)}>{t.assigneeAccount}</strong>
+                    </span>
+                  )}
+                  <span className="text-[#D0D5DF]">•</span>
+                  <span className="font-mono font-semibold text-[#1D202A] dark:text-slate-200">{displayEst}h</span>
+                </>
               )}
-              <span className="text-[#D0D5DF]">•</span>
-              <span className="font-mono font-semibold text-[#1D202A] dark:text-slate-200">{displayEst}h</span>
             </div>
 
             <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
@@ -1679,10 +1758,17 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
         </div>
 
         {/* NESTED SUBTASKS ACCORDION LIST */}
-        {hasSub && !isCollapsed && (
-          taskSubtasks
-            .filter((st) => isTaskSearchMatch(st))
-            .map((st, sIdx) => renderTaskRow(st, sIdx, st.status === 'Done' || (st.completionPercentage || 0) >= 100, milestoneId, true))
+        {showTreeStemDown && (
+          visibleChildSubtasks.map((st, sIdx) =>
+            renderTaskRow(
+              st,
+              sIdx,
+              st.status === 'Done' || (st.completionPercentage || 0) >= 100,
+              milestoneId,
+              true,
+              sIdx === visibleChildSubtasks.length - 1
+            )
+          )
         )}
       </React.Fragment>
     );
@@ -2897,7 +2983,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
 
                 {menuCanEdit && (
                   <>
-                    {!menuIsSub && (
+                    {!menuIsSub && (Boolean(menuTask.isParentTask) || tasks.some((st) => st.subtaskParentId === menuTask.id)) && (
                       <button
                         type="button"
                         data-tour="quick-add-subtask-btn"
@@ -2912,7 +2998,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
                         className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-[#1D202A] dark:text-slate-200 hover:bg-[#F8FAFB] dark:hover:bg-slate-800 transition-colors cursor-pointer"
                       >
                         <CornerDownRight className="w-3.5 h-3.5 text-[#838899]" />
-                        <span className="font-medium">Thêm Subtask</span>
+                        <span className="font-medium">Tạo subtask mới</span>
                       </button>
                     )}
 

@@ -1,4 +1,4 @@
-import { Task, TaskStatus } from '../types/task';
+import { Task, TaskStatus, getMemberTaskEffort } from '../types/task';
 
 export interface ParentMetrics {
   totalEstimatedEffort: number;
@@ -6,10 +6,13 @@ export interface ParentMetrics {
   completionPercentage: number;
   status: TaskStatus;
   collaboratorAccounts: string[];
+  memberEfforts: Record<string, number>;
+  earliestStartDate?: string;
+  latestEndDate?: string;
 }
 
 /**
- * Kiểm tra xem một task có phải là Subtask trực thuộc một task lớn hay không
+ * Kiểm tra xem một task có phải là Subtask trực thuộc một Main task hay không
  */
 export function isSubtask(task?: Task | null): boolean {
   if (!task) return false;
@@ -17,7 +20,7 @@ export function isSubtask(task?: Task | null): boolean {
 }
 
 /**
- * Kiểm tra xem một task có phải là Task cha (Parent task) hay không
+ * Kiểm tra xem một task có phải là Main task (Task cha) hay không
  */
 export function isParentTask(task?: Task | null, allTasks?: Task[]): boolean {
   if (!task) return false;
@@ -29,7 +32,7 @@ export function isParentTask(task?: Task | null, allTasks?: Task[]): boolean {
 }
 
 /**
- * Lấy danh sách các subtask trực thuộc một Task cha
+ * Lấy danh sách các subtask trực thuộc một Main task
  */
 export function getSubtasksOfParent(parentId: string, allTasks: Task[]): Task[] {
   if (!parentId || !allTasks) return [];
@@ -37,25 +40,39 @@ export function getSubtasksOfParent(parentId: string, allTasks: Task[]): Task[] 
 }
 
 /**
- * Tính toán số liệu tổng hợp của Task cha dựa trên các subtask con:
- * - Tổng Effort ước tính (Estimated) = Tổng estimated của các subtask
- * - Tổng Effort thực tế (Actual) = Tổng actual của các subtask
- * - % Tiến độ: Tính bình quân gia quyền theo effort
- * - Trạng thái: Tự động Done nếu 100% subtask Done, In Progress nếu có tiến độ, To do nếu 0%
- * - Danh sách Collab: Tự động tập hợp những người làm subtask
+ * Tính toán số liệu tổng hợp của Main task dựa trên các subtask con:
+ * - Tổng Est / Actual Effort / memberEfforts = cộng dồn từ các subtask con
+ * - % Tiến độ: bình quân gia quyền theo effort
+ * - Trạng thái: Done nếu toàn bộ subtask Done, In Progress nếu có tiến độ, To do nếu 0%
+ * - Danh sách Collab: tự động gom những người tham gia subtask
  */
 export function calculateParentMetrics(parentTask: Task, subtasks: Task[]): ParentMetrics {
   if (!subtasks || subtasks.length === 0) {
+    if (parentTask.isParentTask) {
+      return {
+        totalEstimatedEffort: 0,
+        totalActualEffort: 0,
+        completionPercentage: 0,
+        status: 'To do',
+        collaboratorAccounts: parentTask.supporterAccounts || [],
+        memberEfforts: {},
+        earliestStartDate: parentTask.startDate,
+        latestEndDate: parentTask.endDate,
+      };
+    }
     return {
       totalEstimatedEffort: Number(parentTask.estimatedEffort) || 0,
       totalActualEffort: Number(parentTask.actualEffort) || 0,
       completionPercentage: Number(parentTask.completionPercentage) || 0,
       status: parentTask.status,
       collaboratorAccounts: parentTask.supporterAccounts || [],
+      memberEfforts: parentTask.memberEfforts || {},
+      earliestStartDate: parentTask.startDate,
+      latestEndDate: parentTask.endDate,
     };
   }
 
-  // Tập hợp danh sách người làm subtask làm Collab cho task cha
+  // Tập hợp danh sách người làm subtask làm Collab cho Main task
   const parentAssignee = (parentTask.assigneeAccount || '').trim().toLowerCase();
   const collabsSet = new Set<string>();
 
@@ -66,6 +83,20 @@ export function calculateParentMetrics(parentTask: Task, subtasks: Task[]): Pare
     }
   });
 
+  // Cộng dồn memberEfforts theo từng thành viên từ các subtask con
+  const memberEffortMap = new Map<string, { displayKey: string; total: number }>();
+  const addMemberEffort = (acc: string, val: number) => {
+    const clean = (acc || '').trim();
+    if (!clean || val <= 0) return;
+    const lower = clean.toLowerCase();
+    const prev = memberEffortMap.get(lower);
+    const nextTotal = Math.round(((prev?.total || 0) + val) * 100) / 100;
+    memberEffortMap.set(lower, { displayKey: prev?.displayKey || clean, total: nextTotal });
+  };
+
+  let earliestStartDate: string | undefined;
+  let latestEndDate: string | undefined;
+
   subtasks.forEach((s) => {
     if (s.assigneeAccount && s.assigneeAccount.trim().toLowerCase() !== parentAssignee) {
       collabsSet.add(s.assigneeAccount.trim());
@@ -75,18 +106,43 @@ export function calculateParentMetrics(parentTask: Task, subtasks: Task[]): Pare
         collabsSet.add(sup.trim());
       }
     });
+
+    if (s.startDate && s.startDate.trim()) {
+      if (!earliestStartDate || s.startDate < earliestStartDate) {
+        earliestStartDate = s.startDate;
+      }
+    }
+    if (s.endDate && s.endDate.trim()) {
+      if (!latestEndDate || s.endDate > latestEndDate) {
+        latestEndDate = s.endDate;
+      }
+    }
+
+    // Tổng hợp effort theo thành viên của subtask
+    const subParticipants = new Set<string>();
+    if (s.assigneeAccount && s.assigneeAccount.trim()) {
+      subParticipants.add(s.assigneeAccount.trim());
+    }
+    (s.supporterAccounts || []).forEach((sup) => {
+      if (sup && sup.trim()) subParticipants.add(sup.trim());
+    });
+    if (s.memberEfforts && typeof s.memberEfforts === 'object') {
+      Object.keys(s.memberEfforts).forEach((k) => {
+        if (k && k.trim()) subParticipants.add(k.trim());
+      });
+    }
+    subParticipants.forEach((acc) => {
+      const eff = getMemberTaskEffort(s, acc);
+      if (eff > 0) {
+        addMemberEffort(acc, eff);
+      }
+    });
   });
 
-  // Nếu Leader đã ghi đè thủ công trên task cha, bảo toàn giá trị ghi đè
-  if (parentTask.isManualOverride) {
-    return {
-      totalEstimatedEffort: Number(parentTask.estimatedEffort) || 0,
-      totalActualEffort: Number(parentTask.actualEffort) || 0,
-      completionPercentage: Number(parentTask.completionPercentage) || 0,
-      status: parentTask.status,
-      collaboratorAccounts: Array.from(collabsSet),
-    };
-  }
+  const memberEfforts: Record<string, number> = {};
+  memberEffortMap.forEach(({ displayKey, total }) => {
+    memberEfforts[displayKey] = total;
+  });
 
   // 1. Tổng hợp Effort
   const totalEstimatedEffort = Math.round(
@@ -137,5 +193,8 @@ export function calculateParentMetrics(parentTask: Task, subtasks: Task[]): Pare
     completionPercentage,
     status,
     collaboratorAccounts: Array.from(collabsSet),
+    memberEfforts,
+    earliestStartDate: earliestStartDate || parentTask.startDate,
+    latestEndDate: status === 'Done' ? (latestEndDate || parentTask.endDate) : parentTask.endDate,
   };
 }

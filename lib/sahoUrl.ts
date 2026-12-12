@@ -351,27 +351,117 @@ export function parseSahoRoute(pathname: string, search = ''): ParsedSahoRoute {
   return {};
 }
 
+export interface SahoRoutePopEvent {
+  fullUrl: string;
+  pathname: string;
+  search: string;
+  parsed: ParsedSahoRoute;
+  handledInPlace: boolean;
+}
+
+type ModalPopListener = (fullUrl: string, parsed: ParsedSahoRoute) => boolean;
+type RoutePopListener = (event: SahoRoutePopEvent) => void;
+
+const modalPopListeners = new Set<ModalPopListener>();
+const routePopListeners = new Set<RoutePopListener>();
+let globalPopStateAttached = false;
+
+function handleGlobalPopState() {
+  if (typeof window === 'undefined') return;
+  const pathname = window.location.pathname;
+  const search = window.location.search;
+  const fullUrl = pathname + search;
+  const parsed = parseSahoRoute(pathname, search);
+
+  // Phase 1: Active modals either handle the transition in-place or close themselves first
+  let handledInPlace = false;
+  Array.from(modalPopListeners).forEach((listener) => {
+    try {
+      if (listener(fullUrl, parsed)) {
+        handledInPlace = true;
+      }
+    } catch (err) {
+      console.error('[sahoUrl] modal popstate listener error:', err);
+    }
+  });
+
+  // Phase 2: Route/View listeners sync tabs, filters, and open any modal matching the target URL
+  const event: SahoRoutePopEvent = {
+    fullUrl,
+    pathname,
+    search,
+    parsed,
+    handledInPlace,
+  };
+  Array.from(routePopListeners).forEach((listener) => {
+    try {
+      listener(event);
+    } catch (err) {
+      console.error('[sahoUrl] route popstate listener error:', err);
+    }
+  });
+}
+
+function ensureGlobalPopStateAttached() {
+  if (typeof window === 'undefined' || globalPopStateAttached) return;
+  window.addEventListener('popstate', handleGlobalPopState);
+  globalPopStateAttached = true;
+}
+
+/**
+ * Subscribes to Phase 2 of Browser Back/Forward (`popstate`) — guaranteed to run AFTER
+ * active modal close/in-place handlers so reopening a modal on Back/Forward never races with closing the previous one.
+ */
+export function subscribeSahoRoutePopState(listener: RoutePopListener): () => void {
+  ensureGlobalPopStateAttached();
+  routePopListeners.add(listener);
+  return () => {
+    routePopListeners.delete(listener);
+  };
+}
+
+function scheduleBaseUrlRestoreIfUnchanged(prevPushed: string) {
+  if (typeof window === 'undefined') return;
+  queueMicrotask(() => {
+    if (typeof window === 'undefined') return;
+    const nowFull = window.location.pathname + window.location.search;
+    // Only restore base URL if no other modal pushed a new URL in the same render commit
+    if (nowFull === prevPushed) {
+      const base = getCurrentBasePath();
+      window.history.replaceState({ sahoBasePath: base }, '', base);
+      document.title = getPageTitleForPath(base);
+    }
+  });
+}
+
 /**
  * Synchronizes a modal open/close lifecycle with an intuitive browser URL
- * and handles Browser Back (`popstate`) to cleanly close the modal without navigation leaks.
+ * and coordinates Browser Back/Forward (`popstate`) cleanly across modal-to-modal and modal-to-page transitions.
  */
 export function useSyncModalUrl(
   isOpen: boolean,
   modalUrl: string | null,
   onCloseFromPopState?: () => void,
-  modalTitle?: string
+  modalTitle?: string,
+  onNavigateFromPopState?: (fullUrl: string, parsed: ParsedSahoRoute) => boolean
 ) {
   const pushedUrlRef = useRef<string | null>(null);
   const onCloseRef = useRef(onCloseFromPopState);
+  const onNavigateRef = useRef(onNavigateFromPopState);
 
   useEffect(() => {
     onCloseRef.current = onCloseFromPopState;
   }, [onCloseFromPopState]);
 
   useEffect(() => {
+    onNavigateRef.current = onNavigateFromPopState;
+  }, [onNavigateFromPopState]);
+
+  useEffect(() => {
     if (typeof window === 'undefined') return;
 
     if (isOpen && modalUrl) {
+      ensureGlobalPopStateAttached();
       const currentFull = window.location.pathname + window.location.search;
       if (currentFull !== modalUrl) {
         window.history.pushState(
@@ -386,30 +476,32 @@ export function useSyncModalUrl(
         document.title = `${modalTitle} — Saho Task`;
       }
 
-      const handlePopState = () => {
-        const nowFull = window.location.pathname + window.location.search;
-        if (pushedUrlRef.current && nowFull !== pushedUrlRef.current) {
-          pushedUrlRef.current = null;
+      const handleModalPop: ModalPopListener = (nowFull, parsed) => {
+        if (!pushedUrlRef.current) return false;
+        if (nowFull === pushedUrlRef.current) {
+          return true;
+        }
+        if (onNavigateRef.current?.(nowFull, parsed)) {
+          pushedUrlRef.current = nowFull;
+          return true;
+        }
+        pushedUrlRef.current = null;
+        if (!parsed.modal) {
           const base = getCurrentBasePath();
           document.title = getPageTitleForPath(base);
-          onCloseRef.current?.();
         }
+        onCloseRef.current?.();
+        return false;
       };
 
-      window.addEventListener('popstate', handlePopState);
+      modalPopListeners.add(handleModalPop);
       return () => {
-        window.removeEventListener('popstate', handlePopState);
+        modalPopListeners.delete(handleModalPop);
       };
     } else if (!isOpen && pushedUrlRef.current) {
       const prevPushed = pushedUrlRef.current;
       pushedUrlRef.current = null;
-      const nowFull = window.location.pathname + window.location.search;
-      // Only restore base URL if user hasn't already transitioned to another modal URL
-      if (nowFull === prevPushed) {
-        const base = getCurrentBasePath();
-        window.history.replaceState({ sahoBasePath: base }, '', base);
-        document.title = getPageTitleForPath(base);
-      }
+      scheduleBaseUrlRestoreIfUnchanged(prevPushed);
     }
   }, [isOpen, modalUrl, modalTitle]);
 
@@ -419,12 +511,7 @@ export function useSyncModalUrl(
       if (typeof window === 'undefined' || !pushedUrlRef.current) return;
       const prevPushed = pushedUrlRef.current;
       pushedUrlRef.current = null;
-      const nowFull = window.location.pathname + window.location.search;
-      if (nowFull === prevPushed) {
-        const base = getCurrentBasePath();
-        window.history.replaceState({ sahoBasePath: base }, '', base);
-        document.title = getPageTitleForPath(base);
-      }
+      scheduleBaseUrlRestoreIfUnchanged(prevPushed);
     };
   }, []);
 }

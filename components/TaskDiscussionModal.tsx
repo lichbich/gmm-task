@@ -550,18 +550,21 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
                         : 'bg-white dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200'
                     }`}
                   >
-                    <div className="break-words [overflow-wrap:anywhere] min-w-0">{renderFormattedMessage(line, users)}</div>
-                    <div className="flex items-center justify-end pt-1 border-t border-slate-100 dark:border-slate-700/60">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="font-semibold text-[11px] px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300">
+                        Ghi chú ban đầu
+                      </span>
                       <button
                         type="button"
                         onClick={() => handleStartReply('Ghi chú ban đầu', line, idx)}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 transition cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/80 transition cursor-pointer"
                         title="Trả lời ghi chú này"
                       >
                         <Reply className="w-3 h-3" />
                         <span>Trả lời</span>
                       </button>
                     </div>
+                    <div className="pl-0.5 pt-0.5 break-words [overflow-wrap:anywhere] min-w-0">{renderFormattedMessage(line, users)}</div>
                   </div>
                 );
               })

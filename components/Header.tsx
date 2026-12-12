@@ -27,6 +27,7 @@ import {
   Clock,
   RotateCcw,
   X,
+  Megaphone,
 } from 'lucide-react';
 import { AppNotification } from '../types/notification';
 import {
@@ -50,6 +51,7 @@ interface HeaderProps {
   onChangeAwardsSubTab?: (sub: 'LEADERBOARD' | 'BONUS_MINUS') => void;
   onSelectTask?: (taskId: string, notification?: AppNotification) => void;
   onCreateTask?: () => void;
+  onOpenWhatsNew?: () => void;
   onOpenMobileMenu?: () => void;
   isProfileModalOpenExternal?: boolean;
   setIsProfileModalOpenExternal?: (open: boolean) => void;
@@ -89,6 +91,7 @@ export const Header: React.FC<HeaderProps> = ({
   onChangeAwardsSubTab,
   onSelectTask,
   onCreateTask,
+  onOpenWhatsNew,
   onOpenMobileMenu,
   isProfileModalOpenExternal,
   setIsProfileModalOpenExternal,
@@ -368,6 +371,18 @@ export const Header: React.FC<HeaderProps> = ({
                       <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncingTestDb ? 'animate-spin text-[#1890FF]' : ''}`} />
                       <span className="hidden sm:inline">{isSyncingTestDb ? 'Đang sync...' : 'Sync Data'}</span>
                     </button>
+
+                    {onOpenWhatsNew && (
+                      <button
+                        type="button"
+                        onClick={onOpenWhatsNew}
+                        title="Xem thử modal What's New của phiên bản mới (chỉ hiển thị trên môi trường Test/Local)"
+                        className="inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8px] bg-white dark:bg-slate-900 hover:bg-[#E6F7FF] dark:hover:bg-sky-950/60 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF] text-[11px] font-semibold text-[#1D202A] dark:text-slate-200 hover:text-[#1890FF] transition active:scale-95 cursor-pointer whitespace-nowrap"
+                      >
+                        <Megaphone className="w-3.5 h-3.5 text-[#1890FF] shrink-0" />
+                        <span className="hidden sm:inline">What&apos;s New</span>
+                      </button>
+                    )}
 
                     {/* Local-only Time Simulator Control */}
                     <div ref={timeSimRef} className="relative">

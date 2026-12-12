@@ -11,6 +11,7 @@ import { UserAvatar } from './common/UserAvatar';
 import { DatePicker } from './common/DatePicker';
 import { FormattedTaskTitle } from './common/FormattedTaskTitle';
 import { calculateTaskAccumulatedEffort } from '../lib/taskEffortHelper';
+import { formatUntaggedNoteLines } from '../lib/notesHelper';
 
 interface WeeklyReportModalProps {
   task: Task | null;
@@ -158,7 +159,8 @@ export const WeeklyReportModal: React.FC<WeeklyReportModalProps> = ({
 
   if (!task) return null;
 
-  const isMyTaskToReport = canReportTask(task);
+  const isParentContainer = Boolean(task && (task.isParentTask || tasks.some((t) => t.subtaskParentId === task.id)));
+  const isMyTaskToReport = !isParentContainer && canReportTask(task);
   const assigneeUser = users.find(
     (u) => u.account.toLowerCase() === (task.assigneeAccount || '').toLowerCase()
   );
@@ -270,7 +272,8 @@ export const WeeklyReportModal: React.FC<WeeklyReportModalProps> = ({
         type: 'warning',
         onConfirm: () => {
           const finalStatus: TaskStatus = isSundayOrLate ? 'Done' : 'To do';
-          submitTaskReport(task.id, 0, 0, finalStatus, notes, {
+          const formattedNotes = formatUntaggedNoteLines(notes, task.notes, authSession);
+          submitTaskReport(task.id, 0, 0, finalStatus, formattedNotes, {
             startDate: undefined,
             endDate: undefined,
           }, reportingAccount);
@@ -304,7 +307,8 @@ export const WeeklyReportModal: React.FC<WeeklyReportModalProps> = ({
         type: 'warning',
         onConfirm: () => {
           const finalStatus: TaskStatus = isSundayOrLate ? 'Done' : 'In Progress';
-          submitTaskReport(task.id, 0, completionPercentage, finalStatus, notes, {
+          const formattedNotes = formatUntaggedNoteLines(notes, task.notes, authSession);
+          submitTaskReport(task.id, 0, completionPercentage, finalStatus, formattedNotes, {
             startDate: startDate.trim() || undefined,
             endDate: endDate.trim() || undefined,
           }, reportingAccount);
@@ -324,7 +328,8 @@ export const WeeklyReportModal: React.FC<WeeklyReportModalProps> = ({
         ? 'In Progress'
         : 'To do';
 
-    submitTaskReport(task.id, finalEffort, completionPercentage, finalStatus, notes, {
+    const formattedNotes = formatUntaggedNoteLines(notes, task.notes, authSession);
+    submitTaskReport(task.id, finalEffort, completionPercentage, finalStatus, formattedNotes, {
       startDate: startDate.trim() || undefined,
       endDate: endDate.trim() || undefined,
     }, reportingAccount);
@@ -383,7 +388,17 @@ export const WeeklyReportModal: React.FC<WeeklyReportModalProps> = ({
     >
       <form id="weekly-report-modal-form" onSubmit={handleSave} className="space-y-4">
             {/* Status Banners */}
-            {completionPercentage === 100 ? (
+            {isParentContainer ? (
+              <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-200">
+                <Info className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold block text-amber-900 dark:text-amber-100">
+                    MAIN TASK KHÔNG BÁO CÁO TRỰC TIẾP
+                  </span>
+                  Main task chỉ chứa các Subtask con, không cho phép báo cáo hoặc cập nhật Effort / Tiến độ trực tiếp. Vui lòng mở từng Subtask con để báo cáo.
+                </div>
+              </div>
+            ) : completionPercentage === 100 ? (
               <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start gap-2.5 text-xs text-emerald-700">
                 <CheckCircle className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
                 <div>

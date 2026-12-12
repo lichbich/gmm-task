@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useApp } from '../context/AppContext';
-import { useSyncModalUrl, getTaskRouteIdentifier } from '../lib/sahoUrl';
+import { useSyncModalUrl, getTaskRouteIdentifier, findTaskByRouteIdentifier } from '../lib/sahoUrl';
 import { Task, Specialization, TaskStatus, TaskActivityLog, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, isSpecializationMatchingRole, getEffectiveTaskStatus } from '../types/task';
-import { X, Save, Plus, Edit2, ShieldAlert, MessageSquare, FileText, CheckSquare, Image as ImageIcon, Loader2, AlertTriangle, Sparkles, Calendar, Users, UserPlus, Trash2, CornerDownRight, GitFork, Layers, ChevronDown, ChevronRight, ChevronUp, Check, Copy, Link2, User, Flag, FolderOpen, History, Activity, Clock, UserCheck, CheckCircle2 } from 'lucide-react';
+import { X, Save, Plus, Edit2, ShieldAlert, MessageSquare, FileText, CheckSquare, Image as ImageIcon, Loader2, AlertTriangle, Sparkles, Calendar, Users, UserPlus, Trash2, CornerDownRight, GitFork, Layers, ChevronDown, ChevronRight, ChevronUp, Check, Copy, Link2, User, Flag, FolderOpen, FolderPlus, History, Activity, Clock, UserCheck, CheckCircle2 } from 'lucide-react';
 import { Modal } from './common/Modal';
 import { sahoToast } from './common/SahoToast';
 import { Dropdown, DropdownOption } from './common/Dropdown';
@@ -20,8 +20,12 @@ import { ensureTaskTitlePrefix, getRoleTaskPrefix } from '../lib/taskPrefixHelpe
 import { isSubtask, isParentTask, getSubtasksOfParent, calculateParentMetrics } from '../lib/subtaskHelper';
 import { generateNextTaskCode, getRolePrefix, parseTaskCode } from '../lib/taskCodeHelper';
 import { LinkExistingTasksModal } from './common/LinkExistingTasksModal';
+import { AddToGroupModal } from './common/AddToGroupModal';
+import { DraftSubtaskModal, DraftSubtaskItem } from './common/DraftSubtaskModal';
+import { PickExistingTasksModal } from './common/PickExistingTasksModal';
 import { WeeklyReportModal } from './WeeklyReportModal';
 import { getTaskChainActivityLogs } from '../lib/taskEffortHelper';
+import { formatUntaggedNoteLines } from '../lib/notesHelper';
 
 const formatDateTime = (isoOrStr: string) => {
   if (!isoOrStr) return '';
@@ -43,7 +47,7 @@ const getActionBadge = (actionType: string) => {
   switch (actionType) {
     case 'CREATE':
       return {
-        icon: <Sparkles className="w-3.5 h-3.5 text-indigo-500" />,
+        icon: <Plus className="w-3.5 h-3.5 text-indigo-500" />,
         label: 'Khởi tạo',
         badgeClass: 'bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border-indigo-200/80 dark:border-indigo-800/80',
       };
@@ -101,7 +105,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   onSelectTaskToEdit,
   onOpenReport,
 }) => {
-  const { addTask, updateTask, deleteTask, milestones, users, currentUser, confirmDialog, roles, selectedWeek, selectedYear, simulatedTime, isUserAllowedAI, tasks, weeklyArchives, canReportTask, canDeleteTask } = useApp();
+  const { addTask, createGroupWithSubtasks, updateTask, deleteTask, milestones, users, currentUser, confirmDialog, roles, selectedWeek, selectedYear, simulatedTime, isUserAllowedAI, tasks, weeklyArchives, canReportTask, canDeleteTask } = useApp();
 
   // AI features enabled based on permission config (Default: Admin, LichDT, QuynhNV, NhiHT)
   const canUseAI = isUserAllowedAI(currentUser, 'assistant');
@@ -178,18 +182,42 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [subtaskParentId, setSubtaskParentId] = useState<string>('');
   const [subtaskParentTitle, setSubtaskParentTitle] = useState<string>('');
   const [subtaskReviewerAccount, setSubtaskReviewerAccount] = useState<string>('');
-  const [isManualOverride, setIsManualOverride] = useState<boolean>(false);
   const [isLinkExistingModalOpen, setIsLinkExistingModalOpen] = useState<boolean>(false);
+  const [isAddToGroupOpen, setIsAddToGroupOpen] = useState<boolean>(false);
+  // Kiểu 1: Segmented toggle khi tạo mới (`Task` | `Main task`)
+  const [createAsGroup, setCreateAsGroup] = useState<boolean>(false);
+  // Mandatory subtasks when creating a new Main task (existing standalone tasks + full detailed new subtasks)
+  const [draftSubtasks, setDraftSubtasks] = useState<DraftSubtaskItem[]>([]);
+  const [selectedExistingSubtaskIds, setSelectedExistingSubtaskIds] = useState<string[]>([]);
+  const [isDraftSubtaskModalOpen, setIsDraftSubtaskModalOpen] = useState<boolean>(false);
+  const [editingDraftSubtask, setEditingDraftSubtask] = useState<DraftSubtaskItem | null>(null);
+  const [isPickExistingModalOpen, setIsPickExistingModalOpen] = useState<boolean>(false);
 
-  // Subtasks list for current task (if parent)
+  // Subtasks list for current task (if Main task)
   const existingSubtasks = task ? tasks.filter((t) => t.subtaskParentId === task.id) : [];
   const hasSubtasks = existingSubtasks.length > 0;
-  const parentMetrics = hasSubtasks && task ? calculateParentMetrics(task, existingSubtasks) : null;
+  const isGroupMode = Boolean(task ? (task.isParentTask || hasSubtasks) : createAsGroup);
+  const parentMetrics = isGroupMode && task ? calculateParentMetrics(task, existingSubtasks) : null;
+
+  const selectedExistingSubtasks = useMemo(
+    () =>
+      selectedExistingSubtaskIds
+        .map((id) => tasks.find((t) => t.id === id))
+        .filter((t): t is Task => Boolean(t)),
+    [selectedExistingSubtaskIds, tasks]
+  );
+  const totalPendingMainSubtasks = draftSubtasks.length + selectedExistingSubtasks.length;
+  const pendingMainTotalEst = useMemo(() => {
+    const sumDraft = draftSubtasks.reduce((acc, s) => acc + (Number(s.estimatedEffort) || 0), 0);
+    const sumExisting = selectedExistingSubtasks.reduce((acc, s) => acc + (Number(s.estimatedEffort) || 0), 0);
+    return Math.round((sumDraft + sumExisting) * 100) / 100;
+  }, [draftSubtasks, selectedExistingSubtasks]);
 
   // Internal fallback for WeeklyReportModal
   const [isInternalReportOpen, setIsInternalReportOpen] = useState<boolean>(false);
 
   const handleOpenReport = () => {
+    if (isGroupMode) return;
     if (onOpenReport && task) {
       onClose();
       onOpenReport(task);
@@ -198,17 +226,17 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     }
   };
 
-  const effectiveDisplayPct = (parentMetrics && !task?.isManualOverride)
+  const effectiveDisplayPct = parentMetrics
     ? parentMetrics.completionPercentage
     : (task?.completionPercentage ?? 0);
 
-  const effectiveDisplayStatus = (parentMetrics && !task?.isManualOverride)
+  const effectiveDisplayStatus = parentMetrics
     ? parentMetrics.status
     : task
     ? getEffectiveTaskStatus(task)
     : 'To do';
 
-  const canReportThisTask = Boolean(task && canReportTask(task, currentUser));
+  const canReportThisTask = Boolean(task && !isGroupMode && canReportTask(task, currentUser));
 
   // Helper to extract creation timestamp of a task
   const getTaskCreatedTime = (t: Task): number => {
@@ -231,8 +259,13 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     return idx >= 0 ? idx : 0;
   };
 
-  // Potential parent tasks candidate list (only suggest tasks matching current task's role)
+  // Candidate Main tasks only (regular tasks cannot be selected as parent)
   const potentialParentTasks = useMemo(() => {
+    const parentIdSet = new Set<string>();
+    tasks.forEach((item) => {
+      if (item.subtaskParentId) parentIdSet.add(item.subtaskParentId);
+    });
+
     return tasks
       .filter((t) => {
         // Exclude itself
@@ -242,10 +275,13 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         // Exclude any task that is already a subtask
         if (t.isSubtask || (t.subtaskParentId && t.subtaskParentId.trim() !== '')) return false;
 
-        // Keep already selected parent task even if roles differ
+        // Keep already selected parent even if roles differ
         if (subtaskParentId && t.id === subtaskParentId) return true;
 
-        // Only suggest candidate parent tasks matching current task's role
+        // Strictly ONLY Main tasks can contain subtasks
+        if (!t.isParentTask && !parentIdSet.has(t.id)) return false;
+
+        // Only suggest Main tasks matching current task's role
         if (role && !isSpecializationMatchingRole(t.role, role)) return false;
 
         return true;
@@ -277,8 +313,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     const list: DropdownOption[] = [
       {
         value: '',
-        label: '-- Task độc lập (Không thuộc task nào) --',
-        subLabel: 'Task này đứng riêng, không phụ thuộc task cha',
+        label: '-- Không thuộc Main task --',
+        subLabel: 'Task đứng độc lập',
       },
     ];
 
@@ -750,37 +786,52 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     isOpen,
     taskModalUrl,
     onClose,
-    task ? `Sửa Task ${task.code || task.title}` : 'Tạo Task Mới'
+    task ? `Sửa Task ${task.code || task.title}` : 'Tạo Task Mới',
+    (_fullUrl, parsed) => {
+      if (parsed.modal?.kind === 'task-edit' && parsed.modal.id && onSelectTaskToEdit) {
+        const found = findTaskByRouteIdentifier(parsed.modal.id, tasks, weeklyArchives);
+        if (found) {
+          onSelectTaskToEdit(found);
+          return true;
+        }
+      }
+      return false;
+    }
   );
 
   useEffect(() => {
     if (!isOpen) return;
 
     if (task) {
+      setCreateAsGroup(Boolean(task.isParentTask));
+      setDraftSubtasks([]);
+      setSelectedExistingSubtaskIds([]);
+      setIsDraftSubtaskModalOpen(false);
+      setEditingDraftSubtask(null);
+      setIsPickExistingModalOpen(false);
       const isSub = Boolean(task.isSubtask || (task.subtaskParentId && task.subtaskParentId.trim() !== ''));
       setIsSubtaskMode(isSub);
       setSubtaskParentId(task.subtaskParentId || '');
       setSubtaskParentTitle(task.subtaskParentTitle || '');
       setSubtaskReviewerAccount(task.subtaskReviewerAccount || '');
-      setIsManualOverride(Boolean(task.isManualOverride));
 
       const subtasksList = tasks.filter((t) => t.subtaskParentId === task.id);
       const metrics = subtasksList.length > 0 ? calculateParentMetrics(task, subtasksList) : null;
 
-      const initialStatus = (metrics && !task.isManualOverride) ? metrics.status : (task.status || 'To do');
-      const initialPct = (metrics && !task.isManualOverride)
+      const initialStatus = metrics ? metrics.status : (task.status || 'To do');
+      const initialPct = metrics
         ? metrics.completionPercentage
         : task.completionPercentage !== undefined
         ? task.completionPercentage
         : task.status === 'Done'
         ? 100
         : 0;
-      const initialEst = (metrics && !task.isManualOverride)
+      const initialEst = metrics
         ? metrics.totalEstimatedEffort
         : task.estimatedEffort !== undefined
         ? task.estimatedEffort
         : 2;
-      const initialEffort = (metrics && !task.isManualOverride)
+      const initialEffort = metrics
         ? metrics.totalActualEffort
         : task.actualEffort !== undefined
         ? task.actualEffort
@@ -832,7 +883,12 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           setRole(defaultRole);
         }
       }
-      setIsManualOverride(false);
+      setCreateAsGroup(false);
+      setDraftSubtasks([]);
+      setSelectedExistingSubtaskIds([]);
+      setIsDraftSubtaskModalOpen(false);
+      setEditingDraftSubtask(null);
+      setIsPickExistingModalOpen(false);
       setTitle('');
       setDescription('');
       setEstimatedEffort(2);
@@ -888,13 +944,30 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     return u.specializations && u.specializations.includes(role);
   });
 
-  // Candidate supporters: all active users excluding current assignee
-  const eligibleSupporters = users.filter((u) => {
-    const isLocked = u.disabled || u.status === 'disabled';
-    if (isLocked) return false;
-    if (assigneeAccount && u.account.toLowerCase() === assigneeAccount.toLowerCase()) return false;
-    return true;
-  });
+  // Candidate supporters: all active users excluding current assignee, prioritizing members in the same role first
+  const eligibleSupporters = useMemo(() => {
+    const targetRoleLower = (role || '').trim().toLowerCase();
+    return users
+      .filter((u) => {
+        const isLocked = u.disabled || u.status === 'disabled';
+        if (isLocked) return false;
+        if (assigneeAccount && u.account.toLowerCase() === assigneeAccount.toLowerCase()) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const aSameRole = (a.specializations || []).some(
+          (s) => s.trim().toLowerCase() === targetRoleLower
+        );
+        const bSameRole = (b.specializations || []).some(
+          (s) => s.trim().toLowerCase() === targetRoleLower
+        );
+        if (aSameRole !== bSameRole) return aSameRole ? -1 : 1;
+        const aIsAdmin = a.account.toLowerCase() === 'admin';
+        const bIsAdmin = b.account.toLowerCase() === 'admin';
+        if (aIsAdmin !== bIsAdmin) return aIsAdmin ? 1 : -1;
+        return (a.account || '').localeCompare(b.account || '');
+      });
+  }, [users, assigneeAccount, role]);
 
   const generateWeekOptions = (currentWeek: number) => {
     const opts = [];
@@ -959,22 +1032,21 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         title: finalTitle,
         description,
         role,
-        estimatedEffort: parsedEffort,
+        ...(!isGroupMode ? { estimatedEffort: parsedEffort, status: finalStatus } : {}),
         assigneeAccount,
         supporterAccounts: cleanSupporters.length > 0 ? cleanSupporters : undefined,
         milestoneId,
-        status: finalStatus,
         priority,
         startDate: startDate.trim() || undefined,
         endDate: endDate.trim() || undefined,
-        notes,
-        isParentTask: hasSubtasks || task.isParentTask,
-        isSubtask: isSubtaskMode,
-        subtaskParentId: isSubtaskMode ? subtaskParentId : undefined,
-        subtaskParentTitle: isSubtaskMode ? subtaskParentTitle : undefined,
-        subtaskReviewerAccount: isSubtaskMode ? subtaskReviewerAccount : undefined,
-        isManualOverride: hasSubtasks ? isManualOverride : undefined,
-        ...(isAdminOrPM
+        notes: formatUntaggedNoteLines(notes, task.notes, currentUser),
+        isParentTask: isGroupMode,
+        isSubtask: isGroupMode ? false : isSubtaskMode,
+        subtaskParentId: isGroupMode ? undefined : (isSubtaskMode ? subtaskParentId : undefined),
+        subtaskParentTitle: isGroupMode ? undefined : (isSubtaskMode ? subtaskParentTitle : undefined),
+        subtaskReviewerAccount: isGroupMode ? undefined : (isSubtaskMode ? subtaskReviewerAccount : undefined),
+        isManualOverride: undefined,
+        ...(isAdminOrPM && !isGroupMode
           ? {
               actualEffort: safeActualEffort,
               completionPercentage: finalCompletionPercentage,
@@ -995,6 +1067,41 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         weekNumber: weekNumber,
         requestedWeekNumber: undefined,
       });
+    } else if (createAsGroup) {
+      createGroupWithSubtasks(
+        {
+          title: finalTitle,
+          description,
+          role,
+          estimatedEffort: 0,
+          actualEffort: 0,
+          status: 'To do',
+          priority,
+          assigneeAccount,
+          supporterAccounts: cleanSupporters.length > 0 ? cleanSupporters : undefined,
+          milestoneId,
+          completionPercentage: 0,
+          weekNumber: weekNumber,
+          year: selectedYear,
+          startDate: startDate.trim() || undefined,
+          endDate: endDate.trim() || undefined,
+          notes: formatUntaggedNoteLines(notes, undefined, currentUser),
+          isParentTask: true,
+        },
+        draftSubtasks.map((s) => ({
+          title: s.title,
+          description: s.description,
+          notes: s.notes,
+          assigneeAccount: s.assigneeAccount,
+          supporterAccounts: s.supporterAccounts,
+          estimatedEffort: s.estimatedEffort,
+          priority: s.priority,
+          weekNumber: s.weekNumber,
+          startDate: s.startDate,
+          endDate: s.endDate,
+        })),
+        selectedExistingSubtaskIds
+      );
     } else {
       addTask({
         title: finalTitle,
@@ -1012,7 +1119,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         year: selectedYear,
         startDate: startDate.trim() || undefined,
         endDate: endDate.trim() || undefined,
-        notes,
+        notes: formatUntaggedNoteLines(notes, undefined, currentUser),
         isSubtask: isSubtaskMode,
         subtaskParentId: isSubtaskMode ? subtaskParentId : undefined,
         subtaskParentTitle: isSubtaskMode ? subtaskParentTitle : undefined,
@@ -1196,6 +1303,20 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         ? actualEffort
         : parseFloat(String(actualEffort).replace(',', '.')) || 0;
 
+    // Main task không có effort/tiến độ riêng nên bỏ qua kiểm tra trần 24h
+    if (isGroupMode) {
+      if (!task && totalPendingMainSubtasks === 0) {
+        sahoToast.error('Main task cần có ít nhất 1 subtask (Thêm subtask hoặc Tạo subtask mới).');
+        return;
+      }
+      executeSave(
+        parentMetrics?.totalActualEffort ?? 0,
+        parentMetrics?.completionPercentage ?? 0,
+        parentMetrics?.status ?? 'To do'
+      );
+      return;
+    }
+
     if (parsedEffort > 24) {
       alert('Số giờ ước tính (Est) không được vượt quá 24h!');
       return;
@@ -1290,10 +1411,14 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         <div className="flex items-center gap-2 flex-wrap">
           <span className="truncate">
             {task
-              ? 'Chỉnh Sửa & Phân Công Task'
+              ? isGroupMode
+                ? 'Chỉnh Sửa Main task'
+                : 'Chỉnh Sửa & Phân Công Task'
+              : createAsGroup
+              ? 'Tạo Main task Mới'
               : milestoneId
               ? 'Break Task Mới từ Milestone'
-              : 'Tạo Task Tự Do Mới'}
+              : 'Tạo Task Mới'}
           </span>
           {task?.code && previewCode === task.code ? (
             <button
@@ -1382,13 +1507,61 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             onClose={() => setLightboxUrl(null)}
           />
 
-          {/* Link Existing Tasks Modal */}
-          {task && (
+          {/* Link Existing Tasks Modal (Only for Main tasks) */}
+          {task && isGroupMode && (
             <LinkExistingTasksModal
               parentTask={task}
               isOpen={isLinkExistingModalOpen}
               onClose={() => setIsLinkExistingModalOpen(false)}
             />
+          )}
+
+          {/* Add to Group Modal (For standalone regular tasks) */}
+          {task && !isGroupMode && (
+            <AddToGroupModal
+              task={task}
+              isOpen={isAddToGroupOpen}
+              onClose={() => setIsAddToGroupOpen(false)}
+              onSuccess={() => onClose()}
+            />
+          )}
+
+          {/* Create / Edit Full Detailed Subtask while authoring a NEW Main task */}
+          {!task && createAsGroup && (
+            <>
+              <DraftSubtaskModal
+                isOpen={isDraftSubtaskModalOpen}
+                onClose={() => {
+                  setIsDraftSubtaskModalOpen(false);
+                  setEditingDraftSubtask(null);
+                }}
+                onSave={(item) => {
+                  setDraftSubtasks((prev) => {
+                    const exists = prev.some((s) => s.id === item.id);
+                    if (exists) {
+                      return prev.map((s) => (s.id === item.id ? item : s));
+                    }
+                    return [...prev, item];
+                  });
+                }}
+                role={role}
+                parentTitle={title.trim() || undefined}
+                defaultAssignee={assigneeAccount}
+                defaultWeek={weekNumber}
+                defaultPriority={priority}
+                defaultStartDate={startDate}
+                defaultEndDate={endDate}
+                editingItem={editingDraftSubtask}
+              />
+
+              <PickExistingTasksModal
+                isOpen={isPickExistingModalOpen}
+                onClose={() => setIsPickExistingModalOpen(false)}
+                role={role}
+                selectedIds={selectedExistingSubtaskIds}
+                onConfirm={(ids) => setSelectedExistingSubtaskIds(ids)}
+              />
+            </>
           )}
 
           {/* Internal Fallback Weekly Report Modal */}
@@ -1462,6 +1635,49 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   </div>
                 )}
 
+                {/* Kiểu 1: Figma-style Segmented Toggle (`Task` | `Main task`) when creating new */}
+                {!task && !initialSubtaskParent && (
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div className="inline-flex p-1 bg-[#F3F4F7] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 rounded-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => setCreateAsGroup(false)}
+                        className={`h-[34px] px-4 rounded-[8px] text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+                          !createAsGroup
+                            ? 'bg-white dark:bg-slate-900 text-[#1890FF] shadow-xs border border-[#E8E9EF]/80 dark:border-slate-700'
+                            : 'text-[#838899] dark:text-slate-400 hover:text-[#1D202A] dark:hover:text-slate-200'
+                        }`}
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>Task</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreateAsGroup(true);
+                          setIsSubtaskMode(false);
+                          setSubtaskParentId('');
+                          setSubtaskParentTitle('');
+                          setSubtaskReviewerAccount('');
+                        }}
+                        className={`h-[34px] px-4 rounded-[8px] text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+                          createAsGroup
+                            ? 'bg-white dark:bg-slate-900 text-[#1890FF] shadow-xs border border-[#E8E9EF]/80 dark:border-slate-700'
+                            : 'text-[#838899] dark:text-slate-400 hover:text-[#1D202A] dark:hover:text-slate-200'
+                        }`}
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>Main task</span>
+                      </button>
+                    </div>
+                    {createAsGroup && (
+                      <span className="text-[11px] text-[#838899] dark:text-slate-400">
+                        Effort và tiến độ sẽ tự động cộng dồn từ các Subtask bên trong.
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {/* Jira-style 2-Column Responsive Layout */}
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start">
                   {/* LEFT COLUMN: Main Content Flow (Task Title, Description & Checklist, Subtasks, Notes) */}
@@ -1469,7 +1685,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     {/* Task Title */}
                     <div className="saho-modal-card border rounded-[12px] p-3.5 sm:p-4 space-y-1.5 min-w-0">
                       <label className="text-xs font-bold text-slate-800 dark:text-slate-200 block">
-                        Tên Đầu Việc (Task Name): <span className="text-red-500">*</span>
+                        {isGroupMode ? 'Tên Main task:' : 'Tên Đầu Việc:'} <span className="text-red-500">*</span>
                       </label>
                       <TaskTitleInput
                         role={role}
@@ -1527,16 +1743,145 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                       />
                     </div>
 
-                    {/* Subtask Parent Linking Selector (Option 1: When task does not have subtasks) */}
-                    {!hasSubtasks && (
+                    {/* Mandatory Subtasks Section when creating a NEW Main task */}
+                    {!task && createAsGroup && (
+                      <div className="saho-modal-card border rounded-[12px] p-3.5 sm:p-4 space-y-3 min-w-0">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-2">
+                            <FolderOpen className="w-4 h-4 text-[#1890FF] shrink-0" />
+                            <span className="font-bold text-xs text-[#1D202A] dark:text-slate-100">
+                              Danh sách Subtask ({totalPendingMainSubtasks}) <span className="text-red-500">*</span>
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setIsPickExistingModalOpen(true)}
+                              className="h-[30px] px-2.5 bg-[#F8FAFB] hover:bg-[#F3F4F7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#1D202A] dark:text-slate-200 text-xs font-semibold rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#A2A6B4] transition flex items-center gap-1.5 cursor-pointer active:scale-95"
+                            >
+                              <Link2 className="w-3.5 h-3.5 text-[#1890FF]" />
+                              <span>Thêm subtask</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingDraftSubtask(null);
+                                setIsDraftSubtaskModalOpen(true);
+                              }}
+                              className="h-[30px] px-2.5 bg-[rgba(24,144,255,0.10)] hover:bg-[rgba(24,144,255,0.18)] text-[#1890FF] dark:text-[#40A9FF] text-xs font-semibold rounded-[8px] border border-[rgba(24,144,255,0.28)] transition flex items-center gap-1.5 cursor-pointer active:scale-95"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>Tạo subtask mới</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {totalPendingMainSubtasks === 0 ? (
+                          <div className="py-4 px-4 text-center rounded-[10px] border border-dashed border-amber-300/90 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/20">
+                            <p className="text-xs text-amber-900 dark:text-amber-200 font-medium">
+                              Main task cần có ít nhất 1 subtask. Hãy chọn &quot;Thêm subtask&quot; hoặc &quot;Tạo subtask mới&quot; ở phía trên.
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5 max-h-56 overflow-y-auto custom-scrollbar">
+                            {/* Selected existing standalone tasks */}
+                            {selectedExistingSubtasks.map((st) => (
+                              <div
+                                key={`existing-${st.id}`}
+                                className="p-2.5 bg-[#F8FAFB] dark:bg-slate-800/70 border border-[#E8E9EF] dark:border-slate-700 rounded-[10px] flex items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
+                                  <span className="text-[#838899] font-mono text-xs">↳</span>
+                                  {st.code && (
+                                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded font-bold bg-[rgba(24,144,255,0.10)] text-[#1890FF] shrink-0">
+                                      {st.code}
+                                    </span>
+                                  )}
+                                  <span className="font-semibold text-[#1D202A] dark:text-slate-100 truncate">
+                                    {st.title}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0 text-[11px]">
+                                  <span className="font-mono text-[#5A5F72] dark:text-slate-300">
+                                    {st.actualEffort || 0}h / {st.estimatedEffort || 0}h
+                                  </span>
+                                  {st.assigneeAccount && (
+                                    <span className="text-[#49526A] dark:text-slate-300 font-medium">
+                                      @{st.assigneeAccount}
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedExistingSubtaskIds((prev) =>
+                                        prev.filter((id) => id !== st.id)
+                                      )
+                                    }
+                                    className="p-1 text-[#A2A6B4] hover:text-rose-500 transition cursor-pointer"
+                                    title="Bỏ chọn task này"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+
+                            {/* Newly created detailed draft subtasks */}
+                            {draftSubtasks.map((sub) => (
+                              <div
+                                key={sub.id}
+                                onClick={() => {
+                                  setEditingDraftSubtask(sub);
+                                  setIsDraftSubtaskModalOpen(true);
+                                }}
+                                className="p-2.5 bg-white dark:bg-slate-850 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#40A9FF] rounded-[10px] flex items-center justify-between gap-2 text-xs transition cursor-pointer group"
+                              >
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
+                                  <span className="text-[#1890FF] font-mono text-xs">↳</span>
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 shrink-0">
+                                    Mới
+                                  </span>
+                                  <span className="font-semibold text-[#1D202A] dark:text-slate-100 group-hover:text-[#1890FF] truncate">
+                                    {sub.title}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0 text-[11px]">
+                                  <span className="font-mono font-semibold text-[#1890FF]">
+                                    {sub.estimatedEffort}h
+                                  </span>
+                                  <span className="text-[#49526A] dark:text-slate-300 font-medium">
+                                    {sub.assigneeAccount ? `@${sub.assigneeAccount}` : 'Chưa gán'}
+                                  </span>
+                                  <Edit2 className="w-3 h-3 text-[#A2A6B4] group-hover:text-[#1890FF]" />
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setDraftSubtasks((prev) => prev.filter((item) => item.id !== sub.id));
+                                    }}
+                                    className="p-1 text-[#A2A6B4] hover:text-rose-500 transition cursor-pointer"
+                                    title="Xóa subtask này"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Main task Linking Selector (Only for regular tasks, NOT Main tasks) */}
+                    {!isGroupMode && (
                       <div className="p-3.5 sm:p-4 saho-modal-card border rounded-[12px] space-y-2 text-xs min-w-0">
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
                           <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
-                            <span className="text-indigo-600 dark:text-indigo-400 font-mono text-sm font-bold">↳</span>
-                            <span>Thuộc Task lớn nào (Task cha trực thuộc)?</span>
+                            <span className="text-[#1890FF] font-mono text-sm font-bold">↳</span>
+                            <span>Thuộc Main task</span>
                             {role && (
-                              <span className="text-[10px] bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 px-1.5 py-0.5 rounded-md font-semibold border border-indigo-200/60 dark:border-indigo-800">
-                                Chỉ gợi ý team {role}
+                              <span className="text-[10px] bg-[#E6F7FF] text-[#1890FF] dark:bg-sky-950/60 dark:text-sky-300 px-1.5 py-0.5 rounded-[4px] font-semibold">
+                                Team {role}
                               </span>
                             )}
                           </label>
@@ -1558,12 +1903,12 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                             {task && !isSubtaskMode && (
                               <button
                                 type="button"
-                                onClick={() => setIsLinkExistingModalOpen(true)}
-                                className="text-[11px] text-indigo-600 hover:text-indigo-800 dark:text-indigo-400 font-semibold flex items-center gap-1 cursor-pointer bg-indigo-50 dark:bg-indigo-950 px-2 py-0.5 rounded-lg border border-indigo-200 dark:border-indigo-800"
-                                title="Gộp các task lẻ khác vào làm Subtask của task này"
+                                onClick={() => setIsAddToGroupOpen(true)}
+                                className="h-[28px] px-2.5 text-[11px] text-[#1890FF] hover:bg-[#E6F7FF] dark:hover:bg-sky-950/60 font-semibold flex items-center gap-1 cursor-pointer bg-[#F8FAFB] dark:bg-slate-800 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 hover:border-[#91D5FF] transition"
+                                title="Đưa task này vào một Main task có sẵn hoặc tạo Main task mới"
                               >
-                                <Link2 className="w-3 h-3" />
-                                Gộp task khác vào đây
+                                <FolderPlus className="w-3.5 h-3.5" />
+                                <span>Add to Main task</span>
                               </button>
                             )}
                           </div>
@@ -1590,65 +1935,48 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                             }}
                             options={parentDropdownOptions}
                             searchable={true}
-                            placeholder="Chọn hoặc gõ tìm kiếm task cha..."
+                            placeholder="Chọn Main task..."
                             className="w-full"
                             buttonClassName="w-full py-2 px-3 text-xs bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 font-medium rounded-xl text-slate-800 dark:text-slate-200 shadow-2xs hover:border-indigo-400 dark:hover:border-indigo-500 transition-colors"
                           />
                         </div>
 
                         {isSubtaskMode && (
-                          <div className="text-[11px] text-indigo-600 dark:text-indigo-400 flex items-center gap-1.5 pt-0.5 bg-indigo-50/60 dark:bg-indigo-950/40 p-2 rounded-xl border border-indigo-100 dark:border-indigo-900/40">
-                            <span>✓ Sẽ hiển thị lùi đầu dòng dưới:</span>
+                          <div className="text-[11px] text-[#1890FF] dark:text-sky-300 flex items-center gap-1.5 pt-0.5 bg-[#E6F7FF]/60 dark:bg-sky-950/40 p-2 rounded-[8px] border border-[#91D5FF]/60 dark:border-sky-800/50">
+                            <span>✓ Thuộc Main task:</span>
                             <strong className="truncate max-w-xs">{subtaskParentTitle}</strong>
-                            {subtaskReviewerAccount && <span>(Reviewer: @{subtaskReviewerAccount})</span>}
                           </div>
                         )}
                       </div>
                     )}
 
-                    {/* Parent Task Subtasks Management Panel (Option 2: When task is parent / has subtasks) */}
-                    {hasSubtasks && (
+                    {/* Main task Subtasks Management Panel (When editing an existing Main task) */}
+                    {task && isGroupMode && (
                       <div className="p-3.5 sm:p-4 saho-modal-card border rounded-[12px] space-y-3 shadow-2xs min-w-0">
                         <div className="flex items-center justify-between flex-wrap gap-2">
                           <div className="flex items-center gap-2">
-                            <span className="w-7 h-7 rounded-xl bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-bold flex items-center justify-center text-xs shadow-2xs">
-                              🌳
+                            <span className="w-7 h-7 rounded-[8px] bg-[#E6F7FF] dark:bg-sky-950 text-[#1890FF] dark:text-sky-300 font-bold flex items-center justify-center shrink-0">
+                              <FolderOpen className="w-4 h-4" />
                             </span>
                             <div>
                               <span className="font-bold text-slate-800 dark:text-slate-100 text-xs block">
-                                Subtasks trực thuộc ({existingSubtasks.length} đầu việc con)
+                                Main task • {existingSubtasks.length} subtask
                               </span>
-                              <span className="text-[10px] text-slate-500 dark:text-slate-400">
-                                Task cha tổng hợp tiến độ và thời lượng từ các subtask
+                              <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                                Tự động cộng dồn effort và tiến độ từ các subtask
                               </span>
                             </div>
                           </div>
                           <div className="flex items-center gap-2 flex-wrap">
-                            <button
-                              type="button"
-                              onClick={() => setIsManualOverride(!isManualOverride)}
-                              className={`text-[11px] px-2.5 py-1 rounded-xl border font-semibold transition cursor-pointer flex items-center gap-1 ${
-                                isManualOverride
-                                  ? 'bg-amber-50 dark:bg-amber-950 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-700 shadow-2xs'
-                                  : 'bg-emerald-50 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-200 border-emerald-300 dark:border-emerald-700 shadow-2xs'
-                              }`}
-                              title={
-                                isManualOverride
-                                  ? 'Đang bật ghi đè thủ công. Bấm để bật tính toán tự động'
-                                  : 'Đang tự động tính từ Subtask. Bấm để cho phép ghi đè thủ công'
-                              }
-                            >
-                              {isManualOverride ? '✏️ Ghi đè thủ công' : '⚡ Tự động tính từ Subtask'}
-                            </button>
                             {task && (
                               <button
                                 type="button"
                                 onClick={() => setIsLinkExistingModalOpen(true)}
-                                className="text-[11px] px-2.5 py-1 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-semibold transition flex items-center gap-1 shadow-2xs cursor-pointer active:scale-95"
-                                title="Chọn thêm các task có sẵn để gộp vào task này"
+                                className="h-[28px] text-[11px] px-2.5 rounded-[8px] bg-white dark:bg-slate-800 hover:bg-[#F3F4F7] dark:hover:bg-slate-700 text-[#1D202A] dark:text-slate-300 border border-[#E8E9EF] dark:border-slate-700 font-semibold transition flex items-center gap-1 cursor-pointer active:scale-95"
+                                title="Chọn thêm các task lẻ có sẵn để gộp vào Main task này"
                               >
-                                <Link2 className="w-3 h-3 text-indigo-600 dark:text-indigo-400" />
-                                Gộp task có sẵn
+                                <Link2 className="w-3 h-3 text-[#1890FF]" />
+                                Thêm subtask
                               </button>
                             )}
                             {onOpenCreateSubtask && task && (
@@ -1658,17 +1986,17 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                                   onClose();
                                   onOpenCreateSubtask(task);
                                 }}
-                                className="text-[11px] px-2.5 py-1 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold transition flex items-center gap-1 shadow-2xs cursor-pointer active:scale-95"
+                                className="h-[28px] text-[11px] px-2.5 rounded-[8px] bg-[#1890FF] hover:bg-[#40A9FF] text-white font-semibold transition flex items-center gap-1 cursor-pointer active:scale-95"
                               >
                                 <Plus className="w-3 h-3" />
-                                Thêm Subtask
+                                Tạo subtask mới
                               </button>
                             )}
                           </div>
                         </div>
 
                         {/* Summary metrics badge */}
-                        {parentMetrics && !isManualOverride && (
+                        {parentMetrics && (
                           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] bg-white dark:bg-slate-850 p-2.5 rounded-xl border border-slate-200/80 dark:border-slate-700 shadow-2xs">
                             <div>
                               <span className="text-slate-400 dark:text-slate-400 block text-[10px]">Tổng Est:</span>
@@ -1947,15 +2275,26 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                           onChange={(selectedAcc) => {
                             if (selectedAcc) handleToggleSupporter(selectedAcc);
                           }}
+                          searchable
                           options={[
                             { value: '', label: '+ Thêm thành viên Collab...' },
                             ...eligibleSupporters
                               .filter((u) => !supporterAccounts.some((s) => s.toLowerCase() === u.account.toLowerCase()))
-                              .map((u) => ({
-                                value: u.account,
-                                label: `${u.account} - ${u.name}`,
-                                subLabel: `[${(u.specializations || []).join(', ')}]`,
-                              })),
+                              .map((u) => {
+                                const isSameRole = (u.specializations || []).some(
+                                  (s) => s.trim().toLowerCase() === (role || '').trim().toLowerCase()
+                                );
+                                return {
+                                  value: u.account,
+                                  label: `${u.account} - ${u.name}`,
+                                  subLabel: `[${(u.specializations || []).join(', ')}]`,
+                                  badge: isSameRole ? (
+                                    <span className="px-1.5 py-0.5 rounded-[4px] bg-[#E6F7FF] dark:bg-sky-950 text-[#1890FF] dark:text-[#40A9FF] text-[10px] font-bold">
+                                      {role}
+                                    </span>
+                                  ) : undefined,
+                                };
+                              }),
                           ]}
                           className="w-full"
                           buttonClassName="py-1.5 px-3 text-xs bg-slate-50 dark:bg-slate-800 border-slate-200/80 dark:border-slate-700 rounded-xl"
@@ -2048,7 +2387,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                             <label className="text-slate-400 dark:text-slate-400 block text-[11px] font-medium">
                               Ước Tính Giờ:
                             </label>
-                            {canUseAI && (
+                            {!isGroupMode && canUseAI && (
                               <button
                                 type="button"
                                 onClick={handleSuggestEffort}
@@ -2065,23 +2404,34 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                               </button>
                             )}
                           </div>
-                          <div className="relative">
-                            <input
-                              type="number"
-                              step="any"
-                              min="0.1"
-                              max="24"
-                              value={estimatedEffort}
-                              onChange={(e) => {
-                                setEstimatedEffort(e.target.value);
-                                setAiEffortReasoning(null);
-                              }}
-                              placeholder="2.0"
-                              className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-slate-800 dark:text-slate-100 text-xs focus:bg-white dark:focus:bg-slate-900 focus:outline-none focus:border-indigo-500 font-mono font-bold h-[36px]"
-                              required
-                            />
-                            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-mono text-slate-400 font-semibold pointer-events-none">h</span>
-                          </div>
+                          {isGroupMode ? (
+                            <div
+                              className="w-full bg-[#F8FAFB] dark:bg-slate-800/80 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] px-2.5 py-1.5 text-slate-700 dark:text-slate-200 text-xs flex items-center justify-between gap-1 h-[36px]"
+                              title="Tổng giờ ước tính từ các Subtask"
+                            >
+                              <span className="font-mono font-bold text-[#1890FF] dark:text-sky-400">
+                                {task ? (parentMetrics?.totalEstimatedEffort ?? 0) : pendingMainTotalEst}h
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="relative">
+                              <input
+                                type="number"
+                                step="any"
+                                min="0.1"
+                                max="24"
+                                value={estimatedEffort}
+                                onChange={(e) => {
+                                  setEstimatedEffort(e.target.value);
+                                  setAiEffortReasoning(null);
+                                }}
+                                placeholder="2.0"
+                                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-slate-800 dark:text-slate-100 text-xs focus:bg-white dark:focus:bg-slate-900 focus:outline-none focus:border-indigo-500 font-mono font-bold h-[36px]"
+                                required
+                              />
+                              <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-mono text-slate-400 font-semibold pointer-events-none">h</span>
+                            </div>
+                          )}
                         </div>
                       </div>
                       {canUseAI && aiEffortReasoning && (
@@ -2184,7 +2534,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                             </span>
                           </div>
                           <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-1.5">
-                            {canReportThisTask
+                            {isGroupMode
+                              ? 'Effort và tiến độ tự động cộng dồn từ các Subtask.'
+                              : canReportThisTask
                               ? 'Bấm "Cập nhật tiến độ" để nhập % và giờ làm thực tế.'
                               : 'Tiến độ được cập nhật qua báo cáo thực tế bởi người phụ trách.'}
                           </p>
@@ -2220,8 +2572,24 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                         </div>
                       </div>
 
-                      {/* Admin/PM-only Progress & Actual Effort Control Box */}
-                      {isUserAdminOrPM(currentUser) && (
+                      {/* Admin/PM-only Progress & Actual Effort Control Box (hidden for Main tasks) */}
+                      {isUserAdminOrPM(currentUser) && isGroupMode && (
+                        <div className="p-3 bg-[#F8FAFB] dark:bg-slate-800/60 border border-[#E8E9EF] dark:border-slate-700 rounded-[10px] space-y-1 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-[#1D202A] dark:text-slate-200 text-[11px] flex items-center gap-1.5">
+                              <FolderOpen className="w-3.5 h-3.5 text-[#1890FF]" />
+                              <span>Main task</span>
+                            </span>
+                            <span className="font-mono font-bold text-[#1890FF] dark:text-sky-400 text-[11px]">
+                              {task ? (parentMetrics?.totalActualEffort ?? 0) : 0}h / {task ? (parentMetrics?.totalEstimatedEffort ?? 0) : pendingMainTotalEst}h
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#838899] dark:text-slate-400 leading-relaxed">
+                            Effort, tiến độ và trạng thái tự động tính từ các Subtask bên trong.
+                          </p>
+                        </div>
+                      )}
+                      {isUserAdminOrPM(currentUser) && !isGroupMode && (
                         <div className="p-3 sm:p-3.5 bg-purple-50/70 dark:bg-purple-950/40 border border-purple-200/90 dark:border-purple-800/80 rounded-xl space-y-2.5 shadow-2xs animate-in fade-in duration-150">
                           <div className="flex items-center justify-between flex-wrap gap-1.5">
                             <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-300 dark:bg-purple-900/60 dark:text-purple-200 dark:border-purple-700">
@@ -2382,7 +2750,13 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   </button>
                   <button
                     type="submit"
-                    className="flex items-center gap-2 h-[36px] px-5 bg-[#1890FF] hover:bg-[#40A9FF] text-white text-xs font-medium rounded-[8px] shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition active:scale-95 cursor-pointer"
+                    disabled={!task && createAsGroup && totalPendingMainSubtasks === 0}
+                    title={
+                      !task && createAsGroup && totalPendingMainSubtasks === 0
+                        ? 'Vui lòng thêm ít nhất 1 subtask hoặc tạo subtask mới trước khi lưu Main task'
+                        : undefined
+                    }
+                    className="flex items-center gap-2 h-[36px] px-5 bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-medium rounded-[8px] shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition active:scale-95 cursor-pointer"
                   >
                     <Save className="w-4 h-4" />
                     {task

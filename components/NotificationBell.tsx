@@ -11,7 +11,6 @@ import {
   ClipboardList,
   MessageSquare,
   CheckCircle2,
-  Sparkles,
   Smartphone,
   Check,
   ChevronRight,
@@ -161,7 +160,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
       default:
         return (
           <div className="w-8 h-8 rounded-[8px] bg-[#F3F4F7] dark:bg-slate-800 flex items-center justify-center text-[#838899] dark:text-slate-400 shrink-0">
-            <Sparkles className="w-4 h-4" />
+            <Bell className="w-4 h-4" />
           </div>
         );
     }

@@ -2,7 +2,7 @@
 
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
-import { parseSahoRoute, useSyncModalUrl } from '../lib/sahoUrl';
+import { parseSahoRoute, useSyncModalUrl, subscribeSahoRoutePopState } from '../lib/sahoUrl';
 import {
   UserRole,
   Specialization,
@@ -38,7 +38,6 @@ import {
   Copy,
   Check,
   FileSpreadsheet,
-  Sparkles,
   CheckCircle2,
   Zap,
   Info,
@@ -372,14 +371,11 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
   useEffect(() => {
     if (typeof window === 'undefined' || activeSubTabProp !== undefined) return;
-    const handlePop = () => {
-      const parsed = parseSahoRoute(window.location.pathname, window.location.search);
+    return subscribeSahoRoutePopState(({ parsed }) => {
       if (parsed.section === 'users' && parsed.userSubTab && !parsed.modal) {
         setInternalSubTab(isAdmin ? parsed.userSubTab : 'USERS');
       }
-    };
-    window.addEventListener('popstate', handlePop);
-    return () => window.removeEventListener('popstate', handlePop);
+    });
   }, [isAdmin, activeSubTabProp]);
 
   // SORT STATE FOR USER TABLE
@@ -576,6 +572,28 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       }
     }
   }, [users, isAdmin, setSelectedUserForDetail]);
+
+  useEffect(() => {
+    return subscribeSahoRoutePopState(({ parsed, handledInPlace }) => {
+      if (handledInPlace || !parsed.modal) return;
+      if (parsed.modal.kind === 'user-create') {
+        if (isAdmin) {
+          setActiveSubTab('USERS');
+          setIsUserFormOpen(true);
+        }
+      } else if (
+        (parsed.modal.kind === 'user-detail' || parsed.modal.kind === 'user-edit') &&
+        parsed.modal.id
+      ) {
+        const targetAcc = decodeURIComponent(parsed.modal.id).trim().toLowerCase();
+        const found = users.find((u) => u.account.toLowerCase() === targetAcc || u.id === parsed.modal?.id);
+        if (found) {
+          setUserDetailEditMode(parsed.modal.kind === 'user-edit' && isAdmin);
+          setSelectedUserForDetail(found);
+        }
+      }
+    });
+  }, [users, isAdmin, setActiveSubTab]);
 
   // QUICK SHEET PASTE STATE
   const [sheetColumns, setSheetColumns] = useState<SheetColumnItem[]>(() => {
@@ -3565,7 +3583,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                     className="h-[38px] px-4 bg-[#1890FF] hover:bg-[#40A9FF] active:bg-[#096DD9] text-white rounded-[8px] text-xs font-medium transition flex items-center justify-center gap-1.5 active:scale-95 shadow-sm shadow-[#1890FF]/20 shrink-0 cursor-pointer"
                     title="Đọc dữ liệu vừa copy trong Clipboard"
                   >
-                    <Sparkles className="w-3.5 h-3.5" />
+                    <Copy className="w-3.5 h-3.5" />
                     <span>Dán Từ Clipboard</span>
                   </button>
                 </div>
@@ -3650,7 +3668,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                     {pasteFeedback.type === 'update' ? (
                       <CheckCircle2 className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                     ) : pasteFeedback.type === 'create' ? (
-                      <Sparkles className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                     ) : (
                       <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
                     )}
@@ -4303,6 +4321,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       <TaskDetailModal
         task={selectedGhostTaskForDetail}
         isOpen={!!selectedGhostTaskForDetail}
+        onSelectTask={(t) => setSelectedGhostTaskForDetail(t)}
         onClose={() => setSelectedGhostTaskForDetail(null)}
       />
 

@@ -183,6 +183,10 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({ onOpenTaskModal }) => 
   }, [currentWeekTasks]);
 
   const canMoveTask = (t: Task) => {
+    // Main tasks derive status strictly from their subtasks
+    if (t.isParentTask || tasks.some((st) => st.subtaskParentId === t.id)) {
+      return false;
+    }
     if (
       currentUser?.role === 'Leader' ||
       currentUser?.role === 'Advisor' ||
@@ -198,6 +202,18 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({ onOpenTaskModal }) => 
   const handleStatusChange = (taskId: string, newStatus: TaskStatus) => {
     const currentTask = tasks.find((t) => t.id === taskId);
     if (!currentTask || currentTask.status === newStatus) return;
+
+    if (currentTask.isParentTask || tasks.some((st) => st.subtaskParentId === taskId)) {
+      confirmDialog({
+        title: 'Main task tự động tổng hợp',
+        message: 'Main task không cập nhật trạng thái thủ công. Vui lòng cập nhật trên từng Subtask.',
+        confirmText: 'Đã hiểu',
+        type: 'info',
+        cancelText: 'Đóng',
+        onConfirm: () => {},
+      });
+      return;
+    }
 
     const isAssignee = Boolean(currentTask.assigneeAccount && currentTask.assigneeAccount.toLowerCase() === currentUser?.account.toLowerCase());
     const isSupporter = Boolean(currentTask.supporterAccounts && currentTask.supporterAccounts.some((s) => s.toLowerCase() === currentUser?.account.toLowerCase()));
@@ -702,7 +718,11 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({ onOpenTaskModal }) => 
         task={viewingDetailTask}
         isOpen={!!viewingDetailTask}
         onClose={() => setViewingDetailTask(null)}
-        onOpenReport={(t) => setReportingTask(t)}
+        onSelectTask={(t) => setViewingDetailTask(t)}
+        onOpenReport={(t) => {
+          setViewingDetailTask(null);
+          setReportingTask(t);
+        }}
         onEditTask={(t) => {
           setViewingDetailTask(null);
           onOpenTaskModal?.(

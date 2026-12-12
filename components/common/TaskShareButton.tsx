@@ -6,7 +6,7 @@ import { Task } from '../../types/task';
 import { useApp } from '../../context/AppContext';
 import { getEffectiveTaskCode } from '../../lib/taskCodeHelper';
 import { getTaskShareUrl, getTaskMRTemplateText, copyTextToClipboard } from '../../lib/taskLinkHelper';
-import { Link2, GitPullRequest, Check, Copy, Share2, Sparkles } from 'lucide-react';
+import { Link2, GitPullRequest, Check, Copy, Share2 } from 'lucide-react';
 import { sahoToast } from './SahoToast';
 
 interface TaskShareButtonProps {
@@ -208,7 +208,7 @@ export const TaskShareButton: React.FC<TaskShareButtonProps> = ({
       >
         <div className="px-2 py-1.5 border-b border-[#E8E9EF] dark:border-slate-800 flex items-center justify-between mb-1.5">
           <span className="text-xs font-bold text-[#1D202A] dark:text-slate-200 flex items-center gap-1.5">
-            <Sparkles className="w-3.5 h-3.5 text-[#1890FF]" />
+            <Share2 className="w-3.5 h-3.5 text-[#1890FF]" />
             Chia Sẻ Link Task
           </span>
           <span className="text-[10px] text-[#A2A6B4] font-mono">

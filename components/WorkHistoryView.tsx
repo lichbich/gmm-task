@@ -1070,12 +1070,11 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                                               <FormattedTaskTitle title={t.title} />
                                             </span>
 
-                                            {archivedParentIdsWithSubtasks.has(t.id) && (
+                                            {(archivedParentIdsWithSubtasks.has(t.id) || t.isParentTask) && (
                                               <span
-                                                className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 font-semibold text-[9.5px] shrink-0"
-                                                title="Task cha tự động tổng hợp từ các subtask con (không cộng trùng vào tổng Effort)"
+                                                className="inline-flex items-center px-1.5 py-0.5 rounded bg-[rgba(24,144,255,0.10)] dark:bg-sky-950/80 text-[#1890FF] dark:text-sky-300 font-semibold text-[9.5px] shrink-0"
                                               >
-                                                Task cha (gộp subtask)
+                                                Main task
                                               </span>
                                             )}
 
@@ -1126,80 +1125,88 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                                       </td>
 
                                       <td className="py-3 px-3 text-center font-mono">
-                                        <div className="flex flex-col items-center">
-                                          <span className="font-bold text-indigo-600 dark:text-indigo-400">
-                                            {effectiveEffort}h
-                                          </span>
-                                          {accEffort.hasMultiWeekHistory && (
-                                            <span
-                                              className="inline-block mt-0.5 px-1.5 py-0.2 rounded text-[9px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 dark:bg-indigo-950 dark:text-indigo-300 dark:border-indigo-800 cursor-default"
-                                              title={`Tổng Effort qua ${accEffort.chainTaskCount} tuần: ${accEffort.totalEffort}h (${accEffort.weeklyBreakdown.map((wb) => `T${wb.weekNumber}: ${wb.effort}h`).join(' + ')})`}
-                                            >
-                                              Tổng: {accEffort.totalEffort}h
+                                        {!(archivedParentIdsWithSubtasks.has(t.id) || t.isParentTask) && (
+                                          <div className="flex flex-col items-center">
+                                            <span className="font-bold text-indigo-600 dark:text-indigo-400">
+                                              {effectiveEffort}h
                                             </span>
-                                          )}
-                                        </div>
+                                            {accEffort.hasMultiWeekHistory && (
+                                              <span
+                                                className="inline-block mt-0.5 px-1.5 py-0.2 rounded text-[9px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 dark:bg-indigo-950 dark:text-indigo-300 dark:border-indigo-800 cursor-default"
+                                                title={`Tổng Effort qua ${accEffort.chainTaskCount} tuần: ${accEffort.totalEffort}h (${accEffort.weeklyBreakdown.map((wb) => `T${wb.weekNumber}: ${wb.effort}h`).join(' + ')})`}
+                                              >
+                                                Tổng: {accEffort.totalEffort}h
+                                              </span>
+                                            )}
+                                          </div>
+                                        )}
                                       </td>
 
                                       <td className="py-3 px-3 text-center">
-                                        <span
-                                          className={`inline-block whitespace-nowrap px-2.5 py-1 rounded-full text-[10px] font-extrabold border ${
-                                            t.status === 'Done'
-                                              ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-                                              : t.status === 'In Progress'
-                                              ? 'bg-blue-50 text-blue-700 border-blue-300'
-                                              : 'bg-slate-100 text-slate-700 border-slate-300'
-                                          }`}
-                                        >
-                                          {t.status}
-                                        </span>
+                                        {!(archivedParentIdsWithSubtasks.has(t.id) || t.isParentTask) && (
+                                          <span
+                                            className={`inline-block whitespace-nowrap px-2.5 py-1 rounded-full text-[10px] font-extrabold border ${
+                                              t.status === 'Done'
+                                                ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                                                : t.status === 'In Progress'
+                                                ? 'bg-blue-50 text-blue-700 border-blue-300'
+                                                : 'bg-slate-100 text-slate-700 border-slate-300'
+                                            }`}
+                                          >
+                                            {t.status}
+                                          </span>
+                                        )}
                                       </td>
 
                                       <td className="py-3 px-3">
-                                        <div className="flex flex-col gap-1">
-                                          <div className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-200">
-                                            <UserAvatar
-                                              user={assigneeUser}
-                                              account={currentAcc}
-                                              size="xs"
-                                              shape="circle"
-                                            />
-                                            <span className={`truncate ${currentAcc ? getUserRoleColorClass(assigneeUser?.role) : 'text-slate-400 italic'}`}>
-                                              {currentAcc || 'Chưa phân công'}
-                                            </span>
-                                          </div>
-                                          {t.supporterAccounts && t.supporterAccounts.length > 0 && (
-                                            <div className="pt-0.5">
-                                              <TaskSupportersBadge
-                                                supporterAccounts={t.supporterAccounts}
-                                                users={users}
-                                                primaryAssignee={t.assigneeAccount}
-                                                currentViewingAccount={acc}
+                                        {!(archivedParentIdsWithSubtasks.has(t.id) || t.isParentTask) && (
+                                          <div className="flex flex-col gap-1">
+                                            <div className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-200">
+                                              <UserAvatar
+                                                user={assigneeUser}
+                                                account={currentAcc}
                                                 size="xs"
+                                                shape="circle"
+                                              />
+                                              <span className={`truncate ${currentAcc ? getUserRoleColorClass(assigneeUser?.role) : 'text-slate-400 italic'}`}>
+                                                {currentAcc || 'Chưa phân công'}
+                                              </span>
+                                            </div>
+                                            {t.supporterAccounts && t.supporterAccounts.length > 0 && (
+                                              <div className="pt-0.5">
+                                                <TaskSupportersBadge
+                                                  supporterAccounts={t.supporterAccounts}
+                                                  users={users}
+                                                  primaryAssignee={t.assigneeAccount}
+                                                  currentViewingAccount={acc}
+                                                  size="xs"
+                                                />
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                      </td>
+
+                                      <td className="py-3 px-3">
+                                        {!(archivedParentIdsWithSubtasks.has(t.id) || t.isParentTask) && (
+                                          <div className="space-y-1">
+                                            <div className="flex justify-between text-[10px] text-slate-500 font-bold">
+                                              <span>{t.completionPercentage}%</span>
+                                            </div>
+                                            <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+                                              <div
+                                                className={`h-full transition-all duration-300 ${
+                                                  t.completionPercentage === 100
+                                                    ? 'bg-emerald-500'
+                                                    : t.completionPercentage > 0
+                                                    ? 'bg-indigo-500'
+                                                    : 'bg-slate-300'
+                                                }`}
+                                                style={{ width: `${t.completionPercentage}%` }}
                                               />
                                             </div>
-                                          )}
-                                        </div>
-                                      </td>
-
-                                      <td className="py-3 px-3">
-                                        <div className="space-y-1">
-                                          <div className="flex justify-between text-[10px] text-slate-500 font-bold">
-                                            <span>{t.completionPercentage}%</span>
                                           </div>
-                                          <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
-                                            <div
-                                              className={`h-full transition-all duration-300 ${
-                                                t.completionPercentage === 100
-                                                  ? 'bg-emerald-500'
-                                                  : t.completionPercentage > 0
-                                                  ? 'bg-indigo-500'
-                                                  : 'bg-slate-300'
-                                              }`}
-                                              style={{ width: `${t.completionPercentage}%` }}
-                                            />
-                                          </div>
-                                        </div>
+                                        )}
                                       </td>
 
                                       <td className="py-3 px-3 text-center">
@@ -1559,6 +1566,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
           task={viewingDetailTask}
           isOpen={!!viewingDetailTask}
           onClose={() => setViewingDetailTask(null)}
+          onSelectTask={(t) => setViewingDetailTask(t)}
           initialViewedWeek={activeArchive?.weekNumber}
           initialViewedYear={activeArchive?.year || 2026}
           onEditTask={(t) => {

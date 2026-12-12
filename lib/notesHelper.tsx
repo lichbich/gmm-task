@@ -116,6 +116,48 @@ export function formatNewNoteLine(
   return `[${senderTag} - ${timeStr}]: ${content.trim()}`;
 }
 
+/**
+ * Ensures any newly typed / untagged note line entered via plain textareas
+ * (TaskModal create/edit, WeeklyReportModal, etc.) is automatically stamped
+ * with `[Tên (Role) - HH:mm DD/MM]: ...` while leaving already-tagged lines
+ * and untouched legacy lines from `prevNotes` intact.
+ */
+export function formatUntaggedNoteLines(
+  rawNotes: string,
+  prevNotes: string | undefined,
+  currentUser: { name?: string; account?: string; specializations?: string[]; role?: string } | null | undefined
+): string {
+  const trimmedAll = (rawNotes || '').trim();
+  if (!trimmedAll) return '';
+  if (trimmedAll === (prevNotes || '').trim()) {
+    return rawNotes;
+  }
+
+  const prevUntaggedLines = new Set<string>(
+    (prevNotes || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !parseNoteLine(l, currentUser).isTagged)
+  );
+
+  const lines = rawNotes
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  return lines
+    .map((line) => {
+      if (parseNoteLine(line, currentUser).isTagged) {
+        return line;
+      }
+      if (prevUntaggedLines.has(line)) {
+        return line;
+      }
+      return formatNewNoteLine(line, currentUser);
+    })
+    .join('\n');
+}
+
 export function formatEditedNoteLine(
   originalLine: string,
   newContent: string,

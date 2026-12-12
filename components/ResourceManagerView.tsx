@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
-import { useSyncModalUrl, parseSahoRoute } from '../lib/sahoUrl';
+import { useSyncModalUrl, parseSahoRoute, subscribeSahoRoutePopState } from '../lib/sahoUrl';
 import { ProjectResource, ResourceLevel, isUserAdminOrPM } from '../types/task';
 import {
   FolderGit2,
@@ -294,6 +294,18 @@ export const ResourceManagerView: React.FC = () => {
       const found = resources.find((r) => r.id === parsed.modal?.id);
       if (found && canManage) handleOpenEditModal(found);
     }
+  }, [resources, canManage]);
+
+  React.useEffect(() => {
+    return subscribeSahoRoutePopState(({ parsed, handledInPlace }) => {
+      if (handledInPlace || !parsed.modal) return;
+      if (parsed.modal.kind === 'resource-create') {
+        if (canManage) handleOpenAddModal();
+      } else if (parsed.modal.kind === 'resource-edit' && parsed.modal.id) {
+        const found = resources.find((r) => r.id === parsed.modal?.id);
+        if (found && canManage) handleOpenEditModal(found);
+      }
+    });
   }, [resources, canManage]);
 
   const handleDelete = (res: ProjectResource) => {

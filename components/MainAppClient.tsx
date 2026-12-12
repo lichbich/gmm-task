@@ -17,11 +17,17 @@ import { UserManagementView } from './UserManagementView';
 import { ResourceManagerView } from './ResourceManagerView';
 import { TaskModal } from './TaskModal';
 import { TaskDetailModal } from './TaskDetailModal';
+import { TaskDiscussionModal } from './TaskDiscussionModal';
 import { WeeklyReportModal } from './WeeklyReportModal';
 import { LoginModal } from './LoginModal';
 import { QuickResourceFloatingButton } from './QuickResourceFloatingButton';
 import { ScrollToTopButton } from './ScrollToTopButton';
 import { AutoUpdateBanner } from './AutoUpdateBanner';
+import {
+  WhatsNewModal,
+  hasSeenCurrentWhatsNew,
+  markCurrentWhatsNewSeen,
+} from './WhatsNewModal';
 import { AIAssistantDrawer } from './AIAssistantDrawer';
 import { NewFeatureTourBanner } from './common/NewFeatureTourBanner';
 import { Task } from '../types/task';
@@ -33,6 +39,7 @@ import {
   replacePageUrl,
   setCurrentBasePath,
   findTaskByRouteIdentifier,
+  subscribeSahoRoutePopState,
 } from '../lib/sahoUrl';
 
 const VALID_TASK_TABS = ['schedule', 'milestones', 'tickets', 'kanban', 'awards', 'history', 'trash', 'nextweek'];
@@ -139,8 +146,10 @@ function MainApp() {
 
   const [selectedTaskForEdit, setSelectedTaskForEdit] = useState<Task | null>(null);
   const [selectedTaskForDetail, setSelectedTaskForDetail] = useState<Task | null>(null);
+  const [discussingTask, setDiscussingTask] = useState<Task | null>(null);
   const [selectedTicketIdForView, setSelectedTicketIdForView] = useState<string | null>(null);
   const [reportingTask, setReportingTask] = useState<Task | null>(null);
+  const [isWhatsNewOpen, setIsWhatsNewOpen] = useState<boolean>(false);
   const [isTaskModalOpen, setIsTaskModalOpen] = useState<boolean>(false);
   const [taskModalDefaultWeek, setTaskModalDefaultWeek] = useState<number | undefined>(undefined);
   const [taskModalDefaultAssignee, setTaskModalDefaultAssignee] = useState<string | undefined>(undefined);
@@ -150,6 +159,36 @@ function MainApp() {
   const deepLinkConsumedRef = React.useRef<boolean>(false);
   const wasAuthenticatedRef = React.useRef<boolean>(Boolean(authSession));
   const postLoginRedirectRef = React.useRef<string | null>(null);
+  const tasksRef = React.useRef(tasks);
+  const weeklyArchivesRef = React.useRef(weeklyArchives);
+
+  useEffect(() => {
+    tasksRef.current = tasks;
+  }, [tasks]);
+
+  useEffect(() => {
+    weeklyArchivesRef.current = weeklyArchives;
+  }, [weeklyArchives]);
+
+  // Show What's New modal ONCE per app version on first visit after login
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !authSession ||
+      !workspaceRevealed ||
+      loginOverlayActive ||
+      isAuthHandoffInProgress
+    ) {
+      return;
+    }
+    if (hasSeenCurrentWhatsNew()) return;
+
+    const timer = setTimeout(() => {
+      markCurrentWhatsNewSeen();
+      setIsWhatsNewOpen(true);
+    }, 550);
+    return () => clearTimeout(timer);
+  }, [authSession, workspaceRevealed, loginOverlayActive, isAuthHandoffInProgress]);
 
   const handleOpenTaskModal = (
     task?: Task,
@@ -172,6 +211,7 @@ function MainApp() {
   useEffect(() => {
     const handleCloseAll = () => {
       setSelectedTaskForDetail(null);
+      setDiscussingTask(null);
       setIsTaskModalOpen(false);
       setSelectedTicketIdForView(null);
       setReportingTask(null);
@@ -450,9 +490,7 @@ function MainApp() {
       setCurrentBasePath(defaultPath, getPageTitleForPath(defaultPath));
     }
 
-    const handlePopState = () => {
-      const parsed = parseSahoRoute(window.location.pathname, window.location.search);
-      if (parsed.modal) return;
+    const unsubscribePop = subscribeSahoRoutePopState(({ parsed, handledInPlace, fullUrl, pathname }) => {
       if (parsed.isRoot || parsed.isLogin) {
         const fallback = getPagePath('tasks', 'schedule');
         setActiveMainSection('tasks');
@@ -460,6 +498,7 @@ function MainApp() {
         replacePageUrl(fallback, getPageTitleForPath(fallback));
         return;
       }
+
       if (parsed.section && VALID_MAIN_SECTIONS.includes(parsed.section)) {
         setActiveMainSection(parsed.section);
       }
@@ -472,12 +511,62 @@ function MainApp() {
       if (parsed.taskTab === 'awards') {
         setActiveAwardsSubTab(parsed.awardsSubTab === 'BONUS_MINUS' ? 'BONUS_MINUS' : 'LEADERBOARD');
       }
-      const nextPath = window.location.pathname + window.location.search;
-      setCurrentBasePath(nextPath, getPageTitleForPath(window.location.pathname));
-    };
 
-    window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
+      if (!parsed.modal) {
+        setCurrentBasePath(fullUrl, getPageTitleForPath(pathname));
+        return;
+      }
+
+      if (handledInPlace) return;
+
+      const m = parsed.modal;
+      if (m.kind === 'profile') {
+        setIsProfileModalOpen(true);
+        return;
+      }
+
+      if (m.kind === 'request-detail' && m.id) {
+        setSelectedTicketIdForView(m.id);
+        return;
+      }
+
+      if (m.kind === 'task-create') {
+        const parent = m.parentId
+          ? findTaskByRouteIdentifier(m.parentId, tasksRef.current, weeklyArchivesRef.current)
+          : undefined;
+        handleOpenTaskModal(
+          undefined,
+          m.week && !Number.isNaN(m.week) ? m.week : undefined,
+          m.assignee,
+          m.role,
+          parent,
+          m.milestoneId
+        );
+        return;
+      }
+
+      if (
+        (m.kind === 'task-detail' ||
+          m.kind === 'task-edit' ||
+          m.kind === 'task-update' ||
+          m.kind === 'task-discuss') &&
+        m.id
+      ) {
+        const target = findTaskByRouteIdentifier(m.id, tasksRef.current, weeklyArchivesRef.current);
+        if (!target) return;
+        if (m.kind === 'task-edit') {
+          handleOpenTaskModal(target);
+        } else if (m.kind === 'task-update') {
+          setReportingTask(target);
+        } else if (m.kind === 'task-discuss') {
+          setDiscussingTask(target);
+        } else {
+          setSelectedTaskForDetail(target);
+        }
+      }
+    });
+
+    return unsubscribePop;
   }, [authSession]);
 
   // Deep-link initial consumption for /task/* and /profile routes
@@ -528,6 +617,8 @@ function MainApp() {
         handleOpenTaskModal(target);
       } else if (m.kind === 'task-update') {
         setReportingTask(target);
+      } else if (m.kind === 'task-discuss') {
+        setDiscussingTask(target);
       } else {
         setSelectedTaskForDetail(target);
       }
@@ -611,6 +702,7 @@ function MainApp() {
               onChangeAwardsSubTab={handleSetAwardsSubTab}
               onSelectTask={handleSelectTaskFromNotification}
               onCreateTask={() => handleOpenTaskModal()}
+              onOpenWhatsNew={() => setIsWhatsNewOpen(true)}
               onOpenMobileMenu={() => setMobileSidebarOpen(true)}
               isProfileModalOpenExternal={isProfileModalOpen}
               setIsProfileModalOpenExternal={setIsProfileModalOpen}
@@ -742,11 +834,27 @@ function MainApp() {
             }}
           />
 
-          {/* Task Detail Modal (from notifications / details) */}
+          {/* Task Discussion Modal (from deep-link / popstate) */}
+          <TaskDiscussionModal
+            task={discussingTask}
+            isOpen={!!discussingTask}
+            onClose={() => setDiscussingTask(null)}
+            onOpenFullDetail={(t) => {
+              setDiscussingTask(null);
+              setSelectedTaskForDetail(t);
+            }}
+          />
+
+          {/* Task Detail Modal (from notifications / details / popstate) */}
           <TaskDetailModal
             task={selectedTaskForDetail}
             isOpen={!!selectedTaskForDetail}
             onClose={() => setSelectedTaskForDetail(null)}
+            onSelectTask={(t) => setSelectedTaskForDetail(t)}
+            onOpenCreateSubtask={(parent) => {
+              setSelectedTaskForDetail(null);
+              handleOpenTaskModal(undefined, parent.weekNumber, undefined, parent.role, parent);
+            }}
             onOpenReport={(t) => {
               setSelectedTaskForDetail(null);
               setReportingTask(t);
@@ -766,6 +874,15 @@ function MainApp() {
             task={reportingTask}
             isOpen={!!reportingTask}
             onClose={() => setReportingTask(null)}
+          />
+
+          {/* What's New Release Highlights Modal (auto-opens once per version) */}
+          <WhatsNewModal
+            isOpen={isWhatsNewOpen}
+            onClose={() => {
+              markCurrentWhatsNewSeen();
+              setIsWhatsNewOpen(false);
+            }}
           />
         </div>
       )}

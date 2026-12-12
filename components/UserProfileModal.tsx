@@ -14,7 +14,6 @@ import {
   LogOut,
   Briefcase,
   Layers,
-  Sparkles,
   ShieldCheck,
   Shield,
   Clock,
@@ -283,7 +282,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
           badge: 'bg-amber-100 text-amber-700 border-amber-300',
           gradient: 'from-amber-500 to-orange-600',
           glow: 'shadow-amber-500/25',
-          icon: <Sparkles className="w-3.5 h-3.5 text-amber-600" />,
+          icon: <Award className="w-3.5 h-3.5 text-amber-600" />,
         };
       case 'Advisor':
         return {
@@ -383,9 +382,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
           </div>
 
           <div className="flex items-center gap-2 text-[11px] text-slate-400 font-mono">
-            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-200/60 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-sans font-medium text-[10px]">
-              <Sparkles className="w-3 h-3 text-[#1890FF]" />
-              v{appVersion || '3.0.4'}
+            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-200/60 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono font-medium text-[10px]">
+              v{appVersion || '3.2.0'}
             </span>
 
             <button

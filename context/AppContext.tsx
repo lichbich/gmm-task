@@ -26,7 +26,7 @@ import {
   playNotificationChime,
   showLocalBrowserNotification,
 } from '../lib/notificationService';
-import { extractMentions, extractDiscussionParticipants, parseNoteLine } from '../lib/notesHelper';
+import { extractMentions, extractDiscussionParticipants, parseNoteLine, formatNewNoteLine } from '../lib/notesHelper';
 import { AIPermissionsConfig, DEFAULT_AI_ALLOWED_ACCOUNTS, isAIFeatureEnabled } from '../lib/geminiService';
 import { SystemPermissionsMatrix, getDefaultPermissionsMatrix, checkUserSystemPermission } from '../lib/permissionsHelper';
 import { ensureTaskTitlePrefix } from '../lib/taskPrefixHelper';
@@ -255,7 +255,43 @@ interface AppContextType {
   deleteMilestone: (id: string) => void;
   
   tasks: Task[];
-  addTask: (task: Omit<Task, 'id' | 'orderInMilestone'>) => void;
+  addTask: (task: Omit<Task, 'id' | 'orderInMilestone'>) => Task;
+  createGroupWithSubtasks: (
+    groupData: Omit<Task, 'id' | 'orderInMilestone'>,
+    initialSubtasks?: Array<{
+      title: string;
+      description?: string;
+      notes?: string;
+      assigneeAccount?: string;
+      supporterAccounts?: string[];
+      estimatedEffort?: number;
+      priority?: 'High' | 'Medium' | 'Low';
+      weekNumber?: number;
+      startDate?: string;
+      endDate?: string;
+    }>,
+    existingTaskIdsToLink?: string[]
+  ) => Task;
+  wrapTaskIntoNewGroup: (
+    taskId: string,
+    groupTitle: string,
+    groupDetails?: Partial<
+      Pick<
+        Task,
+        | 'description'
+        | 'notes'
+        | 'milestoneId'
+        | 'assigneeAccount'
+        | 'supporterAccounts'
+        | 'role'
+        | 'priority'
+        | 'weekNumber'
+        | 'startDate'
+        | 'endDate'
+      >
+    >
+  ) => Task | null;
+  dismissGroupLegacyEffort: (groupId: string) => void;
   duplicateTask: (id: string) => Task | undefined;
   updateTask: (id: string, updates: Partial<Task>, options?: { skipLog?: boolean }) => void;
   deleteTask: (id: string) => void;
@@ -532,11 +568,15 @@ export const syncParentTaskMetricsInList = (
 ): { updatedList: Task[]; parentTaskUpdated: Task | null } => {
   if (!parentId || !parentId.trim()) return { updatedList: taskList, parentTaskUpdated: null };
   const parent = taskList.find((t) => t.id === parentId);
-  if (!parent || parent.isManualOverride) {
+  if (!parent) {
     return { updatedList: taskList, parentTaskUpdated: null };
   }
 
   const subtasks = taskList.filter((t) => t.subtaskParentId === parentId);
+  if (subtasks.length === 0 && !parent.isParentTask) {
+    return { updatedList: taskList, parentTaskUpdated: null };
+  }
+
   const metrics = calculateParentMetrics(parent, subtasks);
 
   const normW = parent.weekNumber
@@ -546,9 +586,24 @@ export const syncParentTaskMetricsInList = (
     normW && findWeeklyHistoryEntry(parent, normW, parent.year || 2026)
   );
 
+  // Detect any legacy own effort that existed directly on this task before it became a Main task
+  const rawActual = Number(parent.actualEffort) || 0;
+  const rawMemberSum =
+    parent.memberEfforts && typeof parent.memberEfforts === 'object'
+      ? Math.round(
+          Object.values(parent.memberEfforts).reduce((s, v) => s + (Number(v) || 0), 0) * 100
+        ) / 100
+      : 0;
+  const prevLegacy = Number(parent.legacyParentEffort) || 0;
+  const candidateLegacy = Math.max(prevLegacy, rawActual, rawMemberSum);
+  const nextLegacyParentEffort =
+    !parent.legacyEffortResolved && candidateLegacy > metrics.totalActualEffort
+      ? Math.round(candidateLegacy * 100) / 100
+      : undefined;
+
   const todayStr = getTodayDateOnlyString(simulatedTime);
-  let nextStartDate = parent.startDate;
-  let nextEndDate = parent.endDate;
+  let nextStartDate = metrics.earliestStartDate || parent.startDate;
+  let nextEndDate = metrics.latestEndDate || parent.endDate;
   if (metrics.status === 'In Progress' && !nextStartDate) {
     nextStartDate = todayStr;
   } else if (metrics.status === 'Done') {
@@ -558,11 +613,19 @@ export const syncParentTaskMetricsInList = (
 
   const updatedParent: Task = {
     ...parent,
-    isParentTask: subtasks.length > 0,
+    isParentTask: true,
+    isManualOverride: undefined,
     completionPercentage: metrics.completionPercentage,
     status: metrics.status,
     estimatedEffort: metrics.totalEstimatedEffort,
     actualEffort: isCurrentWeekLocked ? parent.actualEffort : metrics.totalActualEffort,
+    memberEfforts:
+      isCurrentWeekLocked
+        ? parent.memberEfforts
+        : Object.keys(metrics.memberEfforts).length > 0
+        ? metrics.memberEfforts
+        : undefined,
+    legacyParentEffort: nextLegacyParentEffort,
     startDate: nextStartDate,
     endDate: nextEndDate,
     weeklyHistory: parent.weeklyHistory,
@@ -1168,15 +1231,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
             const todayStr = getTodayDateOnlyString(simulatedTime);
             const reconciledTasks = consolidatedTasks.map((t) => {
-              const subtasks = subtasksByParent.get(t.id);
-              if (!subtasks || subtasks.length === 0) return t;
-              const metrics = calculateParentMetrics(t, subtasks);
+              const subtasks = subtasksByParent.get(t.id) || [];
+              const isGroupTask = Boolean(t.isParentTask) || subtasks.length > 0;
+              if (!isGroupTask) return t;
+              const metrics = calculateParentMetrics({ ...t, isParentTask: true }, subtasks);
               const normW = t.weekNumber ? normalizeWeekNumberForYear(t.weekNumber, t.year || 2026) : 0;
               const isCurrentWeekLocked = Boolean(
                 normW && findWeeklyHistoryEntry(t, normW, t.year || 2026)
               );
-              let nextStartDate = t.startDate;
-              let nextEndDate = t.endDate;
+
+              // Detect legacy own effort recorded directly on this task prior to becoming a Main task
+              const rawActual = Number(t.actualEffort) || 0;
+              const rawMemberSum =
+                t.memberEfforts && typeof t.memberEfforts === 'object'
+                  ? Math.round(
+                      Object.values(t.memberEfforts).reduce((s, v) => s + (Number(v) || 0), 0) * 100
+                    ) / 100
+                  : 0;
+              const prevLegacy = Number(t.legacyParentEffort) || 0;
+              const candidateLegacy = Math.max(prevLegacy, rawActual, rawMemberSum);
+              const legacyParentEffort =
+                !t.legacyEffortResolved && candidateLegacy > metrics.totalActualEffort
+                  ? Math.round(candidateLegacy * 100) / 100
+                  : undefined;
+
+              let nextStartDate = metrics.earliestStartDate || t.startDate;
+              let nextEndDate = metrics.latestEndDate || t.endDate;
               if (metrics.status === 'In Progress' && !nextStartDate) nextStartDate = todayStr;
               else if (metrics.status === 'Done') {
                 if (!nextStartDate) nextStartDate = todayStr;
@@ -1185,10 +1265,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               return {
                 ...t,
                 isParentTask: true,
+                isManualOverride: undefined,
                 completionPercentage: metrics.completionPercentage,
                 status: metrics.status,
                 estimatedEffort: metrics.totalEstimatedEffort,
                 actualEffort: isCurrentWeekLocked ? t.actualEffort : metrics.totalActualEffort,
+                memberEfforts: isCurrentWeekLocked
+                  ? t.memberEfforts
+                  : Object.keys(metrics.memberEfforts).length > 0
+                  ? metrics.memberEfforts
+                  : undefined,
+                legacyParentEffort,
                 startDate: nextStartDate,
                 endDate: nextEndDate,
                 weeklyHistory: t.weeklyHistory,
@@ -1746,8 +1833,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // REPORT PERMISSION: ASSIGNEE OR SUPPORTERS CAN REPORT THIS TASK!
+  // Main tasks (`isParentTask` or tasks with subtasks) act strictly as folders and CANNOT be reported directly.
   const canReportTask = (task: Task, user: User | null = authSession): boolean => {
-    if (!user) return false;
+    if (!user || !task) return false;
+    if (task.isParentTask || tasks.some((t) => t.subtaskParentId === task.id)) return false;
     const isAssignee = Boolean(task.assigneeAccount && task.assigneeAccount.toLowerCase() === user.account.toLowerCase());
     const isSupporter = Boolean(task.supporterAccounts && task.supporterAccounts.some((s) => s.toLowerCase() === user.account.toLowerCase()));
     return isAssignee || isSupporter;
@@ -2471,13 +2560,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Task Management
-  const addTask = (taskData: Omit<Task, 'id' | 'orderInMilestone'>) => {
+  const addTask = (taskData: Omit<Task, 'id' | 'orderInMilestone'>): Task => {
     const milestoneTasks = tasks.filter((t) => t.milestoneId === taskData.milestoneId);
     const nowIso = new Date().toISOString();
     const authorName = authSession?.name || 'Admin';
     const authorAccount = authSession?.account || 'Admin';
     const authorRole = authSession?.role || 'Admin';
     const creatorDisplay = `${authorName} (@${authorAccount})`;
+    const isCreatingGroup = Boolean(taskData.isParentTask);
 
     const assignedCode = taskData.code || generateNextTaskCode({
       milestoneId: taskData.milestoneId,
@@ -2496,17 +2586,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       authorAccount,
       authorRole,
       actionType: 'CREATE',
-      summary: `Khởi tạo công việc mới [${assignedCode}]`,
+      summary: isCreatingGroup
+        ? `Khởi tạo Main task mới [${assignedCode}]`
+        : `Khởi tạo công việc mới [${assignedCode}]`,
     };
 
-    const pct = taskData.completionPercentage || 0;
-    let initialStatus: TaskStatus = taskData.status || 'To do';
-    if (pct > 0 && pct < 100 && initialStatus === 'To do') {
-      initialStatus = 'In Progress';
-    } else if (pct >= 100) {
-      initialStatus = 'Done';
-    } else if (pct === 0 && initialStatus === 'Done') {
-      initialStatus = 'To do';
+    const pct = isCreatingGroup ? 0 : (taskData.completionPercentage || 0);
+    let initialStatus: TaskStatus = isCreatingGroup ? 'To do' : (taskData.status || 'To do');
+    if (!isCreatingGroup) {
+      if (pct > 0 && pct < 100 && initialStatus === 'To do') {
+        initialStatus = 'In Progress';
+      } else if (pct >= 100) {
+        initialStatus = 'Done';
+      } else if (pct === 0 && initialStatus === 'Done') {
+        initialStatus = 'To do';
+      }
     }
 
     const safeTitle = ensureTaskTitlePrefix(taskData.title, taskData.role, roles);
@@ -2515,11 +2609,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...taskData,
       code: assignedCode,
       title: safeTitle,
-      id: `tsk-${Date.now()}`,
+      id: `tsk-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`,
       orderInMilestone: milestoneTasks.length + 1,
       status: initialStatus,
-      estimatedEffort: Math.min(24, Math.max(0, taskData.estimatedEffort !== undefined ? Number(taskData.estimatedEffort) || 0 : 2)),
-      actualEffort: Math.min(24, Math.max(0, Number(taskData.actualEffort) || 0)),
+      estimatedEffort: isCreatingGroup
+        ? 0
+        : Math.min(24, Math.max(0, taskData.estimatedEffort !== undefined ? Number(taskData.estimatedEffort) || 0 : 2)),
+      actualEffort: isCreatingGroup ? 0 : Math.min(24, Math.max(0, Number(taskData.actualEffort) || 0)),
+      memberEfforts: isCreatingGroup ? undefined : taskData.memberEfforts,
       completionPercentage: pct,
       weekNumber: taskData.weekNumber !== undefined ? taskData.weekNumber : (taskData.assigneeAccount ? selectedWeek : undefined),
       year: taskData.year || selectedYear,
@@ -2564,6 +2661,403 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       }
     }
+    return newTask;
+  };
+
+  // Atomic creation of a Main task along with detailed new subtasks and/or linked existing tasks
+  const createGroupWithSubtasks = (
+    groupData: Omit<Task, 'id' | 'orderInMilestone'>,
+    initialSubtasks: Array<{
+      title: string;
+      description?: string;
+      notes?: string;
+      assigneeAccount?: string;
+      supporterAccounts?: string[];
+      estimatedEffort?: number;
+      priority?: 'High' | 'Medium' | 'Low';
+      weekNumber?: number;
+      startDate?: string;
+      endDate?: string;
+    }> = [],
+    existingTaskIdsToLink: string[] = []
+  ): Task => {
+    const milestoneTasks = tasks.filter((t) => t.milestoneId === groupData.milestoneId);
+    const nowIso = new Date().toISOString();
+    const authorName = authSession?.name || 'Admin';
+    const authorAccount = authSession?.account || 'Admin';
+    const authorRole = authSession?.role || 'Admin';
+    const creatorDisplay = `${authorName} (@${authorAccount})`;
+
+    const groupCode = groupData.code || generateNextTaskCode({
+      milestoneId: groupData.milestoneId,
+      role: groupData.role,
+      isSubtask: false,
+      existingTasks: tasks,
+      milestones,
+      roles,
+    });
+
+    const validSubs = initialSubtasks.filter((s) => s.title && s.title.trim());
+    const validExistingIds = Array.from(new Set(existingTaskIdsToLink)).filter((id) => {
+      const target = tasks.find((t) => t.id === id);
+      if (!target) return false;
+      if (target.isParentTask || target.subtaskParentId || target.isSubtask) return false;
+      if (tasks.some((st) => st.subtaskParentId === target.id)) return false;
+      return true;
+    });
+    const totalLinkedCount = validSubs.length + validExistingIds.length;
+
+    const groupId = `tsk-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`;
+    const groupTitle = ensureTaskTitlePrefix(groupData.title, groupData.role, roles);
+    const groupLog: TaskActivityLog = {
+      id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: nowIso,
+      authorName,
+      authorAccount,
+      authorRole,
+      actionType: 'CREATE',
+      summary: `Khởi tạo Main task mới [${groupCode}]${totalLinkedCount > 0 ? ` với ${totalLinkedCount} subtask` : ''}`,
+    };
+
+    const newGroup: Task = {
+      ...groupData,
+      id: groupId,
+      code: groupCode,
+      title: groupTitle,
+      isParentTask: true,
+      isSubtask: false,
+      subtaskParentId: undefined,
+      subtaskParentTitle: undefined,
+      subtaskReviewerAccount: undefined,
+      isManualOverride: undefined,
+      orderInMilestone: milestoneTasks.length + 1,
+      estimatedEffort: 0,
+      actualEffort: 0,
+      memberEfforts: undefined,
+      completionPercentage: 0,
+      status: 'To do',
+      weekNumber: groupData.weekNumber !== undefined ? groupData.weekNumber : (groupData.assigneeAccount ? selectedWeek : undefined),
+      year: groupData.year || selectedYear,
+      createdBy: groupData.createdBy || creatorDisplay,
+      createdAt: groupData.createdAt || nowIso,
+      updatedBy: creatorDisplay,
+      updatedAt: nowIso,
+      priority: groupData.priority || 'Medium',
+      activityLogs: [groupLog],
+    };
+
+    let workingList: Task[] = [...tasks, newGroup];
+    const modifiedTasks: Task[] = [];
+
+    // 1. Link existing standalone tasks into the new Main task (preserving 100% effort & history)
+    validExistingIds.forEach((existingId, idx) => {
+      const src = workingList.find((t) => t.id === existingId);
+      if (!src) return;
+      const nextSubCode = generateNextTaskCode({
+        milestoneId: src.milestoneId || newGroup.milestoneId,
+        role: src.role || newGroup.role,
+        isSubtask: true,
+        subtaskParentId: newGroup.id,
+        existingTasks: workingList.filter((item) => item.id !== src.id),
+        milestones,
+        roles,
+      });
+      const moveLog: TaskActivityLog = {
+        id: `log-${Date.now() + idx + 1}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: nowIso,
+        authorName,
+        authorAccount,
+        authorRole,
+        actionType: 'GENERAL_UPDATE',
+        summary: `Gộp vào Main task [${groupCode}] "${groupTitle}" (Mã mới: ${nextSubCode})`,
+      };
+      const updatedSrc: Task = {
+        ...src,
+        code: nextSubCode,
+        isSubtask: true,
+        subtaskParentId: newGroup.id,
+        subtaskParentTitle: newGroup.title,
+        subtaskReviewerAccount: newGroup.assigneeAccount || '',
+        updatedBy: creatorDisplay,
+        updatedAt: nowIso,
+        activityLogs: [moveLog, ...(src.activityLogs || [])],
+      };
+      workingList = workingList.map((t) => (t.id === src.id ? updatedSrc : t));
+      modifiedTasks.push(updatedSrc);
+    });
+
+    // 2. Create newly authored detailed subtasks inside the Main task
+    validSubs.forEach((sub, idx) => {
+      const subCode = generateNextTaskCode({
+        milestoneId: newGroup.milestoneId,
+        role: newGroup.role,
+        isSubtask: true,
+        subtaskParentId: newGroup.id,
+        existingTasks: workingList,
+        milestones,
+        roles,
+      });
+      const subId = `tsk-${Date.now() + validExistingIds.length + idx + 1}-${Math.random().toString(36).substring(2, 6)}`;
+      const subEst = Math.min(24, Math.max(0.1, Number(sub.estimatedEffort) || 2));
+      const subAssignee = (sub.assigneeAccount || '').trim();
+      const subSupporters = (sub.supporterAccounts || []).filter(
+        (s) => !subAssignee || s.toLowerCase() !== subAssignee.toLowerCase()
+      );
+      const subTitle = ensureTaskTitlePrefix(sub.title.trim(), newGroup.role, roles);
+      const subLog: TaskActivityLog = {
+        id: `log-${Date.now() + validExistingIds.length + idx + 1}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: nowIso,
+        authorName,
+        authorAccount,
+        authorRole,
+        actionType: 'CREATE',
+        summary: `Khởi tạo Subtask [${subCode}] trong Main task [${groupCode}]`,
+      };
+      const subTask: Task = {
+        id: subId,
+        code: subCode,
+        title: subTitle,
+        description: sub.description || '',
+        notes: sub.notes || undefined,
+        role: newGroup.role,
+        priority: sub.priority || newGroup.priority || 'Medium',
+        estimatedEffort: subEst,
+        actualEffort: 0,
+        status: 'To do',
+        assigneeAccount: subAssignee,
+        supporterAccounts: subSupporters.length > 0 ? subSupporters : undefined,
+        milestoneId: newGroup.milestoneId,
+        orderInMilestone: milestoneTasks.length + 2 + idx,
+        completionPercentage: 0,
+        weekNumber:
+          sub.weekNumber !== undefined
+            ? sub.weekNumber
+            : newGroup.weekNumber !== undefined
+            ? newGroup.weekNumber
+            : subAssignee
+            ? selectedWeek
+            : undefined,
+        year: newGroup.year,
+        startDate: sub.startDate || newGroup.startDate || undefined,
+        endDate: sub.endDate || newGroup.endDate || undefined,
+        isSubtask: true,
+        subtaskParentId: newGroup.id,
+        subtaskParentTitle: newGroup.title,
+        subtaskReviewerAccount: newGroup.assigneeAccount || '',
+        createdBy: creatorDisplay,
+        createdAt: nowIso,
+        updatedBy: creatorDisplay,
+        updatedAt: nowIso,
+        activityLogs: [subLog],
+      };
+      workingList = [...workingList, subTask];
+      modifiedTasks.push(subTask);
+
+      if (subAssignee) {
+        const isSelf = subAssignee.toLowerCase() === (authSession?.account || '').trim().toLowerCase();
+        if (!isSelf) {
+          sendPushNotification({
+            targetAccount: subAssignee,
+            title: `📋 Bạn có subtask mới từ @${authSession?.account || 'Leader'}`,
+            body: `[${subTask.role || 'Task'}] ${subTask.title}`,
+            taskId: subTask.id,
+            senderAccount: authSession?.account,
+            senderName: authSession?.name,
+            type: 'TASK_ASSIGNED',
+          });
+        }
+      }
+    });
+
+    const synced = syncParentTaskMetricsInList(workingList, newGroup.id, simulatedTime);
+    workingList = synced.updatedList;
+    const finalGroup = synced.parentTaskUpdated || newGroup;
+
+    setTasks(workingList);
+    saveLocalTasksCache(workingList);
+    syncTasksToFirebase([finalGroup, ...modifiedTasks]).catch(console.error);
+    return finalGroup;
+  };
+
+  // Wrap an existing regular task inside a newly created Main task (preserving 100% of the task's effort & history)
+  const wrapTaskIntoNewGroup = (
+    taskId: string,
+    groupTitle: string,
+    groupDetails?: Partial<
+      Pick<
+        Task,
+        | 'description'
+        | 'notes'
+        | 'milestoneId'
+        | 'assigneeAccount'
+        | 'supporterAccounts'
+        | 'role'
+        | 'priority'
+        | 'weekNumber'
+        | 'startDate'
+        | 'endDate'
+      >
+    >
+  ): Task | null => {
+    const sourceTask = tasks.find((t) => t.id === taskId);
+    if (!sourceTask || sourceTask.isParentTask || tasks.some((t) => t.subtaskParentId === taskId)) {
+      return null;
+    }
+
+    const nowIso = new Date().toISOString();
+    const authorName = authSession?.name || 'Admin';
+    const authorAccount = authSession?.account || 'Admin';
+    const authorRole = authSession?.role || 'Admin';
+    const creatorDisplay = `${authorName} (@${authorAccount})`;
+
+    const targetRole = groupDetails?.role || sourceTask.role;
+    const targetMilestoneId =
+      groupDetails && 'milestoneId' in groupDetails
+        ? groupDetails.milestoneId || ''
+        : sourceTask.milestoneId;
+    const targetAssignee =
+      groupDetails && 'assigneeAccount' in groupDetails
+        ? groupDetails.assigneeAccount || ''
+        : sourceTask.assigneeAccount || '';
+    const targetSupporters = (groupDetails?.supporterAccounts || []).filter(
+      (a) => !targetAssignee || a.toLowerCase() !== targetAssignee.toLowerCase()
+    );
+    const targetWeekNumber =
+      groupDetails && 'weekNumber' in groupDetails
+        ? groupDetails.weekNumber
+        : sourceTask.weekNumber;
+
+    const milestoneTasks = tasks.filter((t) => t.milestoneId === targetMilestoneId);
+    const groupCode = generateNextTaskCode({
+      milestoneId: targetMilestoneId,
+      role: targetRole,
+      isSubtask: false,
+      existingTasks: tasks,
+      milestones,
+      roles,
+    });
+
+    const groupId = `tsk-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`;
+    const safeGroupTitle = ensureTaskTitlePrefix(groupTitle.trim() || sourceTask.title, targetRole, roles);
+    const groupLog: TaskActivityLog = {
+      id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: nowIso,
+      authorName,
+      authorAccount,
+      authorRole,
+      actionType: 'CREATE',
+      summary: `Khởi tạo Main task [${groupCode}] và gộp task [${sourceTask.code || sourceTask.id}] vào bên trong`,
+    };
+
+    const newGroup: Task = {
+      id: groupId,
+      code: groupCode,
+      title: safeGroupTitle,
+      description: groupDetails?.description ?? '',
+      notes: groupDetails?.notes || undefined,
+      role: targetRole,
+      priority: groupDetails?.priority || sourceTask.priority || 'Medium',
+      assigneeAccount: targetAssignee,
+      supporterAccounts: targetSupporters.length > 0 ? targetSupporters : undefined,
+      milestoneId: targetMilestoneId,
+      orderInMilestone: sourceTask.orderInMilestone || milestoneTasks.length + 1,
+      estimatedEffort: 0,
+      actualEffort: 0,
+      completionPercentage: 0,
+      status: 'To do',
+      weekNumber: targetWeekNumber,
+      year: sourceTask.year || selectedYear,
+      startDate: groupDetails?.startDate || undefined,
+      endDate: groupDetails?.endDate || undefined,
+      isParentTask: true,
+      createdBy: creatorDisplay,
+      createdAt: nowIso,
+      updatedBy: creatorDisplay,
+      updatedAt: nowIso,
+      activityLogs: [groupLog],
+    };
+
+    const listWithGroup = [...tasks, newGroup];
+    const nextSubCode = generateNextTaskCode({
+      milestoneId: sourceTask.milestoneId,
+      role: sourceTask.role,
+      isSubtask: true,
+      subtaskParentId: newGroup.id,
+      existingTasks: listWithGroup.filter((item) => item.id !== sourceTask.id),
+      milestones,
+      roles,
+    });
+
+    const moveLog: TaskActivityLog = {
+      id: `log-${Date.now() + 1}-${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: nowIso,
+      authorName,
+      authorAccount,
+      authorRole,
+      actionType: 'GENERAL_UPDATE',
+      summary: `Chuyển vào Main task [${groupCode}] "${safeGroupTitle}" (Mã mới: ${nextSubCode})`,
+    };
+
+    const updatedSource: Task = {
+      ...sourceTask,
+      code: nextSubCode,
+      isSubtask: true,
+      subtaskParentId: newGroup.id,
+      subtaskParentTitle: safeGroupTitle,
+      subtaskReviewerAccount: newGroup.assigneeAccount || '',
+      updatedBy: creatorDisplay,
+      updatedAt: nowIso,
+      activityLogs: [moveLog, ...(sourceTask.activityLogs || [])],
+    };
+
+    let finalTasks = listWithGroup.map((t) => (t.id === sourceTask.id ? updatedSource : t));
+    const synced = syncParentTaskMetricsInList(finalTasks, newGroup.id, simulatedTime);
+    finalTasks = synced.updatedList;
+    const finalGroup = synced.parentTaskUpdated || newGroup;
+
+    setTasks(finalTasks);
+    saveLocalTasksCache(finalTasks);
+    syncTasksToFirebase([finalGroup, updatedSource]).catch(console.error);
+    sahoToast.success(`Đã tạo Main task [${groupCode}] và đưa task vào bên trong!`);
+    return finalGroup;
+  };
+
+  // Acknowledge & clean up legacy own effort previously recorded on an existing Main task
+  const dismissGroupLegacyEffort = (groupId: string) => {
+    const target = tasks.find((t) => t.id === groupId);
+    if (!target) return;
+    const subtasks = tasks.filter((t) => t.subtaskParentId === groupId);
+    const metrics = calculateParentMetrics({ ...target, isParentTask: true }, subtasks);
+    const nowIso = new Date().toISOString();
+    const authorName = authSession?.name || 'Thành viên';
+    const authorAccount = authSession?.account || 'member';
+    const authorRole = authSession?.role || 'Member';
+    const logEntry: TaskActivityLog = {
+      id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: nowIso,
+      authorName,
+      authorAccount,
+      authorRole,
+      actionType: 'GENERAL_UPDATE',
+      summary: `Xác nhận đã sắp xếp lại effort cho các subtask và xóa effort riêng cũ trên Main task`,
+    };
+    const cleanedGroup: Task = {
+      ...target,
+      isParentTask: true,
+      actualEffort: metrics.totalActualEffort,
+      estimatedEffort: metrics.totalEstimatedEffort,
+      memberEfforts: Object.keys(metrics.memberEfforts).length > 0 ? metrics.memberEfforts : undefined,
+      legacyParentEffort: undefined,
+      legacyEffortResolved: true,
+      updatedBy: `${authorName} (@${authorAccount})`,
+      updatedAt: nowIso,
+      activityLogs: [logEntry, ...(target.activityLogs || [])],
+    };
+    const nextList = tasks.map((t) => (t.id === groupId ? cleanedGroup : t));
+    setTasks(nextList);
+    saveLocalTasksCache(nextList);
+    saveTaskToFirebase(cleanedGroup).catch(console.error);
+    sahoToast.success('Đã dọn effort riêng cũ trên Main task!');
   };
 
   const updateTask = (id: string, updates: Partial<Task>, options?: { skipLog?: boolean }) => {
@@ -2578,6 +3072,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const { weeklyHistory: _ignoredWeeklyHistory, ...restUpdates } = updates;
     let targetTaskUpdated: Task | null = null;
 
+    const targetObj = tasks.find((item) => item.id === id);
+    const targetHasSubtasks = Boolean(targetObj?.isParentTask) || tasks.some((item) => item.subtaskParentId === id);
+
     let updated = tasks.map((t) => {
       if (t.id !== id) return t;
 
@@ -2589,48 +3086,61 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         safeUpdates.title = ensureTaskTitlePrefix(rawTitle, nextRole, roles);
       }
 
-      if (safeUpdates.estimatedEffort !== undefined) {
-        safeUpdates.estimatedEffort = Math.min(24, Math.max(0, Number(safeUpdates.estimatedEffort) || 0));
-      }
-      if (safeUpdates.actualEffort !== undefined) {
-        safeUpdates.actualEffort = Math.min(24, Math.max(0, Number(safeUpdates.actualEffort) || 0));
-      }
+      // Parent container tasks with subtasks act strictly as folders:
+      // never allow direct edits to effort, progress, status, or manual override.
+      if (targetHasSubtasks) {
+        delete safeUpdates.estimatedEffort;
+        delete safeUpdates.actualEffort;
+        delete safeUpdates.completionPercentage;
+        delete safeUpdates.status;
+        delete safeUpdates.memberEfforts;
+        delete safeUpdates.isManualOverride;
+        delete safeUpdates.lastSubmittedAt;
+        delete safeUpdates.isSubmittedLate;
+      } else {
+        if (safeUpdates.estimatedEffort !== undefined) {
+          safeUpdates.estimatedEffort = Math.min(24, Math.max(0, Number(safeUpdates.estimatedEffort) || 0));
+        }
+        if (safeUpdates.actualEffort !== undefined) {
+          safeUpdates.actualEffort = Math.min(24, Math.max(0, Number(safeUpdates.actualEffort) || 0));
+        }
 
-      // If completionPercentage is explicitly set to 0 or is 0, ensure actualEffort is 0 and status is To do (cannot be Done)
-      const effectivePct = safeUpdates.completionPercentage !== undefined ? safeUpdates.completionPercentage : (t.completionPercentage || 0);
-      let nextStatus: TaskStatus = safeUpdates.status || t.status || 'To do';
-      if (effectivePct === 0 || safeUpdates.actualEffort === 0) {
-        safeUpdates.actualEffort = 0;
-        if (safeUpdates.memberEfforts === undefined && t.memberEfforts) {
-          const clearedMemberEfforts: Record<string, number> = {};
-          Object.keys(t.memberEfforts).forEach((k) => { clearedMemberEfforts[k] = 0; });
-          safeUpdates.memberEfforts = clearedMemberEfforts;
+        // If completionPercentage is explicitly set to 0 or is 0, ensure actualEffort is 0 and status is To do (cannot be Done)
+        const effectivePct = safeUpdates.completionPercentage !== undefined ? safeUpdates.completionPercentage : (t.completionPercentage || 0);
+        let nextStatus: TaskStatus = safeUpdates.status || t.status || 'To do';
+        if (effectivePct === 0 || safeUpdates.actualEffort === 0) {
+          safeUpdates.actualEffort = 0;
+          if (safeUpdates.memberEfforts === undefined && t.memberEfforts) {
+            const clearedMemberEfforts: Record<string, number> = {};
+            Object.keys(t.memberEfforts).forEach((k) => { clearedMemberEfforts[k] = 0; });
+            safeUpdates.memberEfforts = clearedMemberEfforts;
+          }
+          if (nextStatus === 'Done') {
+            nextStatus = 'To do';
+          }
+        } else if (effectivePct >= 100) {
+          nextStatus = 'Done';
+        } else if (effectivePct > 0 && effectivePct < 100) {
+          if (nextStatus === 'To do') {
+            nextStatus = 'In Progress';
+          }
         }
-        if (nextStatus === 'Done') {
-          nextStatus = 'To do';
-        }
-      } else if (effectivePct >= 100) {
-        nextStatus = 'Done';
-      } else if (effectivePct > 0 && effectivePct < 100) {
-        if (nextStatus === 'To do') {
-          nextStatus = 'In Progress';
-        }
-      }
-      safeUpdates.status = nextStatus;
+        safeUpdates.status = nextStatus;
 
-      // Auto start date / end date handling when not explicitly provided
-      const todayStr = getTodayDateOnlyString(simulatedTime);
-      if (effectivePct > 0 || nextStatus === 'In Progress') {
-        if (safeUpdates.startDate === undefined && !t.startDate) {
-          safeUpdates.startDate = todayStr;
+        // Auto start date / end date handling when not explicitly provided
+        const todayStr = getTodayDateOnlyString(simulatedTime);
+        if (effectivePct > 0 || nextStatus === 'In Progress') {
+          if (safeUpdates.startDate === undefined && !t.startDate) {
+            safeUpdates.startDate = todayStr;
+          }
         }
-      }
-      if (effectivePct >= 100 || nextStatus === 'Done') {
-        if (safeUpdates.startDate === undefined && !t.startDate) {
-          safeUpdates.startDate = todayStr;
-        }
-        if (safeUpdates.endDate === undefined && !t.endDate) {
-          safeUpdates.endDate = todayStr;
+        if (effectivePct >= 100 || nextStatus === 'Done') {
+          if (safeUpdates.startDate === undefined && !t.startDate) {
+            safeUpdates.startDate = todayStr;
+          }
+          if (safeUpdates.endDate === undefined && !t.endDate) {
+            safeUpdates.endDate = todayStr;
+          }
         }
       }
 
@@ -3323,6 +3833,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     reportingMemberAccount?: string
   ) => {
     const targetTask = tasks.find((t) => t.id === taskId);
+    // Main tasks act strictly as folders — effort & progress come strictly from subtasks
+    if (targetTask?.isParentTask || tasks.some((t) => t.subtaskParentId === taskId)) {
+      sahoToast.info(
+        'Main task tự động tổng hợp từ Subtask',
+        'Không thể báo cáo trực tiếp trên Main task. Vui lòng cập nhật trên từng Subtask.'
+      );
+      return;
+    }
     const weekNo = targetTask?.weekNumber || selectedWeek;
     const year = targetTask?.year || selectedYear;
     const sundayNoon = getWeekSundayNoon(weekNo, year);
@@ -3538,10 +4056,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return updatedReportTask;
     });
 
-    setTasks(updated);
-    saveLocalTasksCache(updated);
+    let finalTasksList = updated;
+    let parentToSync: Task | null = null;
+    if (targetTask?.subtaskParentId) {
+      const res = syncParentTaskMetricsInList(finalTasksList, targetTask.subtaskParentId, simulatedTime);
+      finalTasksList = res.updatedList;
+      parentToSync = res.parentTaskUpdated;
+    }
+
+    setTasks(finalTasksList);
+    saveLocalTasksCache(finalTasksList);
     if (updatedReportTask) {
       saveTaskToFirebase(updatedReportTask).catch(console.error);
+    }
+    if (parentToSync) {
+      saveTaskToFirebase(parentToSync).catch(console.error);
     }
   };
 
@@ -5564,11 +6093,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         actionType: 'GENERAL_UPDATE',
         summary: `Hoàn tất qua Request [${ticket.code}]: Trạng thái "${linkedTask.status}" ➔ "Done" • Tiến độ ${linkedTask.completionPercentage || 0}% ➔ 100%`,
       };
+      const formattedResolutionNote =
+        resolutionNote && resolutionNote.trim()
+          ? formatNewNoteLine(resolutionNote.trim(), authSession)
+          : '';
+      const nextNotes = formattedResolutionNote
+        ? linkedTask.notes && linkedTask.notes.trim()
+          ? `${linkedTask.notes.trim()}\n${formattedResolutionNote}`
+          : formattedResolutionNote
+        : linkedTask.notes;
       const updatedTask: Task = {
         ...linkedTask,
         status: 'Done',
         completionPercentage: 100,
-        notes: resolutionNote || linkedTask.notes,
+        notes: nextNotes,
         lastSubmittedAt: linkedTask.lastSubmittedAt || now,
         updatedBy: `${authSession?.name || 'Thành viên'} (@${authSession?.account || 'member'})`,
         updatedAt: now,
@@ -5963,6 +6501,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteMilestone,
         tasks,
         addTask,
+        createGroupWithSubtasks,
+        wrapTaskIntoNewGroup,
+        dismissGroupLegacyEffort,
         duplicateTask,
         updateTask,
         deleteTask,

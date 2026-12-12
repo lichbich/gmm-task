@@ -3,7 +3,7 @@
 import React from 'react';
 import { useAutoUpdate } from '../hooks/useAutoUpdate';
 import { useApp } from '../context/AppContext';
-import { Sparkles, RefreshCw, X, Clock } from 'lucide-react';
+import { RefreshCw, X, Clock } from 'lucide-react';
 
 export const AutoUpdateBanner: React.FC = () => {
   const { simulatedTime } = useApp();
@@ -56,7 +56,7 @@ export const AutoUpdateBanner: React.FC = () => {
               {isSundayReload ? (
                 <Clock className="w-5 h-5 text-white animate-pulse" />
               ) : (
-                <Sparkles className="w-5 h-5 text-white animate-pulse" />
+                <RefreshCw className="w-5 h-5 text-white" />
               )}
             </div>
 
