@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { useSyncModalUrl } from '../lib/sahoUrl';
+import { calculateUserCumulativeEffortStats } from '../lib/taskEffortHelper';
 import { User, UserRole, Specialization, validateRoleQuota, calculateHighestRole, getUserRoleInSpec } from '../types/task';
 import {
   X,
@@ -66,6 +67,8 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     tasks,
     selectedWeek,
     selectedYear,
+    weeklyArchives,
+    getWeeklyAwardsForWeek,
     updateUser,
     deleteUser,
     resetUserPassword,
@@ -278,24 +281,29 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     };
   }, [isOpen, liveUser?.id, initialEditMode]);
 
+  const userEffortStats = useMemo(
+    () =>
+      calculateUserCumulativeEffortStats({
+        account: liveUser?.account,
+        tasks,
+        weeklyArchives,
+        selectedWeek,
+        selectedYear,
+        getWeeklyAwardsForWeek,
+      }),
+    [liveUser?.account, tasks, weeklyArchives, selectedWeek, selectedYear, getWeeklyAwardsForWeek]
+  );
+
   if (!liveUser) return null;
 
   const isAdmin = currentUser?.role === 'Admin';
-
-  // Calculate task & effort stats for this user in current week
-  const userCurrentTasks = tasks.filter(
-    (t) =>
-      t.assigneeAccount?.toLowerCase() === liveUser.account.toLowerCase() &&
-      t.weekNumber === selectedWeek &&
-      t.year === selectedYear
-  );
-
-  const activeTasksCount = userCurrentTasks.filter((t) => t.status !== 'Done').length;
-  const completedTasksCount = userCurrentTasks.filter((t) => t.status === 'Done').length;
-  const currentWeekEffort =
-    Math.round(userCurrentTasks.reduce((acc, t) => acc + (t.actualEffort || 0), 0) * 100) / 100;
-  const totalEffortCumulative =
-    Math.round(((liveUser.totalEffort || 0) + currentWeekEffort) * 100) / 100;
+  const {
+    activeTasksCount,
+    completedTasksCount,
+    currentWeekEffort,
+    totalEffortCumulative,
+    archivedWeeksCount,
+  } = userEffortStats;
 
   const handleUserRoleChange = (newRole: UserRole) => {
     setUserRole(newRole);
@@ -756,7 +764,10 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
 
           {/* Stats Grid */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div className="bg-purple-50/80 border border-purple-200/80 rounded-2xl p-3 text-center space-y-0.5">
+            <div
+              className="bg-purple-50/80 border border-purple-200/80 rounded-2xl p-3 text-center space-y-0.5"
+              title={`Tổng hợp từ ${archivedWeeksCount} tuần đã chốt và Tuần ${selectedWeek} (đã tách Collab, không tính trùng Main task)`}
+            >
               <div className="text-[10px] text-purple-600 font-extrabold uppercase tracking-wider">
                 Tổng Effort Lũy Kế
               </div>

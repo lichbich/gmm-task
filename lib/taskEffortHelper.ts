@@ -1,4 +1,11 @@
-import { Task, WeeklyHistoryArchive, TaskActivityLog, TaskWeeklyHistoryEntry } from '../types/task';
+import {
+  Task,
+  WeeklyHistoryArchive,
+  WeeklyAwardSummary,
+  TaskActivityLog,
+  TaskWeeklyHistoryEntry,
+  getMemberTaskEffort,
+} from '../types/task';
 
 export interface WeeklyEffortItem {
   weekKey: string;
@@ -747,4 +754,192 @@ export const getTaskChainActivityLogs = (
   });
 
   return mergeTaskActivityLogs(...directSources, legacyFallbacks);
+};
+
+export interface UserCumulativeEffortStats {
+  totalEffortCumulative: number;
+  currentWeekEffort: number;
+  archivedWeeksEffort: number;
+  activeTasksCount: number;
+  completedTasksCount: number;
+  archivedWeeksCount: number;
+}
+
+/**
+ * Calculates accurate cumulative effort and current-week stats for a member:
+ * - Sums all finalized weeks from deduplicated `weeklyArchives` via `getWeeklyAwardsForWeek`
+ *   (canonical leaf-only, reported-only, collab-split effort — 100% consistent with Leaderboard & History).
+ * - Adds any pre-archive past weeks present in `tasks` / `weeklyHistory` not covered by `weeklyArchives`.
+ * - Adds current week (`selectedWeek`, `selectedYear`) leaf-task effort (primary + collab via `getMemberTaskEffort`),
+ *   excluding Main task container rows and never double-counting if `selectedWeek` is already archived.
+ */
+export const calculateUserCumulativeEffortStats = ({
+  account,
+  tasks,
+  weeklyArchives,
+  selectedWeek,
+  selectedYear,
+  getWeeklyAwardsForWeek,
+}: {
+  account?: string | null;
+  tasks: Task[];
+  weeklyArchives: WeeklyHistoryArchive[];
+  selectedWeek: number;
+  selectedYear: number;
+  getWeeklyAwardsForWeek: (targetWeek: number, targetYear?: number) => WeeklyAwardSummary[];
+}): UserCumulativeEffortStats => {
+  const cleanAcc = (account || '').trim().toLowerCase();
+  if (!cleanAcc) {
+    return {
+      totalEffortCumulative: 0,
+      currentWeekEffort: 0,
+      archivedWeeksEffort: 0,
+      activeTasksCount: 0,
+      completedTasksCount: 0,
+      archivedWeeksCount: 0,
+    };
+  }
+
+  const normSelectedWeek = normalizeWeekNumberForYear(selectedWeek, selectedYear);
+  const selectedWeekKey = `${selectedYear}-W${normSelectedWeek}`;
+
+  // 1. Identify all Main task container IDs across live tasks + archives so they are never double-counted
+  const mainTaskIdSet = new Set<string>();
+  const registerContainerIds = (list?: Task[]) => {
+    (list || []).forEach((t) => {
+      if (!t) return;
+      if (t.isParentTask) mainTaskIdSet.add(t.id);
+      if (t.subtaskParentId) mainTaskIdSet.add(t.subtaskParentId);
+    });
+  };
+  registerContainerIds(tasks);
+  weeklyArchives.forEach((a) => registerContainerIds(a.tasksSnapshot));
+
+  // 2. Deduplicate finalized archives by (year, normalizedWeek) keeping latest archivedAt
+  const uniqueArchivesMap = new Map<string, WeeklyHistoryArchive>();
+  weeklyArchives.forEach((arch) => {
+    if (!arch) return;
+    const yr = arch.year || selectedYear;
+    const normW = normalizeWeekNumberForYear(arch.weekNumber, yr);
+    const key = `${yr}-W${normW}`;
+    const existing = uniqueArchivesMap.get(key);
+    if (
+      !existing ||
+      new Date(arch.archivedAt || 0).getTime() >= new Date(existing.archivedAt || 0).getTime()
+    ) {
+      uniqueArchivesMap.set(key, { ...arch, weekNumber: normW, year: yr });
+    }
+  });
+
+  // 3. Sum canonical reported leaf effort across all archived weeks
+  let archivedWeeksEffort = 0;
+  let archivedWeeksCount = 0;
+  let isSelectedWeekArchived = false;
+  let selectedWeekArchivedEffort = 0;
+
+  uniqueArchivesMap.forEach((arch, key) => {
+    const awards = getWeeklyAwardsForWeek(arch.weekNumber, arch.year || selectedYear);
+    const userEntry = awards.find(
+      (w) => (w.account || '').trim().toLowerCase() === cleanAcc
+    );
+    const eff = userEntry ? Number(userEntry.totalEffort) || 0 : 0;
+    if (eff > 0) {
+      archivedWeeksEffort = Math.round((archivedWeeksEffort + eff) * 100) / 100;
+      archivedWeeksCount += 1;
+    }
+    if (key === selectedWeekKey) {
+      isSelectedWeekArchived = true;
+      selectedWeekArchivedEffort = eff;
+    }
+  });
+
+  // 4. Include any historical past weeks in `tasks` / `weeklyHistory` that do not have an archive record yet
+  let extraUnarchivedPastEffort = 0;
+  const seenPastTaskWeek = new Set<string>();
+
+  tasks.forEach((t) => {
+    if (!t || mainTaskIdSet.has(t.id)) return;
+
+    const addPastWeekEffort = (projected: Task, rawW: number, rawY: number) => {
+      const normW = normalizeWeekNumberForYear(rawW, rawY);
+      if (!normW) return;
+      const key = `${rawY}-W${normW}`;
+      if (uniqueArchivesMap.has(key) || key === selectedWeekKey) return;
+      // Only include past weeks strictly earlier than current selectedWeek
+      if (rawY > selectedYear || (rawY === selectedYear && normW >= normSelectedWeek)) return;
+
+      const dedupeKey = `${t.id}@${key}`;
+      if (seenPastTaskWeek.has(dedupeKey)) return;
+      seenPastTaskWeek.add(dedupeKey);
+
+      const isPrimary = (projected.assigneeAccount || '').trim().toLowerCase() === cleanAcc;
+      const isCollab = (projected.supporterAccounts || []).some(
+        (s) => (s || '').trim().toLowerCase() === cleanAcc
+      );
+      if (!isPrimary && !isCollab) return;
+
+      const eff = getMemberTaskEffort(projected, account!);
+      if (eff > 0) {
+        extraUnarchivedPastEffort = Math.round((extraUnarchivedPastEffort + eff) * 100) / 100;
+      }
+    };
+
+    if (t.weekNumber) {
+      addPastWeekEffort(t, t.weekNumber, t.year || selectedYear);
+    }
+    if (t.weeklyHistory && typeof t.weeklyHistory === 'object') {
+      Object.values(t.weeklyHistory).forEach((entry) => {
+        if (!entry || !entry.weekNumber) return;
+        const projected = getTaskForWeekView(t, entry.weekNumber, entry.year || t.year || selectedYear);
+        if (projected) {
+          addPastWeekEffort(projected, entry.weekNumber, entry.year || t.year || selectedYear);
+        }
+      });
+    }
+  });
+
+  // 5. Current week (`selectedWeek`, `selectedYear`) leaf task counts & effort (primary + collab)
+  const currentWeekLeafTasks = tasks
+    .filter((t) => t && !mainTaskIdSet.has(t.id))
+    .map((t) => getTaskForWeekView(t, normSelectedWeek, selectedYear))
+    .filter((t): t is Task => {
+      if (!t) return false;
+      const isPrimary = (t.assigneeAccount || '').trim().toLowerCase() === cleanAcc;
+      const isCollab = (t.supporterAccounts || []).some(
+        (s) => (s || '').trim().toLowerCase() === cleanAcc
+      );
+      return isPrimary || isCollab;
+    });
+
+  const completedTasksCount = currentWeekLeafTasks.filter(
+    (t) => t.status === 'Done' || (t.completionPercentage || 0) >= 100
+  ).length;
+  const activeTasksCount = currentWeekLeafTasks.length - completedTasksCount;
+
+  const liveCurrentWeekEffort =
+    Math.round(
+      currentWeekLeafTasks.reduce((acc, t) => acc + getMemberTaskEffort(t, account!), 0) * 100
+    ) / 100;
+
+  const currentWeekEffort = isSelectedWeekArchived
+    ? selectedWeekArchivedEffort
+    : liveCurrentWeekEffort;
+
+  // Avoid double-counting when selectedWeek is already part of archivedWeeksEffort
+  const totalEffortCumulative =
+    Math.round(
+      (archivedWeeksEffort +
+        extraUnarchivedPastEffort +
+        (isSelectedWeekArchived ? 0 : currentWeekEffort)) *
+        100
+    ) / 100;
+
+  return {
+    totalEffortCumulative,
+    currentWeekEffort,
+    archivedWeeksEffort,
+    activeTasksCount,
+    completedTasksCount,
+    archivedWeeksCount,
+  };
 };

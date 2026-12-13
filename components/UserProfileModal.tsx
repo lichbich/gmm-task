@@ -1,6 +1,7 @@
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useRef, useCallback, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { useSyncModalUrl } from '../lib/sahoUrl';
+import { calculateUserCumulativeEffortStats } from '../lib/taskEffortHelper';
 import {
   User as UserIcon,
   Key,
@@ -43,6 +44,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
     selectedYear,
     weeklyAwards,
     weeklyArchives,
+    getWeeklyAwardsForWeek,
     updateUser,
     changePassword,
     logout,
@@ -147,20 +149,28 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
   const avatarFileInputRef = useRef<HTMLInputElement>(null);
   const [isUploadingAvatar, setIsUploadingAvatar] = useState(false);
 
-  if (!currentUser || !userRecord) return null;
-
-  // Calculate user's current week stats
-  const userCurrentTasks = tasks.filter(
-    (t) =>
-      t.assigneeAccount?.toLowerCase() === currentUser.account.toLowerCase() &&
-      t.weekNumber === selectedWeek &&
-      t.year === selectedYear
+  const userEffortStats = useMemo(
+    () =>
+      calculateUserCumulativeEffortStats({
+        account: currentUser?.account,
+        tasks,
+        weeklyArchives,
+        selectedWeek,
+        selectedYear,
+        getWeeklyAwardsForWeek,
+      }),
+    [currentUser?.account, tasks, weeklyArchives, selectedWeek, selectedYear, getWeeklyAwardsForWeek]
   );
 
-  const activeTasksCount = userCurrentTasks.filter((t) => t.status !== 'Done').length;
-  const completedTasksCount = userCurrentTasks.filter((t) => t.status === 'Done').length;
-  const currentWeekEffort = userCurrentTasks.reduce((acc, t) => acc + (t.actualEffort || 0), 0);
-  const totalEffortCumulative = (userRecord.totalEffort || 0) + currentWeekEffort;
+  if (!currentUser || !userRecord) return null;
+
+  const {
+    activeTasksCount,
+    completedTasksCount,
+    currentWeekEffort,
+    totalEffortCumulative,
+    archivedWeeksCount,
+  } = userEffortStats;
 
   const isWeekFinalized = weeklyArchives.some(
     (a) => a.weekNumber === selectedWeek && a.year === selectedYear
@@ -531,7 +541,10 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
             <div className="space-y-4 animate-in fade-in duration-200">
               {/* 4 Stats Cards Grid Including Total Effort */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                <div className="bg-[rgba(24,144,255,0.08)] border border-[#1890FF]/20 rounded-[8px] p-3 text-center space-y-0.5">
+                <div
+                  className="bg-[rgba(24,144,255,0.08)] border border-[#1890FF]/20 rounded-[8px] p-3 text-center space-y-0.5"
+                  title={`Tổng hợp từ ${archivedWeeksCount} tuần đã chốt và Tuần ${selectedWeek} (đã tách Collab, không tính trùng Main task)`}
+                >
                   <div className="text-[10px] text-[#1890FF] font-bold uppercase tracking-wider">Tổng Effort Lũy Kế</div>
                   <div className="text-base sm:text-lg font-bold text-[#096DD9] dark:text-sky-300 font-mono">
                     {totalEffortCumulative}h
