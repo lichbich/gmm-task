@@ -9,7 +9,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
-  KeyRound,
+  Info,
 } from 'lucide-react';
 import { ShaderEffect } from '@figma/expressive-components';
 import {
@@ -410,7 +410,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             /* First-Time Password Setup Flow */
             <form onSubmit={handleFirstTimeSubmit} className="px-1 flex flex-col gap-4">
               <div className="p-2.5 bg-[rgba(24,144,255,0.08)] border border-[#1890FF]/25 rounded-[8px] text-[12px] text-[#096DD9] dark:text-sky-300 flex items-center gap-2">
-                <KeyRound className="w-4 h-4 text-[#1890FF] shrink-0" />
+                <Info className="w-4 h-4 text-[#1890FF] shrink-0" />
                 <span>
                   Xin chào <strong>{accountInput}</strong>, hãy đổi mật khẩu chính thức cho tài khoản của bạn.
                 </span>

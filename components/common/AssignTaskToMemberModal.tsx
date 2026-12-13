@@ -13,7 +13,6 @@ import {
   Clock,
   Flag,
   Flame,
-  FolderOpen,
   Inbox,
   Check,
 } from 'lucide-react';
@@ -167,7 +166,7 @@ export const AssignTaskToMemberModal: React.FC<AssignTaskToMemberModalProps> = (
               </div>
             ) : (
               <div className="p-4 bg-white dark:bg-slate-800/80 rounded-xl border border-dashed border-slate-200 dark:border-slate-700 text-center space-y-1">
-                <FolderOpen className="w-5 h-5 text-slate-400 mx-auto" />
+                <Inbox className="w-5 h-5 text-slate-400 mx-auto" />
                 <p className="text-xs text-slate-600 dark:text-slate-300 font-medium">
                   Team {roleLabel || roleCode} hiện không có task trống nào trong Kho Backlog hoặc Tuần {displayWeekNumber}.
                 </p>

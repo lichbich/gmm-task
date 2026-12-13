@@ -47,7 +47,7 @@ const getActionBadge = (actionType: string) => {
   switch (actionType) {
     case 'CREATE':
       return {
-        icon: <Plus className="w-3.5 h-3.5 text-indigo-500" />,
+        icon: <FileText className="w-3.5 h-3.5 text-indigo-500" />,
         label: 'Khởi tạo',
         badgeClass: 'bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border-indigo-200/80 dark:border-indigo-800/80',
       };
