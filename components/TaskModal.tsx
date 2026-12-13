@@ -25,7 +25,7 @@ import { DraftSubtaskModal, DraftSubtaskItem } from './common/DraftSubtaskModal'
 import { PickExistingTasksModal } from './common/PickExistingTasksModal';
 import { WeeklyReportModal } from './WeeklyReportModal';
 import { getTaskChainActivityLogs } from '../lib/taskEffortHelper';
-import { formatUntaggedNoteLines } from '../lib/notesHelper';
+import { TaskNotesDraftSection, mergeDraftNoteBeforeSave } from './common/TaskNotesDraftSection';
 
 const formatDateTime = (isoOrStr: string) => {
   if (!isoOrStr) return '';
@@ -173,6 +173,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [endDate, setEndDate] = useState<string>('');
   const [weekNumber, setWeekNumber] = useState<number | undefined>(undefined);
   const [notes, setNotes] = useState<string>('');
+  const [draftNoteInput, setDraftNoteInput] = useState<string>('');
   const [isUploadingImage, setIsUploadingImage] = useState<boolean>(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -682,6 +683,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         title.trim() !== '' ||
         description.trim() !== '' ||
         notes.trim() !== '' ||
+        draftNoteInput.trim() !== '' ||
         (estimatedEffort !== 2 && estimatedEffort !== '2') ||
         (isAdminOrPM && (parsedActual !== 0 || completionPercentage !== 0)) ||
         assigneeAccount !== defaultAssigneeVal ||
@@ -715,6 +717,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         title !== origTitle ||
         description !== origDesc ||
         notes !== origNotes ||
+        draftNoteInput.trim() !== '' ||
         String(estimatedEffort) !== String(origEffort) ||
         assigneeAccount !== origAssignee ||
         currSupporters !== origSupporters ||
@@ -747,6 +750,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     title,
     description,
     notes,
+    draftNoteInput,
     estimatedEffort,
     actualEffort,
     completionPercentage,
@@ -863,6 +867,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         setWeekNumber(task.weekNumber);
       }
       setNotes(task.notes || '');
+      setDraftNoteInput('');
     } else {
       if (initialSubtaskParent) {
         setIsSubtaskMode(true);
@@ -911,6 +916,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setStatus('To do');
       setPriority('Medium');
       setNotes('');
+      setDraftNoteInput('');
     }
     setAiEffortReasoning(null);
     setAiEffortError(null);
@@ -1039,7 +1045,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         priority,
         startDate: startDate.trim() || undefined,
         endDate: endDate.trim() || undefined,
-        notes: formatUntaggedNoteLines(notes, task.notes, currentUser),
+        notes: mergeDraftNoteBeforeSave(notes, draftNoteInput, task.notes, currentUser),
         isParentTask: isGroupMode,
         isSubtask: isGroupMode ? false : isSubtaskMode,
         subtaskParentId: isGroupMode ? undefined : (isSubtaskMode ? subtaskParentId : undefined),
@@ -1085,7 +1091,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           year: selectedYear,
           startDate: startDate.trim() || undefined,
           endDate: endDate.trim() || undefined,
-          notes: formatUntaggedNoteLines(notes, undefined, currentUser),
+          notes: mergeDraftNoteBeforeSave(notes, draftNoteInput, undefined, currentUser),
           isParentTask: true,
         },
         draftSubtasks.map((s) => ({
@@ -1119,7 +1125,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         year: selectedYear,
         startDate: startDate.trim() || undefined,
         endDate: endDate.trim() || undefined,
-        notes: formatUntaggedNoteLines(notes, undefined, currentUser),
+        notes: mergeDraftNoteBeforeSave(notes, draftNoteInput, undefined, currentUser),
         isSubtask: isSubtaskMode,
         subtaskParentId: isSubtaskMode ? subtaskParentId : undefined,
         subtaskParentTitle: isSubtaskMode ? subtaskParentTitle : undefined,
@@ -2061,22 +2067,20 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     )}
 
                     {/* Dedicated Note & Discussion Field */}
-                    <div className="saho-modal-card border rounded-[12px] p-3.5 sm:p-4 space-y-2 min-w-0">
-                      <div className="flex items-center justify-between">
-                        <label className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                          <MessageSquare className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                          <span>Ghi Chú & Trao Đổi Luồng Task:</span>
-                        </label>
-                        <span className="text-[10px] text-slate-400">Các thành viên cùng theo dõi & phản hồi</span>
-                      </div>
-                      <textarea
-                        rows={3}
-                        placeholder="Nhập ghi chú yêu cầu, trao đổi luồng công việc hoặc cập nhật giữa các thành viên..."
-                        value={notes}
-                        onChange={(e) => setNotes(e.target.value)}
-                        className="w-full bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-700 rounded-xl p-3 text-slate-800 dark:text-slate-100 text-xs focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-900/30 transition resize-none leading-relaxed"
-                      />
-                    </div>
+                    <TaskNotesDraftSection
+                      notes={notes}
+                      onChangeNotes={setNotes}
+                      draftInput={draftNoteInput}
+                      onChangeDraftInput={setDraftNoteInput}
+                      users={users}
+                      currentUser={currentUser}
+                      mentionContext={{
+                        taskRole: role,
+                        createdBy: task?.createdBy || currentUser?.account,
+                        assigneeAccount,
+                        supporterAccounts,
+                      }}
+                    />
 
                     {/* SECTION: Lịch Sử & Nhật Ký Cập Nhật (Activity Log) - Hiển thị khi đang chỉnh sửa task */}
                     {task && (

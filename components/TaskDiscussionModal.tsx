@@ -19,6 +19,7 @@ import {
 import { Modal } from './common/Modal';
 import {
   parseNoteLine,
+  splitNotesIntoEntries,
   formatNewNoteLine,
   formatEditedNoteLine,
   renderFormattedMessage,
@@ -129,9 +130,7 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
     ? activeTask.weekNumber + 55
     : activeTask.weekNumber;
 
-  const noteLines = notesText
-    ? notesText.split('\n').filter((l) => l.trim().length > 0)
-    : [];
+  const noteLines = splitNotesIntoEntries(notesText);
 
   const handleStartReply = (author: string, text: string, lineIndex: number) => {
     setReplyingTo({
@@ -320,11 +319,19 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
             </div>
           )}
 
-          <form onSubmit={handleSendComment} className="flex gap-2 min-w-0">
+          <form onSubmit={handleSendComment} className="flex items-end gap-2 min-w-0">
             <MentionInput
-              as="input"
+              as="textarea"
+              rows={1}
+              autoGrow
               value={quickComment}
               onChange={setQuickComment}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSendComment(e as unknown as React.FormEvent);
+                }
+              }}
               users={users}
               mentionPlacement="top"
               mentionContext={{
@@ -337,16 +344,16 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
               }}
               placeholder={
                 replyingTo
-                  ? `Trả lời @${replyingTo.author} (Gõ @ để tag)...`
-                  : `Nhập phản hồi / trao đổi với vai trò ${currentUser?.name || 'thành viên'} (Gõ @ để tag)...`
+                  ? `Trả lời @${replyingTo.author} (Gõ @ để tag, Shift+Enter xuống dòng)...`
+                  : `Nhập phản hồi (${currentUser?.name || 'thành viên'} - @ tag, Shift+Enter xuống dòng)...`
               }
-              className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20"
+              className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20 resize-none leading-relaxed"
               autoFocus
             />
             <button
               type="submit"
               disabled={!quickComment.trim()}
-              className="px-4 py-2.5 bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 text-white text-xs font-semibold rounded-[8px] shadow-sm transition flex items-center gap-1.5 shrink-0 active:scale-95 cursor-pointer"
+              className="h-[38px] px-4 bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 text-white text-xs font-semibold rounded-[8px] shadow-sm transition flex items-center justify-center gap-1.5 shrink-0 active:scale-95 cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" />
               <span>Gửi</span>

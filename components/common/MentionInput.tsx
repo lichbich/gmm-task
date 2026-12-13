@@ -7,7 +7,7 @@ import {
   getUserLevelRank,
   isSpecializationMatchingRole,
 } from '../../types/task';
-import { parseNoteLine } from '../../lib/notesHelper';
+import { parseNoteLine, splitNotesIntoEntries } from '../../lib/notesHelper';
 import { UserAvatar } from './UserAvatar';
 
 export interface MentionContext {
@@ -38,6 +38,8 @@ export interface MentionInputProps {
   className?: string;
   as?: 'input' | 'textarea';
   rows?: number;
+  autoGrow?: boolean;
+  maxAutoGrowHeight?: number;
   disabled?: boolean;
   autoFocus?: boolean;
   users: User[];
@@ -90,16 +92,13 @@ function resolveAccountFromRaw(raw: string | undefined, users: User[]): string |
  */
 function extractRecentChattersFromNotes(notesText: string | undefined, users: User[]): string[] {
   if (!notesText || !notesText.trim()) return [];
-  const lines = notesText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const entries = splitNotesIntoEntries(notesText);
 
   const ordered: string[] = [];
   const seen = new Set<string>();
 
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const parsed = parseNoteLine(lines[i], null);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const parsed = parseNoteLine(entries[i], null);
     if (!parsed.isTagged || !parsed.baseAuthor) continue;
     const accLower = resolveAccountFromRaw(parsed.baseAuthor, users);
     if (accLower && !seen.has(accLower)) {
@@ -123,6 +122,8 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
       className = '',
       as = 'input',
       rows = 3,
+      autoGrow = false,
+      maxAutoGrowHeight = 128,
       disabled = false,
       autoFocus = false,
       users = [],
@@ -397,6 +398,17 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
       }
       checkMentionTrigger();
     };
+
+    // Auto-grow textarea height cleanly when enabled (ideal for Shift+Enter multi-line chat)
+    useEffect(() => {
+      if (as !== 'textarea' || !autoGrow) return;
+      const el = inputRef.current as HTMLTextAreaElement | null;
+      if (!el) return;
+      el.style.height = 'auto';
+      const nextHeight = Math.min(el.scrollHeight, maxAutoGrowHeight);
+      el.style.height = `${nextHeight}px`;
+      el.style.overflowY = el.scrollHeight > maxAutoGrowHeight ? 'auto' : 'hidden';
+    }, [value, as, autoGrow, maxAutoGrowHeight]);
 
     return (
       <div ref={containerRef} className="relative w-full flex-1 min-w-0">

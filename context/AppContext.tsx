@@ -26,7 +26,7 @@ import {
   playNotificationChime,
   showLocalBrowserNotification,
 } from '../lib/notificationService';
-import { extractMentions, extractDiscussionParticipants, parseNoteLine, formatNewNoteLine } from '../lib/notesHelper';
+import { extractMentions, extractDiscussionParticipants, parseNoteLine, splitNotesIntoEntries, formatNewNoteLine } from '../lib/notesHelper';
 import { AIPermissionsConfig, DEFAULT_AI_ALLOWED_ACCOUNTS, isAIFeatureEnabled } from '../lib/geminiService';
 import { SystemPermissionsMatrix, getDefaultPermissionsMatrix, checkUserSystemPermission } from '../lib/permissionsHelper';
 import { ensureTaskTitlePrefix } from '../lib/taskPrefixHelper';
@@ -35,6 +35,16 @@ import {
   getCustomQuickLinks,
   mergeQuickResourcesIntoLocal,
 } from '../lib/quickResourceHelper';
+import {
+  computeNotesFingerprint,
+  sanitizeReadNotesTaskKey,
+  getReadNotesStorageKey,
+  loadLocalReadNotesMap,
+  saveLocalReadNotesMap,
+  syncReadNotesEntriesToFirebase,
+  subscribeReadNotesFromFirebase,
+  evaluateTaskHasUnreadNote,
+} from '../lib/readNotesHelper';
 import { calculateParentMetrics } from '../lib/subtaskHelper';
 import {
   generateNextTaskCode,
@@ -720,70 +730,72 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setConfirmState(null);
   };
 
-  // Read notes tracking for unread indicator
+  // Read notes tracking for unread indicator (compact fingerprint + Firebase RTDB sync across tabs/devices)
   const [readNotesMap, setReadNotesMap] = useState<Record<string, string>>({});
 
-  const getStorageKey = (account?: string) => `gmm_read_notes_${account || 'guest'}`;
-
-  // Load read notes map whenever user changes
+  // Load local read notes + subscribe to Firebase RTDB + listen to cross-tab storage changes
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    try {
-      const key = getStorageKey(authSession?.account);
-      const saved = localStorage.getItem(key);
-      if (saved) {
-        setReadNotesMap(JSON.parse(saved));
-      } else {
-        setReadNotesMap({});
+    const account = authSession?.account;
+    setReadNotesMap(loadLocalReadNotesMap(account));
+
+    const unsubscribeFirebase = subscribeReadNotesFromFirebase(account, (mergedMap) => {
+      setReadNotesMap(mergedMap);
+    });
+
+    const storageKey = getReadNotesStorageKey(account);
+    const handleStorageChange = (e: StorageEvent) => {
+      if (e.key === storageKey) {
+        setReadNotesMap(loadLocalReadNotesMap(account));
       }
-    } catch (e) {
-      console.error('Failed to load readNotesMap', e);
-    }
+    };
+    window.addEventListener('storage', handleStorageChange);
+
+    return () => {
+      unsubscribeFirebase();
+      window.removeEventListener('storage', handleStorageChange);
+    };
   }, [authSession?.account]);
 
   const markNoteAsRead = useCallback(
     (taskId: string, notesContent?: string) => {
       const task = tasks.find((t) => t.id === taskId);
-      const contentToSave = notesContent !== undefined ? notesContent : (task?.notes || '');
+      const rawContent = notesContent !== undefined ? notesContent : (task?.notes || '');
+      const fp = computeNotesFingerprint(rawContent);
+      if (!fp) return;
+
+      const safeTaskKey = sanitizeReadNotesTaskKey(taskId);
+      const safeParentKey = task?.parentTaskId ? sanitizeReadNotesTaskKey(task.parentTaskId) : null;
+      if (!safeTaskKey) return;
+
+      const entriesToSync: Record<string, string> = { [safeTaskKey]: fp };
+      if (safeParentKey) {
+        entriesToSync[safeParentKey] = fp;
+      }
+
       setReadNotesMap((prev) => {
-        if (prev[taskId] === contentToSave) {
+        const alreadySynced =
+          prev[safeTaskKey] === fp && (!safeParentKey || prev[safeParentKey] === fp);
+        if (alreadySynced) {
           return prev;
         }
-        const updated = { ...prev, [taskId]: contentToSave };
-        try {
-          if (typeof window !== 'undefined') {
-            const key = getStorageKey(authSession?.account);
-            localStorage.setItem(key, JSON.stringify(updated));
-          }
-        } catch (e) {
-          console.error('Failed to save readNotesMap', e);
-        }
+        // Merge with latest localStorage so two open tabs never overwrite each other's read states
+        const latestLocal = loadLocalReadNotesMap(authSession?.account);
+        const updated = { ...latestLocal, ...prev, ...entriesToSync };
+        saveLocalReadNotesMap(authSession?.account, updated);
+        syncReadNotesEntriesToFirebase(authSession?.account, entriesToSync);
         return updated;
       });
     },
     [tasks, authSession?.account]
   );
 
-  const hasUnreadNote = (task: Task): boolean => {
-    if (!task.notes || !task.notes.trim()) return false;
-    const lastRead = readNotesMap[task.id];
-    // If user already viewed this exact content
-    if (lastRead === task.notes) return false;
-
-    // Check if the current user was the last author of the note
-    const lines = task.notes.trim().split('\n').filter((l) => l.trim().length > 0);
-    if (lines.length > 0 && authSession) {
-      const lastLine = lines[lines.length - 1];
-      const myName = authSession.name.toLowerCase();
-      const myAccount = authSession.account.toLowerCase();
-      const lastLower = lastLine.toLowerCase();
-      if (lastLower.includes(`[${myName}`) || lastLower.includes(`[${myAccount}`)) {
-        return false;
-      }
-    }
-
-    return true;
-  };
+  const hasUnreadNote = useCallback(
+    (task: Task): boolean => {
+      return evaluateTaskHasUnreadNote(task, readNotesMap, authSession);
+    },
+    [readNotesMap, authSession]
+  );
 
   const [simulatedTime, setSimulatedTimeState] = useState<string>(
     formatToLocalISOString(new Date())
@@ -3431,7 +3443,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (options?.newCommentContent && options.newCommentContent.trim()) {
       rawCommentText = options.newCommentContent.trim();
     } else {
-      const lastLine = notes.split('\n').filter(Boolean).pop() || '';
+      const lastLine = splitNotesIntoEntries(notes).pop() || '';
       const parsed = parseNoteLine(lastLine, authSession);
       // Safety check: only send notification if the last line was authored by the current user
       const isAuthoredByMe =

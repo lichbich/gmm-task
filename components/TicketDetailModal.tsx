@@ -266,7 +266,9 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
       JSON.stringify(editAttachments.map((u) => u.trim()).filter(Boolean)) !==
         JSON.stringify((liveTicket?.attachments || []).map((u) => u.trim()).filter(Boolean)));
   const isCommentDirty = commentContent.trim() !== '' || commentAttachment.trim() !== '';
-  const isResolveDirty = isResolving && resolutionNoteInput.trim() !== '';
+  const isResolveDirty =
+    isResolving &&
+    resolutionNoteInput.trim() !== (liveTicket?.resolutionNote || '').trim();
 
   const checkDirtyAndConfirmClose = useCallback((): boolean => {
     const isDirty = isEditDirty || isCommentDirty || isResolveDirty;
@@ -669,6 +671,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
   };
 
   const openResolveEditor = () => {
+    setResolutionNoteInput(liveTicket.resolutionNote || '');
     setIsResolving(true);
     setTimeout(() => {
       resolveSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -696,12 +699,13 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
   };
 
   const handleCancelResolve = () => {
-    if (resolutionNoteInput.trim() !== '') {
+    const prevSaved = (liveTicket?.resolutionNote || '').trim();
+    if (resolutionNoteInput.trim() !== prevSaved) {
       confirmDialog({
-        title: 'Hủy ghi chú giải quyết',
-        message: 'Bạn đang nhập dở ghi chú giải pháp. Bạn có chắc chắn muốn hủy không?',
+        title: 'Hủy thay đổi ghi chú giải quyết',
+        message: 'Bạn đang chỉnh sửa ghi chú/link bàn giao chưa lưu. Bạn có chắc chắn muốn hủy không?',
         confirmText: 'Xác nhận hủy',
-        cancelText: 'Tiếp tục điền',
+        cancelText: 'Tiếp tục sửa',
         type: 'warning',
         onConfirm: () => {
           setIsResolving(false);
@@ -1208,54 +1212,74 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
           )}
 
           {/* 3. Request-Specific: Inline Resolution Input Card (when Target team marks Resolved) */}
-          {isResolving && (
-            <div
-              ref={resolveSectionRef}
-              className="bg-emerald-50/90 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-[12px] p-4 space-y-3"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                  Ghi chú Giải pháp / Kết quả Xử lý (Bắt buộc)
-                </span>
-                <button
-                  type="button"
-                  onClick={handleCancelResolve}
-                  className="p-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 rounded-lg cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
+          {isResolving && (() => {
+            const hasPreviousNote = Boolean(liveTicket.resolutionNote && liveTicket.resolutionNote.trim());
+            const isModified =
+              hasPreviousNote &&
+              resolutionNoteInput.trim() !== (liveTicket.resolutionNote || '').trim();
+            return (
+              <div
+                ref={resolveSectionRef}
+                className="bg-emerald-50/90 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-[12px] p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    {hasPreviousNote
+                      ? 'Xác nhận Kết quả / Link Bàn Giao'
+                      : 'Ghi chú Giải pháp / Kết quả Xử lý (Bắt buộc)'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCancelResolve}
+                    className="p-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 rounded-lg cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
 
-              <textarea
-                rows={3}
-                value={resolutionNoteInput}
-                onChange={(e) => setResolutionNoteInput(e.target.value)}
-                placeholder="Nhập tóm tắt giải pháp, link Figma/API/Docs kết quả hoặc ghi chú bàn giao cho team yêu cầu..."
-                className="w-full bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 rounded-xl p-2.5 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 resize-none"
-                autoFocus
-              />
+                {hasPreviousNote && (
+                  <p className="text-[11.5px] text-emerald-800/90 dark:text-emerald-200/90 leading-relaxed">
+                    Request này đã có link/kết quả bàn giao trước đó. Bạn có muốn cập nhật lại link tài liệu không, hay giữ nguyên kết quả cũ để xác nhận đã giải quyết?
+                  </p>
+                )}
 
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={handleCancelResolve}
-                  className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-[8px] hover:bg-slate-50 cursor-pointer"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="button"
-                  disabled={!resolutionNoteInput.trim()}
-                  onClick={handleConfirmResolve}
-                  className="px-4 py-1.5 bg-[#0AB185] hover:bg-[#088E6A] disabled:opacity-50 text-white text-xs font-semibold rounded-[8px] shadow-xs flex items-center gap-1.5 cursor-pointer"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Xác nhận Đã Giải Quyết</span>
-                </button>
+                <textarea
+                  rows={3}
+                  value={resolutionNoteInput}
+                  onChange={(e) => setResolutionNoteInput(e.target.value)}
+                  placeholder="Nhập tóm tắt giải pháp, link Figma/API/Docs kết quả hoặc ghi chú bàn giao cho team yêu cầu..."
+                  className="w-full bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 rounded-xl p-2.5 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 resize-none"
+                  autoFocus
+                />
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCancelResolve}
+                    className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-[8px] hover:bg-slate-50 cursor-pointer"
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!resolutionNoteInput.trim()}
+                    onClick={handleConfirmResolve}
+                    className="px-4 py-1.5 bg-[#0AB185] hover:bg-[#088E6A] disabled:opacity-50 text-white text-xs font-semibold rounded-[8px] shadow-xs flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>
+                      {isModified
+                        ? 'Cập nhật & Xác nhận Đã Giải Quyết'
+                        : hasPreviousNote
+                        ? 'Giữ link cũ & Xác nhận Đã Giải Quyết'
+                        : 'Xác nhận Đã Giải Quyết'}
+                    </span>
+                  </button>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* 4. Request-Specific: Saved Resolution Result Card */}
           {liveTicket.resolutionNote && !isResolving && (
@@ -1265,11 +1289,22 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                   Kết Quả Xử Lý / Bàn Giao:
                 </span>
-                {liveTicket.resolvedAt && (
-                  <span className="text-[11px] font-mono text-emerald-700/80 dark:text-emerald-400/80">
-                    {liveTicket.resolvedByName || liveTicket.resolvedBy} • {formatDate(liveTicket.resolvedAt)}
-                  </span>
-                )}
+                <div className="flex items-center gap-2">
+                  {liveTicket.resolvedAt && (
+                    <span className="text-[11px] font-mono text-emerald-700/80 dark:text-emerald-400/80">
+                      {liveTicket.resolvedByName || liveTicket.resolvedBy} • {formatDate(liveTicket.resolvedAt)}
+                    </span>
+                  )}
+                  {canManageStatus && liveTicket.status === 'Resolved' && (
+                    <button
+                      type="button"
+                      onClick={openResolveEditor}
+                      className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:underline cursor-pointer"
+                    >
+                      Cập nhật link
+                    </button>
+                  )}
+                </div>
               </div>
               <p className="text-xs text-emerald-950 dark:text-emerald-100 leading-relaxed whitespace-pre-wrap bg-white/80 dark:bg-slate-900/60 border border-emerald-200/70 dark:border-emerald-800/60 rounded-xl p-3">
                 {renderFormattedMessage(liveTicket.resolutionNote, users)}

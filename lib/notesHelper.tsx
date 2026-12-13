@@ -17,6 +17,35 @@ export interface ParsedNote {
   isMyMessage: boolean;
 }
 
+const TAGGED_NOTE_HEADER_RE =
+  /^\[[^\]]*(?:\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}|đã\s*sửa|\|\s*reply:)[^\]]*\]:/i;
+
+/**
+ * Splits a task's raw `notes` string into logical message entries while preserving
+ * multi-line messages (e.g. bullet lists separated by Shift+Enter).
+ * - Any line starting with a timestamped `[Author - HH:mm DD/MM]:` header begins a new entry.
+ * - Subsequent lines without a message header remain continuation lines of that entry.
+ * - Leading legacy untagged lines (before the first tagged message) stay grouped together.
+ */
+export function splitNotesIntoEntries(notesText?: string | null): string[] {
+  if (!notesText || !notesText.trim()) return [];
+  const rawLines = notesText.replace(/\r\n/g, '\n').split('\n');
+  const entries: string[] = [];
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (TAGGED_NOTE_HEADER_RE.test(trimmed)) {
+      entries.push(rawLine.trimEnd());
+    } else if (entries.length > 0) {
+      entries[entries.length - 1] += `\n${rawLine}`;
+    } else if (trimmed.length > 0) {
+      entries.push(rawLine.trimEnd());
+    }
+  }
+
+  return entries.map((e) => e.trim()).filter((e) => e.length > 0);
+}
+
 export function parseNoteLine(
   line: string,
   currentUser: { name?: string; account?: string } | null | undefined
@@ -133,27 +162,22 @@ export function formatUntaggedNoteLines(
     return rawNotes;
   }
 
-  const prevUntaggedLines = new Set<string>(
-    (prevNotes || '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0 && !parseNoteLine(l, currentUser).isTagged)
+  const prevUntaggedEntries = new Set<string>(
+    splitNotesIntoEntries(prevNotes)
+      .filter((entry) => !parseNoteLine(entry, currentUser).isTagged)
   );
 
-  const lines = rawNotes
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
+  const entries = splitNotesIntoEntries(rawNotes);
 
-  return lines
-    .map((line) => {
-      if (parseNoteLine(line, currentUser).isTagged) {
-        return line;
+  return entries
+    .map((entry) => {
+      if (parseNoteLine(entry, currentUser).isTagged) {
+        return entry;
       }
-      if (prevUntaggedLines.has(line)) {
-        return line;
+      if (prevUntaggedEntries.has(entry)) {
+        return entry;
       }
-      return formatNewNoteLine(line, currentUser);
+      return formatNewNoteLine(entry, currentUser);
     })
     .join('\n');
 }
@@ -245,11 +269,11 @@ export function extractDiscussionParticipants(
     }
   }
 
-  // 3. All previous commenters in notes lines
+  // 3. All previous commenters in notes entries
   if (notesText) {
-    const lines = notesText.split('\n').filter(Boolean);
-    for (const line of lines) {
-      const parsed = parseNoteLine(line, null);
+    const entries = splitNotesIntoEntries(notesText);
+    for (const entry of entries) {
+      const parsed = parseNoteLine(entry, null);
       if (parsed.isTagged && parsed.baseAuthor) {
         const authorStr = parsed.baseAuthor.toLowerCase();
         const matchedUser = users.find(

@@ -25,7 +25,7 @@ import { TaskTitleInput } from './TaskTitleInput';
 import { ImageLightbox } from './ImageLightbox';
 import { UserAvatar } from './UserAvatar';
 import { ensureTaskTitlePrefix, getRoleTaskPrefix } from '../../lib/taskPrefixHelper';
-import { formatUntaggedNoteLines } from '../../lib/notesHelper';
+import { TaskNotesDraftSection, mergeDraftNoteBeforeSave } from './TaskNotesDraftSection';
 
 export interface DraftSubtaskItem {
   id: string;
@@ -73,6 +73,7 @@ export const DraftSubtaskModal: React.FC<DraftSubtaskModalProps> = ({
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [notes, setNotes] = useState('');
+  const [draftNoteInput, setDraftNoteInput] = useState('');
   const [assigneeAccount, setAssigneeAccount] = useState('');
   const [supporterAccounts, setSupporterAccounts] = useState<string[]>([]);
   const [estimatedEffort, setEstimatedEffort] = useState<string>('2');
@@ -88,6 +89,7 @@ export const DraftSubtaskModal: React.FC<DraftSubtaskModalProps> = ({
       setTitle(editingItem.title || '');
       setDescription(editingItem.description || '');
       setNotes(editingItem.notes || '');
+      setDraftNoteInput('');
       setAssigneeAccount(editingItem.assigneeAccount || '');
       setSupporterAccounts(editingItem.supporterAccounts || []);
       setEstimatedEffort(String(editingItem.estimatedEffort || 2));
@@ -99,6 +101,7 @@ export const DraftSubtaskModal: React.FC<DraftSubtaskModalProps> = ({
       setTitle('');
       setDescription('');
       setNotes('');
+      setDraftNoteInput('');
       setAssigneeAccount(defaultAssignee || '');
       setSupporterAccounts([]);
       setEstimatedEffort('2');
@@ -191,9 +194,12 @@ export const DraftSubtaskModal: React.FC<DraftSubtaskModalProps> = ({
     }
 
     const formattedTitle = ensureTaskTitlePrefix(trimmed, role, roles);
-    const formattedNotes = notes.trim()
-      ? formatUntaggedNoteLines(notes, editingItem?.notes, currentUser)
-      : '';
+    const formattedNotes = mergeDraftNoteBeforeSave(
+      notes,
+      draftNoteInput,
+      editingItem?.notes,
+      currentUser
+    );
 
     onSave({
       id: editingItem?.id || `draft-sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -309,22 +315,20 @@ export const DraftSubtaskModal: React.FC<DraftSubtaskModalProps> = ({
           </div>
 
           {/* Notes */}
-          <div className="saho-modal-card border rounded-[12px] p-3.5 sm:p-4 space-y-2 min-w-0">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-bold text-[#1D202A] dark:text-slate-200 flex items-center gap-1.5">
-                <MessageSquare className="w-3.5 h-3.5 text-[#1890FF]" />
-                <span>Ghi Chú & Trao Đổi Luồng Task:</span>
-              </label>
-              <span className="text-[10px] text-[#838899]">Các thành viên cùng theo dõi & phản hồi</span>
-            </div>
-            <textarea
-              rows={3}
-              placeholder="Nhập ghi chú yêu cầu, trao đổi luồng công việc..."
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              className="w-full bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[10px] p-3 text-[#1D202A] dark:text-slate-100 text-xs focus:outline-none focus:border-[#1890FF] focus:ring-2 focus:ring-[#1890FF]/15 transition resize-none leading-relaxed"
-            />
-          </div>
+          <TaskNotesDraftSection
+            notes={notes}
+            onChangeNotes={setNotes}
+            draftInput={draftNoteInput}
+            onChangeDraftInput={setDraftNoteInput}
+            users={users}
+            currentUser={currentUser}
+            mentionContext={{
+              taskRole: role,
+              createdBy: currentUser?.account,
+              assigneeAccount,
+              supporterAccounts,
+            }}
+          />
         </div>
 
         {/* RIGHT COLUMN */}
