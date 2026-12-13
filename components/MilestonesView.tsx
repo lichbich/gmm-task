@@ -1426,25 +1426,27 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
 
           {/* Right Structured Columns: Adhoc Assign, Assignee, Effort, Status, Actions (Transfer + 3-dots) */}
           <div className="flex items-center gap-3 shrink-0" onClick={(e) => e.stopPropagation()}>
-            {/* Adhoc Quick Assign to Milestone Dropdown */}
+            {/* Adhoc Quick Assign to Milestone Dropdown (hidden on nested subtasks — they automatically follow their Main task) */}
             {!milestoneId && (currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser)) && (
               <div className="w-[168px] shrink-0" onClick={(e) => e.stopPropagation()}>
-                <Dropdown
-                  value=""
-                  onChange={(newMsId) => {
-                    if (newMsId) {
-                      updateTask(t.id, { milestoneId: newMsId });
-                    }
-                  }}
-                  placeholder="Gán vào Milestone..."
-                  options={filteredMilestones.map((m) => ({
-                    value: m.id,
-                    label: m.title,
-                  }))}
-                  size="sm"
-                  className="w-full"
-                  buttonClassName="w-full h-[28px] py-0 px-2.5 text-[11px] font-medium text-[#1D202A] dark:text-slate-200 bg-white dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF]"
-                />
+                {!isNestedSubtask && (
+                  <Dropdown
+                    value=""
+                    onChange={(newMsId) => {
+                      if (newMsId) {
+                        updateTask(t.id, { milestoneId: newMsId });
+                      }
+                    }}
+                    placeholder="Gán vào Milestone..."
+                    options={filteredMilestones.map((m) => ({
+                      value: m.id,
+                      label: m.title,
+                    }))}
+                    size="sm"
+                    className="w-full"
+                    buttonClassName="w-full h-[28px] py-0 px-2.5 text-[11px] font-medium text-[#1D202A] dark:text-slate-200 bg-white dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 hover:border-[#1890FF]"
+                  />
+                )}
               </div>
             )}
 

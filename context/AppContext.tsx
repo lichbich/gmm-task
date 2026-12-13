@@ -667,6 +667,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(false);
   const [confirmState, setConfirmState] = useState<ConfirmDialogOptions | null>(null);
   const hasConsolidatedClonesRef = useRef<boolean>(false);
+  const healedSubtaskMilestoneIdsRef = useRef<Set<string>>(new Set());
   const purgedExpiredTrashRef = useRef<Set<string>>(new Set());
 
   // Cross-Role Request Tickets State
@@ -1260,9 +1261,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               }
             }
 
-            // Reconcile parent task metrics in a single O(N) pass
+            // Reconcile parent task metrics & enforce Main task -> Subtask milestone parity in a single O(N) pass
+            const taskByIdMap = new Map<string, Task>();
             const subtasksByParent = new Map<string, Task[]>();
             consolidatedTasks.forEach((t) => {
+              taskByIdMap.set(t.id, t);
               if (t.subtaskParentId) {
                 const list = subtasksByParent.get(t.subtaskParentId) || [];
                 list.push(t);
@@ -1270,7 +1273,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               }
             });
             const todayStr = getTodayDateOnlyString(simulatedTime);
+            const subtasksMilestoneToHeal: Task[] = [];
             const reconciledTasks = consolidatedTasks.map((t) => {
+              // Ensure every subtask stays in the exact same Milestone as its Main task
+              if (t.subtaskParentId) {
+                const parentTask = taskByIdMap.get(t.subtaskParentId);
+                if (parentTask) {
+                  const parentMsId = parentTask.milestoneId || '';
+                  const childMsId = t.milestoneId || '';
+                  if (parentMsId !== childMsId) {
+                    const healedChild: Task = { ...t, milestoneId: parentMsId };
+                    if (!healedSubtaskMilestoneIdsRef.current.has(t.id)) {
+                      healedSubtaskMilestoneIdsRef.current.add(t.id);
+                      subtasksMilestoneToHeal.push(healedChild);
+                    }
+                    return healedChild;
+                  }
+                }
+              }
+
               const subtasks = subtasksByParent.get(t.id) || [];
               const isGroupTask = Boolean(t.isParentTask) || subtasks.length > 0;
               if (!isGroupTask) return t;
@@ -1322,6 +1343,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 supporterAccounts: metrics.collaboratorAccounts.length > 0 ? metrics.collaboratorAccounts : t.supporterAccounts,
               };
             });
+            if (subtasksMilestoneToHeal.length > 0) {
+              subtasksMilestoneToHeal.forEach((st) => {
+                saveTaskToFirebase(st).catch(console.error);
+              });
+            }
+
             setTasks(reconciledTasks);
             setTimeout(() => {
               saveLocalTasksCache(reconciledTasks);
@@ -2601,7 +2628,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Task Management
   const addTask = (taskData: Omit<Task, 'id' | 'orderInMilestone'>): Task => {
-    const milestoneTasks = tasks.filter((t) => t.milestoneId === taskData.milestoneId);
+    // Subtask always inherits its Main task's Milestone
+    const parentForNewSub = taskData.subtaskParentId
+      ? tasks.find((p) => p.id === taskData.subtaskParentId)
+      : undefined;
+    const effectiveMilestoneId = parentForNewSub
+      ? parentForNewSub.milestoneId || ''
+      : taskData.milestoneId || '';
+
+    const milestoneTasks = tasks.filter((t) => t.milestoneId === effectiveMilestoneId);
     const nowIso = new Date().toISOString();
     const authorName = authSession?.name || 'Admin';
     const authorAccount = authSession?.account || 'Admin';
@@ -2610,7 +2645,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const isCreatingGroup = Boolean(taskData.isParentTask);
 
     const assignedCode = taskData.code || generateNextTaskCode({
-      milestoneId: taskData.milestoneId,
+      milestoneId: effectiveMilestoneId,
       role: taskData.role,
       isSubtask: Boolean(taskData.isSubtask || taskData.subtaskParentId),
       subtaskParentId: taskData.subtaskParentId,
@@ -2647,6 +2682,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const newTask: Task = {
       ...taskData,
+      milestoneId: effectiveMilestoneId,
       code: assignedCode,
       title: safeTitle,
       id: `tsk-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`,
@@ -2794,7 +2830,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const src = workingList.find((t) => t.id === existingId);
       if (!src) return;
       const nextSubCode = generateNextTaskCode({
-        milestoneId: src.milestoneId || newGroup.milestoneId,
+        milestoneId: newGroup.milestoneId,
         role: src.role || newGroup.role,
         isSubtask: true,
         subtaskParentId: newGroup.id,
@@ -2813,6 +2849,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
       const updatedSrc: Task = {
         ...src,
+        milestoneId: newGroup.milestoneId,
         code: nextSubCode,
         isSubtask: true,
         subtaskParentId: newGroup.id,
@@ -3019,7 +3056,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const listWithGroup = [...tasks, newGroup];
     const nextSubCode = generateNextTaskCode({
-      milestoneId: sourceTask.milestoneId,
+      milestoneId: targetMilestoneId,
       role: sourceTask.role,
       isSubtask: true,
       subtaskParentId: newGroup.id,
@@ -3040,6 +3077,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const updatedSource: Task = {
       ...sourceTask,
+      milestoneId: targetMilestoneId,
       code: nextSubCode,
       isSubtask: true,
       subtaskParentId: newGroup.id,
@@ -3195,12 +3233,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         safeUpdates.year = selectedYear;
       }
 
-      // Hierarchical Task Code Management
+      // Hierarchical Task Code & Subtask->Parent Milestone Inheritance
       let nextCode = safeUpdates.code !== undefined ? safeUpdates.code : t.code;
       const isBecomingSubtask = safeUpdates.subtaskParentId && safeUpdates.subtaskParentId !== t.subtaskParentId;
       const isDetachingSubtask =
         (safeUpdates.subtaskParentId === '' || safeUpdates.subtaskParentId === null || safeUpdates.isSubtask === false) &&
         Boolean(t.subtaskParentId);
+      const effectiveParentIdForMilestone = isBecomingSubtask
+        ? safeUpdates.subtaskParentId
+        : isDetachingSubtask
+        ? undefined
+        : safeUpdates.subtaskParentId !== undefined
+        ? safeUpdates.subtaskParentId
+        : t.subtaskParentId;
+      // Whenever a task is attached to a Main task, it strictly follows that Main task's Milestone
+      if (effectiveParentIdForMilestone) {
+        const parentTaskObj = tasks.find((p) => p.id === effectiveParentIdForMilestone);
+        if (parentTaskObj) {
+          const parentMsId = parentTaskObj.milestoneId || '';
+          if (isBecomingSubtask || (safeUpdates.milestoneId !== undefined && safeUpdates.milestoneId !== parentMsId)) {
+            safeUpdates.milestoneId = parentMsId;
+          }
+        }
+      }
       const isMilestoneChanged = safeUpdates.milestoneId !== undefined && safeUpdates.milestoneId !== t.milestoneId;
       const isRoleChanged = safeUpdates.role !== undefined && safeUpdates.role !== t.role;
 
@@ -3358,23 +3413,62 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     });
 
-    // Propagate parent code change to child subtasks
-    if (targetTaskUpdated && currentTaskBeforeUpdate?.code && (targetTaskUpdated as Task).code !== currentTaskBeforeUpdate.code) {
-      const newParentCode = (targetTaskUpdated as Task).code;
-      if (newParentCode) {
-        const baseParentCode = newParentCode.split('.')[0];
+    // Propagate Main task milestoneId and/or code changes to ALL child subtasks
+    if (targetTaskUpdated) {
+      const updatedParent = targetTaskUpdated as Task;
+      const parentCodeChanged =
+        Boolean(currentTaskBeforeUpdate?.code) && updatedParent.code !== currentTaskBeforeUpdate?.code;
+      const parentMilestoneChanged =
+        (updatedParent.milestoneId || '') !== (currentTaskBeforeUpdate?.milestoneId || '');
+
+      if (parentCodeChanged || parentMilestoneChanged) {
+        const newParentCode = updatedParent.code || '';
+        const baseParentCode = newParentCode ? newParentCode.split('.')[0] : '';
+        const newParentMilestoneId = updatedParent.milestoneId || '';
+        const targetMilestoneObj = newParentMilestoneId
+          ? milestones.find((m) => m.id === newParentMilestoneId)
+          : undefined;
+        const msChangeSummary = targetMilestoneObj
+          ? `Chuyển vào Milestone "${targetMilestoneObj.title}" theo Main task`
+          : `Đưa ra Ngoài Milestone theo Main task`;
+
         const childrenToSync: Task[] = [];
+        let subSeq = 0;
         updated = updated.map((item) => {
           if (item.subtaskParentId === id) {
+            subSeq += 1;
             const parsed = parseTaskCode(item.code);
-            const subIdx = parsed?.subIndex || 1;
-            const newChildCode = `${baseParentCode}.${String(subIdx).padStart(2, '0')}`;
-            if (item.code !== newChildCode) {
+            const subIdx = parsed?.subIndex || subSeq;
+            const newChildCode =
+              baseParentCode && parentCodeChanged
+                ? `${baseParentCode}.${String(subIdx).padStart(2, '0')}`
+                : item.code;
+            const childMilestoneDiff = (item.milestoneId || '') !== newParentMilestoneId;
+            const childCodeDiff = Boolean(newChildCode && item.code !== newChildCode);
+
+            if (childMilestoneDiff || childCodeDiff) {
+              const childLogs = Array.isArray(item.activityLogs) ? item.activityLogs : [];
+              const cascadeLog: TaskActivityLog | null = childMilestoneDiff
+                ? {
+                    id: `log-${Date.now()}-${subSeq}-${Math.random().toString(36).substring(2, 6)}`,
+                    timestamp: nowIso,
+                    authorName,
+                    authorAccount,
+                    authorRole,
+                    actionType: 'GENERAL_UPDATE',
+                    summary: childCodeDiff
+                      ? `${msChangeSummary} • Mã task: "${item.code || 'Chưa có'}" ➔ "${newChildCode}"`
+                      : msChangeSummary,
+                  }
+                : null;
+
               const childUpdated: Task = {
                 ...item,
+                milestoneId: newParentMilestoneId,
                 code: newChildCode,
                 updatedAt: nowIso,
                 updatedBy: updaterDisplay,
+                activityLogs: cascadeLog ? [cascadeLog, ...childLogs] : childLogs,
               };
               childrenToSync.push(childUpdated);
               return childUpdated;

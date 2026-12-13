@@ -1936,6 +1936,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                                   setSubtaskParentId(p.id);
                                   setSubtaskParentTitle(p.title);
                                   setSubtaskReviewerAccount(p.assigneeAccount || p.subtaskReviewerAccount || '');
+                                  setMilestoneId(p.milestoneId || '');
                                 }
                               }
                             }}
@@ -2200,7 +2201,18 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                         <label className="text-slate-400 dark:text-slate-400 block mb-1 text-[11px] font-medium">
                           Cột mốc Milestone:
                         </label>
-                        {isMember && !task && !initialMilestoneId ? (
+                        {isSubtaskMode && subtaskParentId ? (
+                          <div className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 rounded-xl px-3 py-2 text-slate-700 dark:text-slate-300 text-xs font-semibold flex items-center justify-between gap-2 shadow-2xs">
+                            <span className="truncate">
+                              {milestoneId
+                                ? `🚩 ${milestones.find((m) => m.id === milestoneId)?.title || 'Milestone'}`
+                                : '📌 Ngoài Milestone (Task tự do)'}
+                            </span>
+                            <span className="text-[10px] text-[#1890FF] dark:text-sky-300 bg-[rgba(24,144,255,0.10)] dark:bg-sky-950/60 px-1.5 py-0.5 rounded-md font-medium shrink-0">
+                              Theo Main task
+                            </span>
+                          </div>
+                        ) : isMember && !task && !initialMilestoneId ? (
                           <div className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 rounded-xl px-3 py-2 text-slate-700 dark:text-slate-300 text-xs font-semibold flex items-center justify-between gap-2 shadow-2xs">
                             <span className="truncate">📌 Không gán Milestone (Task tự do)</span>
                             <span className="text-[10px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 border border-amber-200/80 dark:border-amber-800 px-1.5 py-0.5 rounded-md font-medium shrink-0">
