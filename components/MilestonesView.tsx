@@ -1,5 +1,4 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { createPortal } from 'react-dom';
 import { useApp } from '../context/AppContext';
 import {
   parseSahoRoute,
@@ -62,9 +61,9 @@ import {
   ArrowRight,
   Hand,
   User as UserIcon,
-  MoreVertical,
 } from 'lucide-react';
 import { Dropdown } from './common/Dropdown';
+import { ActionMenu, ActionMenuItem } from './common/ActionMenu';
 import { DatePicker } from './common/DatePicker';
 import { SahoCheckbox, SahoProgressLine, SahoStatusTag } from './common/SahoControls';
 import { UserAvatar } from './common/UserAvatar';
@@ -73,6 +72,7 @@ import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
 import { RoleUnassignedMembersTag } from './common/RoleUnassignedMembersTag';
 import { FormattedTaskTitle } from './common/FormattedTaskTitle';
 import { stripMarkdownForSearch } from '../lib/textFormattingHelper';
+import { usePinnedAccordion } from '../hooks/usePinnedAccordion';
 import { AssignTaskToMemberModal } from './common/AssignTaskToMemberModal';
 
 // Helper to parse deliverable lines/bullets/commas into individual clean items
@@ -345,6 +345,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
   const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [parentTaskForSubtask, setParentTaskForSubtask] = useState<Task | null>(null);
   const [collapsedParentIds, setCollapsedParentIds] = useState<Set<string>>(new Set());
+  const { bottomCushion: accordionBottomCushion, prepareToggle: prepareAccordionToggle } = usePinnedAccordion();
   const [targetMilestoneId, setTargetMilestoneId] = useState<string>('');
   const [isTaskModalOpen, setIsTaskModalOpen] = useState(false);
   const [viewingDetailTask, setViewingDetailTask] = useState<Task | null>(null);
@@ -352,6 +353,27 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
   const [discussingTask, setDiscussingTask] = useState<Task | null>(null);
 
   const toggleParentCollapse = (parentId: string) => {
+    const isCurrentlyCollapsed = collapsedParentIds.has(parentId);
+    const willCollapse = !isCurrentlyCollapsed;
+
+    let subtreeHeight = 0;
+    if (typeof document !== 'undefined') {
+      const safeId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(parentId)
+          : parentId.replace(/"/g, '\\"');
+      const panel = document.querySelector<HTMLElement>(`[data-subtask-panel-for="${safeId}"]`);
+      if (panel) {
+        if (willCollapse) {
+          subtreeHeight = panel.getBoundingClientRect().height;
+        } else {
+          const inner = panel.querySelector<HTMLElement>('[data-subtask-panel-inner]');
+          subtreeHeight = inner ? inner.scrollHeight : 120;
+        }
+      }
+    }
+    prepareAccordionToggle(willCollapse, subtreeHeight || 120);
+
     setCollapsedParentIds((prev) => {
       const next = new Set(prev);
       if (next.has(parentId)) {
@@ -628,61 +650,90 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
     );
   };
 
-  // Floating 3-dots action menu state (rendered via Portal to avoid card overflow clipping)
-  const [openActionMenu, setOpenActionMenu] = useState<{
-    task: Task;
-    milestoneId?: string;
-    isNestedSubtask?: boolean;
-    top: number;
-    left: number;
-  } | null>(null);
-  const actionMenuRef = useRef<HTMLDivElement | null>(null);
+  // Build action menu items for each Milestone/Adhoc task row (using shared ActionMenu component)
+  const buildTaskActionMenuItems = (
+    menuTask: Task,
+    menuMsId?: string,
+    menuIsSub?: boolean
+  ): ActionMenuItem[] => {
+    const menuUnread = hasUnreadNote(menuTask);
+    const menuCanEdit = canEditTask(menuTask) || isUserAdminOrPM(currentUser);
 
-  useEffect(() => {
-    if (!openActionMenu) return;
-    const handleMouseDown = (e: MouseEvent) => {
-      if (actionMenuRef.current && actionMenuRef.current.contains(e.target as Node)) return;
-      setOpenActionMenu(null);
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenActionMenu(null);
-    };
-    const handleScrollOrResize = () => setOpenActionMenu(null);
+    const items: ActionMenuItem[] = [
+      {
+        key: 'notes',
+        label: 'Ghi chú & Trao đổi',
+        icon: (
+          <MessageSquare
+            className={`w-3.5 h-3.5 ${
+              menuUnread ? 'text-amber-500' : menuTask.notes ? 'text-[#1890FF]' : 'text-[#838899]'
+            }`}
+          />
+        ),
+        badge: menuUnread ? (
+          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">
+            Mới
+          </span>
+        ) : menuTask.notes ? (
+          <span className="w-1.5 h-1.5 rounded-full bg-[#1890FF]" />
+        ) : undefined,
+        onClick: () => {
+          markNoteAsRead(menuTask.id, menuTask.notes);
+          setDiscussingTask(menuTask);
+        },
+      },
+    ];
 
-    document.addEventListener('mousedown', handleMouseDown);
-    document.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('scroll', handleScrollOrResize, true);
-    window.addEventListener('resize', handleScrollOrResize);
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown);
-      document.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('scroll', handleScrollOrResize, true);
-      window.removeEventListener('resize', handleScrollOrResize);
-    };
-  }, [openActionMenu]);
+    if (menuCanEdit) {
+      if (
+        !menuIsSub &&
+        (Boolean(menuTask.isParentTask) || tasks.some((st) => st.subtaskParentId === menuTask.id))
+      ) {
+        items.push({
+          key: 'add-subtask',
+          label: 'Tạo subtask mới',
+          icon: <CornerDownRight className="w-3.5 h-3.5 text-[#838899]" />,
+          dataTour: 'quick-add-subtask-btn',
+          onClick: () => {
+            setParentTaskForSubtask(menuTask);
+            setEditingTask(null);
+            setTargetMilestoneId(menuTask.milestoneId || menuMsId || '');
+            setModalInitialRole(menuTask.role);
+            setIsTaskModalOpen(true);
+          },
+        });
+      }
 
-  const handleToggleTaskActionMenu = (
-    e: React.MouseEvent<HTMLButtonElement>,
-    task: Task,
-    milestoneId?: string,
-    isNestedSubtask?: boolean
-  ) => {
-    e.stopPropagation();
-    if (openActionMenu?.task.id === task.id) {
-      setOpenActionMenu(null);
-      return;
+      items.push({
+        key: 'duplicate',
+        label: 'Nhân bản task',
+        icon: <Copy className="w-3.5 h-3.5 text-[#838899]" />,
+        onClick: () => duplicateTask(menuTask.id),
+      });
+
+      items.push({
+        key: 'edit',
+        label: 'Chỉnh sửa task',
+        icon: <Edit2 className="w-3.5 h-3.5 text-[#838899]" />,
+        onClick: () => {
+          setEditingTask(menuTask);
+          setTargetMilestoneId(menuTask.milestoneId || menuMsId || '');
+          setModalInitialRole(menuTask.role);
+          setIsTaskModalOpen(true);
+        },
+      });
+
+      items.push({
+        key: 'delete',
+        label: 'Chuyển vào thùng rác',
+        icon: <Trash2 className="w-3.5 h-3.5" />,
+        danger: true,
+        dividerBefore: true,
+        onClick: () => handleDeleteTaskFromMilestone(menuTask),
+      });
     }
-    const rect = e.currentTarget.getBoundingClientRect();
-    const menuWidth = 208;
-    const estimatedHeight = canEditTask(task) || isUserAdminOrPM(currentUser) ? 216 : 56;
-    const spaceBelow = window.innerHeight - rect.bottom;
-    const openUp = spaceBelow < estimatedHeight + 12 && rect.top > estimatedHeight;
-    const top = openUp
-      ? Math.max(12, rect.top - estimatedHeight - 6)
-      : Math.min(window.innerHeight - estimatedHeight - 12, rect.bottom + 6);
-    const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12));
 
-    setOpenActionMenu({ task, milestoneId, isNestedSubtask, top, left });
+    return items;
   };
 
   // Helper to sort active (non-Done) tasks: Newly created tasks on top!
@@ -1191,10 +1242,12 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
           title={isDone ? 'Bấm để xem chi tiết task đã hoàn thành' : 'Kéo thả để sắp xếp thứ tự ưu tiên, hoặc bấm để xem chi tiết'}
         >
           {/* Minimal tree connector lines — starts cleanly below parent checkbox */}
-          {!isNestedSubtask && showTreeStemDown && (
+          {!isNestedSubtask && visibleChildSubtasks.length > 0 && (
             <span
               aria-hidden="true"
-              className={`pointer-events-none absolute ${treeLeftClass} top-[calc(50%+13px)] bottom-0 w-[1.5px] bg-[#D0D5DF] dark:bg-slate-700`}
+              className={`pointer-events-none absolute ${treeLeftClass} top-[calc(50%+13px)] bottom-0 w-[1.5px] bg-[#D0D5DF] dark:bg-slate-700 transition-opacity duration-200 ${
+                showTreeStemDown ? 'opacity-100' : 'opacity-0'
+              }`}
             />
           )}
           {isNestedSubtask && (
@@ -1302,7 +1355,11 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
                     className="w-5 h-5 rounded-[6px] flex items-center justify-center hover:bg-[rgba(24,144,255,0.1)] text-[#1890FF] transition cursor-pointer shrink-0"
                     title={isCollapsed ? `Mở rộng ${taskSubtasks.length} subtask` : 'Thu gọn subtask'}
                   >
-                    {isCollapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                        isCollapsed ? '-rotate-90' : 'rotate-0'
+                      }`}
+                    />
                   </button>
                 )}
                 <span
@@ -1519,25 +1576,18 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
                 ) : null
               )}
 
-              {/* 3-Dots Action Menu Trigger (Figma Table Action Column) */}
-              <button
-                type="button"
-                onClick={(e) => handleToggleTaskActionMenu(e, t, milestoneId, isNestedSubtask)}
-                className={`relative w-7 h-7 rounded-[6px] flex items-center justify-center transition active:scale-95 cursor-pointer shrink-0 ${
-                  openActionMenu?.task.id === t.id
-                    ? 'bg-[#E6F7FF] text-[#1890FF] dark:bg-sky-950/70'
-                    : isUnread
+              {/* 3-Dots Action Menu Trigger (Shared ActionMenu) */}
+              <ActionMenu
+                items={buildTaskActionMenuItems(t, milestoneId, isNestedSubtask)}
+                size="sm"
+                hasAlertDot={isUnread}
+                buttonClassName={
+                  isUnread
                     ? 'bg-amber-100 text-amber-800 hover:bg-amber-200 dark:bg-amber-950/60 dark:text-amber-300'
-                    : 'text-[#838899] hover:text-[#1D202A] hover:bg-[#F3F4F7] dark:hover:bg-slate-800'
-                }`}
+                    : undefined
+                }
                 title={isUnread ? 'Thao tác (có trao đổi mới chưa đọc)' : 'Thao tác'}
-                aria-label="Mở menu thao tác"
-              >
-                <MoreVertical className="w-4 h-4" />
-                {isUnread && (
-                  <span className="absolute top-0.5 right-0.5 w-2 h-2 bg-[#FF4D4F] rounded-full ring-2 ring-white dark:ring-slate-900" />
-                )}
-              </button>
+              />
             </div>
           </div>
         </div>
@@ -1746,40 +1796,47 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={(e) => handleToggleTaskActionMenu(e, t, milestoneId, isNestedSubtask)}
-                className={`relative w-7 h-7 rounded-[6px] flex items-center justify-center transition active:scale-95 cursor-pointer ${
-                  openActionMenu?.task.id === t.id
-                    ? 'bg-[#E6F7FF] text-[#1890FF]'
-                    : isUnread
+              <ActionMenu
+                items={buildTaskActionMenuItems(t, milestoneId, isNestedSubtask)}
+                size="sm"
+                hasAlertDot={isUnread}
+                buttonClassName={
+                  isUnread
                     ? 'bg-amber-100 text-amber-800'
                     : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#838899]'
-                }`}
-                title="Thao tác"
-              >
-                <MoreVertical className="w-4 h-4" />
-                {isUnread && (
-                  <span className="absolute top-0.5 right-0.5 w-2 h-2 bg-[#FF4D4F] rounded-full ring-2 ring-white" />
-                )}
-              </button>
+                }
+              />
             </div>
           </div>
         </div>
 
-        {/* NESTED SUBTASKS ACCORDION LIST */}
-        {showTreeStemDown && (
-          visibleChildSubtasks.map((st, sIdx) =>
-            renderTaskRow(
-              st,
-              sIdx,
-              st.status === 'Done' || (st.completionPercentage || 0) >= 100,
-              milestoneId,
-              true,
-              sIdx === visibleChildSubtasks.length - 1,
-              canDragRow
-            )
-          )
+        {/* NESTED SUBTASKS ACCORDION LIST (Smooth slide up/down) */}
+        {visibleChildSubtasks.length > 0 && (
+          <div
+            data-subtask-panel-for={t.id}
+            aria-hidden={!showTreeStemDown || undefined}
+            className={`grid transition-[grid-template-rows,opacity] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              showTreeStemDown
+                ? 'grid-rows-[1fr] opacity-100'
+                : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+            }`}
+          >
+            <div className="overflow-hidden min-h-0">
+              <div data-subtask-panel-inner>
+                {visibleChildSubtasks.map((st, sIdx) =>
+                  renderTaskRow(
+                    st,
+                    sIdx,
+                    st.status === 'Done' || (st.completionPercentage || 0) >= 100,
+                    milestoneId,
+                    true,
+                    sIdx === visibleChildSubtasks.length - 1,
+                    canDragRow
+                  )
+                )}
+              </div>
+            </div>
+          </div>
         )}
       </React.Fragment>
     );
@@ -1824,7 +1881,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
   }, [filteredMilestones, filteredAdhocTasks, tasks, adminSelectedRole, assigneeFilter, searchQuery]);
 
   return (
-    <div className="space-y-4">
+    <div style={{ overflowAnchor: 'none' }} className="space-y-4">
       {/* Header Banner + Saho KPI Stat Strip (matching Figma Page-Employee-Profile & WorkScheduleTable) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5 items-stretch">
         {/* Left Hero Card (6 cols on xl) */}
@@ -2954,112 +3011,10 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
         );
       })()}
 
-      {/* Floating 3-Dots Task Action Menu (Portal) */}
-      {openActionMenu &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          (() => {
-            const { task: menuTask, milestoneId: menuMsId, isNestedSubtask: menuIsSub, top, left } = openActionMenu;
-            const menuUnread = hasUnreadNote(menuTask);
-            const menuCanEdit = canEditTask(menuTask) || isUserAdminOrPM(currentUser);
-
-            return (
-              <div
-                ref={actionMenuRef}
-                style={{ top, left }}
-                onClick={(e) => e.stopPropagation()}
-                className="fixed z-[9999] w-52 bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[10px] shadow-[0_8px_24px_rgba(29,32,42,0.12)] py-1.5 text-xs select-none"
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    markNoteAsRead(menuTask.id, menuTask.notes);
-                    setDiscussingTask(menuTask);
-                    setOpenActionMenu(null);
-                  }}
-                  className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-[#1D202A] dark:text-slate-200 hover:bg-[#F8FAFB] dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <MessageSquare className={`w-3.5 h-3.5 ${menuUnread ? 'text-amber-500' : menuTask.notes ? 'text-[#1890FF]' : 'text-[#838899]'}`} />
-                    <span className="font-medium">Ghi chú & Trao đổi</span>
-                  </span>
-                  {menuUnread ? (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">
-                      Mới
-                    </span>
-                  ) : menuTask.notes ? (
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#1890FF]" />
-                  ) : null}
-                </button>
-
-                {menuCanEdit && (
-                  <>
-                    {!menuIsSub && (Boolean(menuTask.isParentTask) || tasks.some((st) => st.subtaskParentId === menuTask.id)) && (
-                      <button
-                        type="button"
-                        data-tour="quick-add-subtask-btn"
-                        onClick={() => {
-                          setParentTaskForSubtask(menuTask);
-                          setEditingTask(null);
-                          setTargetMilestoneId(menuTask.milestoneId || menuMsId || '');
-                          setModalInitialRole(menuTask.role);
-                          setIsTaskModalOpen(true);
-                          setOpenActionMenu(null);
-                        }}
-                        className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-[#1D202A] dark:text-slate-200 hover:bg-[#F8FAFB] dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                      >
-                        <CornerDownRight className="w-3.5 h-3.5 text-[#838899]" />
-                        <span className="font-medium">Tạo subtask mới</span>
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        duplicateTask(menuTask.id);
-                        setOpenActionMenu(null);
-                      }}
-                      className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-[#1D202A] dark:text-slate-200 hover:bg-[#F8FAFB] dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                    >
-                      <Copy className="w-3.5 h-3.5 text-[#838899]" />
-                      <span className="font-medium">Nhân bản task</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingTask(menuTask);
-                        setTargetMilestoneId(menuTask.milestoneId || menuMsId || '');
-                        setModalInitialRole(menuTask.role);
-                        setIsTaskModalOpen(true);
-                        setOpenActionMenu(null);
-                      }}
-                      className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-[#1D202A] dark:text-slate-200 hover:bg-[#F8FAFB] dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                    >
-                      <Edit2 className="w-3.5 h-3.5 text-[#838899]" />
-                      <span className="font-medium">Chỉnh sửa task</span>
-                    </button>
-
-                    <div className="my-1 border-t border-[#E8E9EF] dark:border-slate-800" />
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenActionMenu(null);
-                        handleDeleteTaskFromMilestone(menuTask);
-                      }}
-                      className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.08)] transition-colors cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span className="font-medium">Chuyển vào thùng rác</span>
-                    </button>
-                  </>
-                )}
-              </div>
-            );
-          })(),
-          document.body
-        )}
+      {/* Dynamic bottom cushion so collapsing Main tasks near the bottom never shifts their position */}
+      {accordionBottomCushion > 0 && (
+        <div style={{ height: accordionBottomCushion }} aria-hidden="true" />
+      )}
 
       {/* Task Discussion Modal (Only Notes & Stream) */}
       <TaskDiscussionModal
