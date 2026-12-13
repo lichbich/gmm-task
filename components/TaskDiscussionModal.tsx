@@ -47,7 +47,6 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
 
   const [notesText, setNotesText] = useState('');
   const [quickComment, setQuickComment] = useState('');
-  const [isSaved, setIsSaved] = useState(false);
   const [editingNoteIndex, setEditingNoteIndex] = useState<number | null>(null);
   const [editingNoteText, setEditingNoteText] = useState('');
   const [replyingTo, setReplyingTo] = useState<{
@@ -94,7 +93,6 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
     if (activeTask) {
       setNotesText(activeTask.notes || '');
       setQuickComment('');
-      setIsSaved(false);
       setEditingNoteIndex(null);
       setEditingNoteText('');
       setReplyingTo(null);
@@ -206,8 +204,6 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
     setQuickComment('');
     setReplyingTo(null);
     scrollToBottom('smooth');
-    setIsSaved(true);
-    setTimeout(() => setIsSaved(false), 2500);
   };
 
   const handleStartEdit = (index: number, currentBody: string) => {
@@ -232,8 +228,6 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
     updateTaskNotes(activeTask.id, updated, { isEdit: true, skipNotification: true });
     setEditingNoteIndex(null);
     setEditingNoteText('');
-    setIsSaved(true);
-    setTimeout(() => setIsSaved(false), 2500);
   };
 
   const handleRecallNote = (index: number) => {
@@ -333,6 +327,14 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
               onChange={setQuickComment}
               users={users}
               mentionPlacement="top"
+              mentionContext={{
+                currentUser,
+                taskRole: activeTask.role,
+                createdBy: activeTask.createdBy,
+                assigneeAccount: activeTask.assigneeAccount,
+                supporterAccounts: activeTask.supporterAccounts,
+                notesText,
+              }}
               placeholder={
                 replyingTo
                   ? `Trả lời @${replyingTo.author} (Gõ @ để tag)...`
@@ -350,12 +352,6 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
               <span>Gửi</span>
             </button>
           </form>
-
-          {isSaved && (
-            <div className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold flex items-center gap-1.5 animate-fade-in">
-              <CheckCircle className="w-3.5 h-3.5" /> Đã lưu &amp; đồng bộ trao đổi thành công!
-            </div>
-          )}
 
           {/* Modal Footer Controls */}
           <div className="flex items-center justify-between pt-1">
@@ -507,6 +503,14 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
                             onChange={setEditingNoteText}
                             users={users}
                             mentionPlacement="top"
+                            mentionContext={{
+                              currentUser,
+                              taskRole: activeTask.role,
+                              createdBy: activeTask.createdBy,
+                              assigneeAccount: activeTask.assigneeAccount,
+                              supporterAccounts: activeTask.supporterAccounts,
+                              notesText,
+                            }}
                             placeholder="Nhập nội dung ghi chú chỉnh sửa (Gõ @ để tag thành viên)..."
                             className="w-full bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 rounded-xl p-2.5 text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 resize-none leading-relaxed"
                             autoFocus

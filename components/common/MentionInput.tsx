@@ -1,8 +1,31 @@
 'use client';
 
 import React, { useState, useRef, useEffect, useCallback, useImperativeHandle, forwardRef } from 'react';
-import { User, getUserRoleColorClass } from '../../types/task';
+import {
+  User,
+  getUserRoleColorClass,
+  getUserLevelRank,
+  isSpecializationMatchingRole,
+} from '../../types/task';
+import { parseNoteLine } from '../../lib/notesHelper';
 import { UserAvatar } from './UserAvatar';
+
+export interface MentionContext {
+  /** Logged-in user (always excluded from suggestions) */
+  currentUser?: User | null;
+  /** Role / team code of the current task or ticket (e.g. 'DES', 'FE', 'BA') */
+  taskRole?: string;
+  /** Creator raw string (e.g. "Đoàn Trọng Lịch (@LichDT)") or account code */
+  createdBy?: string;
+  /** Primary assignee account of the task/ticket */
+  assigneeAccount?: string;
+  /** Collaborator / supporter accounts on the task */
+  supporterAccounts?: string[];
+  /** Raw task notes stream (used to derive recent active chatters automatically) */
+  notesText?: string;
+  /** Explicit ordered list of active chatter accounts (most recent first), e.g. from ticket comments */
+  activeChatters?: string[];
+}
 
 export interface MentionInputProps {
   value: string;
@@ -19,6 +42,7 @@ export interface MentionInputProps {
   autoFocus?: boolean;
   users: User[];
   mentionPlacement?: 'top' | 'bottom';
+  mentionContext?: MentionContext;
   id?: string;
 }
 
@@ -26,6 +50,64 @@ export interface MentionInputHandle {
   focus: () => void;
   blur: () => void;
   getElement: () => HTMLInputElement | HTMLTextAreaElement | null;
+}
+
+/**
+ * Resolves a creator string (e.g. "LichDT", "Đoàn Trọng Lịch (@LichDT)", "QuynhNV (Leader)")
+ * to a normalized lowercase account code matching `users`.
+ */
+function resolveAccountFromRaw(raw: string | undefined, users: User[]): string | null {
+  if (!raw || !raw.trim()) return null;
+  const trimmed = raw.trim();
+
+  // 1. Direct "@Account" match inside string
+  const atMatch = trimmed.match(/@([a-zA-Z0-9._-]+)/);
+  if (atMatch) {
+    const accLower = atMatch[1].trim().toLowerCase();
+    const matched = users.find((u) => u.account && u.account.trim().toLowerCase() === accLower);
+    if (matched) return matched.account.trim().toLowerCase();
+    return accLower;
+  }
+
+  const lower = trimmed.toLowerCase();
+
+  // 2. Exact account match
+  const exactAcc = users.find((u) => u.account && u.account.trim().toLowerCase() === lower);
+  if (exactAcc) return exactAcc.account.trim().toLowerCase();
+
+  // 3. Exact or substring match against user name / account (prefer longer matches to avoid partial collisions)
+  const sortedByNameLen = [...users].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
+  const byNameOrAcc = sortedByNameLen.find(
+    (u) =>
+      (u.name && u.name.trim().length > 1 && lower.includes(u.name.trim().toLowerCase())) ||
+      (u.account && u.account.trim().length > 1 && lower.includes(u.account.trim().toLowerCase()))
+  );
+  return byNameOrAcc ? byNameOrAcc.account.trim().toLowerCase() : null;
+}
+
+/**
+ * Extracts active chatter accounts (most recent speaker first) from a task's formatted notes stream.
+ */
+function extractRecentChattersFromNotes(notesText: string | undefined, users: User[]): string[] {
+  if (!notesText || !notesText.trim()) return [];
+  const lines = notesText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const parsed = parseNoteLine(lines[i], null);
+    if (!parsed.isTagged || !parsed.baseAuthor) continue;
+    const accLower = resolveAccountFromRaw(parsed.baseAuthor, users);
+    if (accLower && !seen.has(accLower)) {
+      seen.add(accLower);
+      ordered.push(accLower);
+    }
+  }
+  return ordered;
 }
 
 export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
@@ -45,6 +127,7 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
       autoFocus = false,
       users = [],
       mentionPlacement = 'top',
+      mentionContext,
       id,
     },
     ref
@@ -64,43 +147,160 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
       getElement: () => inputRef.current,
     }));
 
-    // Filter active and non-disabled users
+    // Smart prioritized, self-excluding, already-mentioned-excluding user suggestions
     const filteredUsers = React.useMemo(() => {
       if (!isOpen) return [];
-      const cleanQ = query.trim().toLowerCase();
-      const activeList = users.filter((u) => !u.disabled && u.status !== 'disabled');
 
-      if (!cleanQ) {
-        return activeList.slice(0, 7);
+      const activeList = users.filter((u) => !u.disabled && u.status !== 'disabled');
+      const currentUser = mentionContext?.currentUser;
+      const selfAccLower = currentUser?.account?.trim().toLowerCase() || '';
+      const selfId = currentUser?.id || '';
+
+      // 1. Collect accounts already @mentioned elsewhere in the current input value
+      const alreadyMentioned = new Set<string>();
+      const activeEnd =
+        mentionStartIndex >= 0 ? mentionStartIndex + 1 + query.length : value.length;
+      const textOutsideActiveToken =
+        mentionStartIndex >= 0
+          ? `${value.slice(0, mentionStartIndex)} ${value.slice(activeEnd)}`
+          : value;
+      const mentionRegex = /(?:^|\s)@([a-zA-Z0-9._-]+)/g;
+      let m: RegExpExecArray | null;
+      while ((m = mentionRegex.exec(textOutsideActiveToken)) !== null) {
+        if (m[1]) alreadyMentioned.add(m[1].trim().toLowerCase());
       }
 
-      return activeList
-        .filter((u) => {
-          const matchAcc = (u.account || '').toLowerCase().includes(cleanQ);
-          const matchName = (u.name || '').toLowerCase().includes(cleanQ);
-          const matchSpec = (u.specializations || []).some((s) => s.toLowerCase().includes(cleanQ));
-          const matchRole = (u.role || '').toLowerCase().includes(cleanQ);
-          return matchAcc || matchName || matchSpec || matchRole;
-        })
-        .slice(0, 7);
-    }, [users, isOpen, query]);
+      // 2. Build context priority sets
+      const activeChatterOrder = new Map<string, number>();
+      const pushChatter = (acc: string | null | undefined) => {
+        if (!acc) return;
+        const clean = acc.trim().toLowerCase();
+        if (!clean || clean === selfAccLower) return;
+        if (!activeChatterOrder.has(clean)) {
+          activeChatterOrder.set(clean, activeChatterOrder.size);
+        }
+      };
+
+      if (mentionContext?.activeChatters && mentionContext.activeChatters.length > 0) {
+        mentionContext.activeChatters.forEach((acc) => pushChatter(acc));
+      }
+      if (mentionContext?.notesText) {
+        extractRecentChattersFromNotes(mentionContext.notesText, activeList).forEach((acc) =>
+          pushChatter(acc)
+        );
+      }
+
+      const creatorAccLower = resolveAccountFromRaw(mentionContext?.createdBy, activeList) || '';
+      const assigneeAccLower = mentionContext?.assigneeAccount?.trim().toLowerCase() || '';
+      const supporterSet = new Set(
+        (mentionContext?.supporterAccounts || [])
+          .map((s) => String(s || '').trim().toLowerCase())
+          .filter(Boolean)
+      );
+
+      const taskRole = mentionContext?.taskRole?.trim() || '';
+      const currentUserSpecs = currentUser?.specializations || [];
+
+      const isUserInSameTeam = (u: User): boolean => {
+        const uSpecs = u.specializations || [];
+        if (uSpecs.length === 0) return false;
+        if (taskRole) {
+          return uSpecs.some((spec) => isSpecializationMatchingRole(spec, taskRole));
+        }
+        if (currentUserSpecs.length > 0) {
+          return uSpecs.some((spec) =>
+            currentUserSpecs.some((mySpec) => isSpecializationMatchingRole(spec, mySpec))
+          );
+        }
+        return false;
+      };
+
+      // Priority tier (lower = higher priority):
+      // 0: Active chatters currently conversing in this thread (most recent first)
+      // 1: Task/Ticket creator (whether Leader/Advisor of same team, other team, PO, or Admin)
+      // 2: Primary assignee & collab supporters on this task
+      // 3: Same team / role members
+      // 4: Other system members
+      const getPriorityScore = (u: User): [number, number, number] => {
+        const accLower = (u.account || '').trim().toLowerCase();
+        const chatterIdx = activeChatterOrder.get(accLower);
+        if (chatterIdx !== undefined) {
+          return [0, chatterIdx, getUserLevelRank(u.role)];
+        }
+        if (creatorAccLower && accLower === creatorAccLower) {
+          return [1, 0, getUserLevelRank(u.role)];
+        }
+        if (assigneeAccLower && accLower === assigneeAccLower) {
+          return [2, 0, getUserLevelRank(u.role)];
+        }
+        if (supporterSet.has(accLower)) {
+          return [2, 1, getUserLevelRank(u.role)];
+        }
+        if (isUserInSameTeam(u)) {
+          return [3, getUserLevelRank(u.role), 0];
+        }
+        return [4, getUserLevelRank(u.role), 0];
+      };
+
+      const cleanQ = query.trim().toLowerCase();
+
+      const eligible = activeList.filter((u) => {
+        const accLower = (u.account || '').trim().toLowerCase();
+        // Rule: Never suggest self
+        if ((selfAccLower && accLower === selfAccLower) || (selfId && u.id === selfId)) {
+          return false;
+        }
+        // Rule: Never suggest someone already mentioned in this message
+        if (accLower && alreadyMentioned.has(accLower)) {
+          return false;
+        }
+        if (!cleanQ) return true;
+
+        const matchAcc = accLower.includes(cleanQ);
+        const matchName = (u.name || '').toLowerCase().includes(cleanQ);
+        const matchSpec = (u.specializations || []).some((s) => s.toLowerCase().includes(cleanQ));
+        const matchRole = (u.role || '').toLowerCase().includes(cleanQ);
+        return matchAcc || matchName || matchSpec || matchRole;
+      });
+
+      eligible.sort((a, b) => {
+        const scoreA = getPriorityScore(a);
+        const scoreB = getPriorityScore(b);
+        if (scoreA[0] !== scoreB[0]) return scoreA[0] - scoreB[0];
+        if (scoreA[1] !== scoreB[1]) return scoreA[1] - scoreB[1];
+        if (scoreA[2] !== scoreB[2]) return scoreA[2] - scoreB[2];
+        if (cleanQ) {
+          const aStarts = (a.account || '').toLowerCase().startsWith(cleanQ) ? 0 : 1;
+          const bStarts = (b.account || '').toLowerCase().startsWith(cleanQ) ? 0 : 1;
+          if (aStarts !== bStarts) return aStarts - bStarts;
+        }
+        return (a.name || a.account || '').localeCompare(b.name || b.account || '', 'vi');
+      });
+
+      return eligible.slice(0, 8);
+    }, [users, isOpen, query, value, mentionStartIndex, mentionContext]);
+
+    // Keep selectedIndex within bounds if filteredUsers shrinks
+    useEffect(() => {
+      if (selectedIndex >= filteredUsers.length) {
+        setSelectedIndex(0);
+      }
+    }, [filteredUsers.length, selectedIndex]);
 
     // Check for @mention trigger at cursor position
     const checkMentionTrigger = useCallback(() => {
       const el = inputRef.current;
       if (!el) return;
 
-      const cursor = el.selectionStart ?? value.length;
-      const textBefore = value.slice(0, cursor);
+      const currentVal = el.value;
+      const cursor = el.selectionStart ?? currentVal.length;
+      const textBefore = currentVal.slice(0, cursor);
 
       // Match '@word' right before the cursor (e.g. '@' or '@Hai' or '@long')
-      // Supports Vietnamese characters in name typing
-      const match = textBefore.match(/(?:^|\s)@([a-zA-Z0-9_\u00C0-\u1EF9]*)$/);
+      const match = textBefore.match(/(?:^|\s)@([a-zA-Z0-9._\u00C0-\u1EF9-]*)$/);
 
       if (match) {
-        const fullMatch = match[0];
         const mentionText = match[1];
-        // Calculate start index of '@'
         const atIdx = cursor - mentionText.length - 1;
         setMentionStartIndex(atIdx);
         setQuery(mentionText);
@@ -109,16 +309,17 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
       } else {
         setIsOpen(false);
       }
-    }, [value]);
+    }, []);
 
     const handleSelectUser = useCallback(
       (user: User) => {
         const el = inputRef.current;
         if (!el || mentionStartIndex < 0) return;
 
-        const cursor = el.selectionStart ?? value.length;
-        const beforeAt = value.slice(0, mentionStartIndex);
-        const afterCursor = value.slice(cursor);
+        const currentVal = el.value;
+        const cursor = el.selectionStart ?? currentVal.length;
+        const beforeAt = currentVal.slice(0, mentionStartIndex);
+        const afterCursor = currentVal.slice(cursor);
 
         const mentionTag = `@${user.account} `;
         const newValue = `${beforeAt}${mentionTag}${afterCursor}`;
@@ -126,7 +327,6 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
         onChange(newValue);
         setIsOpen(false);
 
-        // Put cursor right after mentionTag
         const nextCursorPos = mentionStartIndex + mentionTag.length;
         setTimeout(() => {
           if (inputRef.current) {
@@ -135,7 +335,7 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
           }
         }, 10);
       },
-      [value, mentionStartIndex, onChange]
+      [mentionStartIndex, onChange]
     );
 
     const handleKeyDownInternal = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -192,7 +392,6 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
     };
 
     const handleKeyUp = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-      // Don't re-trigger for navigation keys
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === 'Escape') {
         return;
       }
