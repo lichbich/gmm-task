@@ -130,6 +130,85 @@ export async function POST(req: NextRequest) {
       const tokenHash = sha256Hex(token);
       const now = Date.now();
 
+      // Sanitize optional personal Quick Resources payload carried over from legacy domain localStorage
+      const rawQr = body?.quickResources;
+      const incomingPinned: string[] = Array.isArray(rawQr?.pinnedIds)
+        ? Array.from(
+            new Set(
+              rawQr.pinnedIds
+                .filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+                .slice(0, 200)
+            )
+          )
+        : [];
+      const incomingLinks = Array.isArray(rawQr?.customLinks)
+        ? rawQr.customLinks
+            .filter(
+              (l: any) =>
+                l &&
+                typeof l === 'object' &&
+                typeof l.name === 'string' &&
+                typeof l.url === 'string' &&
+                l.name.trim() &&
+                l.url.trim()
+            )
+            .slice(0, 200)
+            .map((l: any) => ({
+              id: String(l.id || `cql-${now}`),
+              name: String(l.name).trim(),
+              url: String(l.url).trim(),
+              ...(l.tool ? { tool: String(l.tool).trim() } : {}),
+              ...(l.note ? { note: String(l.note).trim() } : {}),
+              createdAt: String(l.createdAt || new Date(now).toISOString()),
+            }))
+        : [];
+
+      const quickResources =
+        incomingPinned.length > 0 || incomingLinks.length > 0
+          ? { pinnedIds: incomingPinned, customLinks: incomingLinks }
+          : undefined;
+
+      // Also persist carried Quick Resources directly into Firebase under userQuickResources/<account>
+      if (quickResources) {
+        const accKey = String(authUser.account || '')
+          .trim()
+          .toLowerCase()
+          .replace(/[.#$/\[\]\s]/g, '_');
+        if (accKey) {
+          try {
+            const qrUrl = `${FIREBASE_REST_URL}/userQuickResources/${encodeURIComponent(accKey)}.json`;
+            const existingQrRes = await fetch(qrUrl, { cache: 'no-store' });
+            const existingQr = existingQrRes.ok ? await existingQrRes.json() : null;
+            const existingPinned: string[] = Array.isArray(existingQr?.pinnedIds)
+              ? existingQr.pinnedIds.filter((x: unknown): x is string => typeof x === 'string')
+              : [];
+            const existingLinks: any[] = Array.isArray(existingQr?.customLinks)
+              ? existingQr.customLinks
+              : [];
+            const mergedPinned = Array.from(new Set([...existingPinned, ...incomingPinned]));
+            const seenUrls = new Set(
+              existingLinks.map((l) => String(l?.url || '').trim().toLowerCase())
+            );
+            const mergedLinks = [
+              ...existingLinks,
+              ...incomingLinks.filter((l: any) => !seenUrls.has(l.url.toLowerCase())),
+            ];
+            await fetch(qrUrl, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                pinnedIds: mergedPinned,
+                customLinks: mergedLinks,
+                updatedAt: new Date(now).toISOString(),
+              }),
+              cache: 'no-store',
+            });
+          } catch {
+            // Non-blocking: handoff still carries quickResources in token record
+          }
+        }
+      }
+
       const saveRes = await fetch(
         `${FIREBASE_REST_URL}/authHandoffs/${encodeURIComponent(tokenHash)}.json`,
         {
@@ -140,6 +219,7 @@ export async function POST(req: NextRequest) {
             account: authUser.account,
             createdAt: now,
             expiresAt: now + HANDOFF_TTL_MS,
+            ...(quickResources ? { quickResources } : {}),
           }),
           cache: 'no-store',
         }
@@ -196,7 +276,11 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      return NextResponse.json({ success: true, user: freshUser });
+      return NextResponse.json({
+        success: true,
+        user: freshUser,
+        ...(record.quickResources ? { quickResources: record.quickResources } : {}),
+      });
     }
 
     return NextResponse.json({ success: false, error: 'Invalid action' }, { status: 400 });

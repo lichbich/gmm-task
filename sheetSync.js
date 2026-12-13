@@ -1,16 +1,28 @@
 /** =========================================================================
  * SAHO TASK SYSTEM - GOOGLE APPS SCRIPT SYNC TOOL
- * - Đồng bộ danh sách công việc từ Firebase DB (/tasks.json, weeklyHistory và /weeklyArchives.json) vào Google Sheet
+ * - Đồng bộ danh sách công việc từ Firebase DB (/tasks.json, weeklyHistory, /weeklyArchives.json, /roles.json, /users.json) vào Google Sheet
  * - Hỗ trợ đầy đủ cả mô hình Task hợp nhất (Single-Task với weeklyHistory) lẫn dữ liệu lịch sử tuần cũ (/weeklyArchives.json)
  * - Không ghi đè hay can thiệp vào Data Validation của Google Sheet để bảo tồn 100% kiểu "Khối" (Chip)
- * - Nghiệp vụ đồng bộ chuẩn xác:
+ * - Nghiệp vụ đồng bộ chuẩn xác (đồng nhất 100% với hệ thống Saho Task v3.2+):
+ *   + Main task (Task cha):
+ *     - Main task chỉ là thư mục gom Subtask, KHÔNG chứa effort riêng và KHÔNG hiển thị trên Google Sheet.
+ *     - Chỉ hiển thị các task thực thi (task lẻ và subtask) với tên gốc gọn gàng (không chèn mũi tên ↳ rời rạc).
+ *   + Phân nhóm Role theo Prefix tên task & Thứ tự Role động từ Admin:
+ *     - Task có prefix Role nào (VD: "FE | ...", "DES | ...", "OPS | ...") luôn nằm đúng hàng Role đó
+ *       cho cả người phụ trách chính lẫn thành viên Collab (không bị nhảy sang Role phụ khác của thành viên).
+ *     - Thứ tự các nhóm Role đồng bộ trực tiếp theo trường `order` trong `/roles.json` do Admin cấu hình.
  *   + Xử lý chuyển giao tuần (Rollover):
  *     - Task 0% tiến độ nếu đã được chuyển sang tuần sau: Tự động XÓA ở tuần cũ, chỉ hiển thị ở tuần mới.
  *     - Task đã có % tiến độ (> 0%): Giữ nguyên ở tuần cũ để ghi nhận kết quả, tuần mới tiếp tục hiển thị.
  *   + Trạng thái và Effort:
- *     - Task 0% tiến độ (tuần kế hoạch): Status = "To do", Effort = estimatedEffort.
- *     - Task làm dở (>0% và <100%): Status = "In Progress", Effort = estimatedEffort.
- *     - Task hoàn thành (100% hoặc tuần chốt): Status = "Done".
+ *     - Tuần đã chốt (có trong `/weeklyArchives.json` hoặc tuần < tuần hiện tại):
+ *       * Chỉ tính effort thực tế cho các task ĐÃ BÁO CÁO (Done 100% hoặc báo cáo từ 12:00 Chủ nhật của tuần đó trở đi).
+ *       * Task chưa báo cáo ghi effort = 0 (đồng nhất với bảng Thưởng & Cảnh báo).
+ *       * Status = "Done".
+ *     - Tuần đang chạy / kế hoạch:
+ *       * Task đã báo cáo hoặc đã nhập giờ thực tế (> 0h): ghi effort thực tế theo từng thành viên (`memberEfforts` không phân biệt hoa/thường).
+ *       * Task chưa báo cáo / chưa làm: người phụ trách chính ghi `estimatedEffort`, thành viên Collab ghi `0` (tránh cộng trùng Est).
+ *       * Status: 100% -> "Done", >0% -> "In Progress", 0% -> "To do".
  * - Banner Tuần Chữ Đỏ + Banner Role Vàng + Cách 1 hàng trống giữa các nhân sự
  * ========================================================================= */
 
@@ -18,8 +30,8 @@
 const FIREBASE_URL = "https://docugen-676bf-default-rtdb.asia-southeast1.firebasedatabase.app/gmm-task";
 const SHEET_NAME = "Work Schedules";
 
-// Thứ tự sắp xếp các Role theo chuẩn ưu tiên: BA, Design, FE, BE, SA, QA, QC, ...
-const ROLE_ORDER = [
+// Thứ tự Role mặc định (fallback khi /roles.json chưa cấu hình `order`)
+const DEFAULT_ROLE_ORDER = [
     'BA',
     'Design',
     'FE',
@@ -34,25 +46,152 @@ const ROLE_ORDER = [
     'Back Office'
 ];
 
+const RECOGNIZED_ROLE_TOKEN_MAP = {
+    designer: 'design',
+    design: 'design',
+    des: 'design',
+    'ui/ux': 'design',
+    fe: 'fe',
+    frontend: 'fe',
+    'front-end': 'fe',
+    be: 'be',
+    backend: 'be',
+    'back-end': 'be',
+    dev: 'be',
+    devops: 'devops',
+    ops: 'devops',
+    infra: 'devops',
+    ba: 'ba',
+    'business analyst': 'ba',
+    ai: 'ai',
+    po: 'po',
+    'product owner': 'po',
+    sa: 'sa',
+    'solution architect': 'sa',
+    qc: 'qc',
+    qa: 'qa',
+    tester: 'qc',
+    'qc / tester': 'qc',
+    pm: 'pm',
+    'project manager': 'pm',
+    bop: 'back office',
+    bof: 'back office',
+    'back office': 'back office',
+    'back-office': 'back office'
+};
+
+/**
+ * Chuẩn hóa token Role về nhóm chuẩn để so khớp linh hoạt (VD: DES <-> Design, OPS <-> DevOps)
+ */
+function normalizeRoleToken(val) {
+    const raw = String(val || '').trim().toLowerCase();
+    if (!raw) return '';
+    if (RECOGNIZED_ROLE_TOKEN_MAP[raw]) return RECOGNIZED_ROLE_TOKEN_MAP[raw];
+    if (raw.includes('business analyst') || raw.includes('nghiệp vụ')) return 'ba';
+    if (raw.includes('ui/ux') || raw.includes('thiết kế') || raw.includes('design')) return 'design';
+    if (raw.includes('front-end') || raw.includes('frontend')) return 'fe';
+    if (raw.includes('back-end') || raw.includes('backend')) return 'be';
+    if (raw.includes('solution architect') || raw.includes('kiến trúc')) return 'sa';
+    if (raw.includes('tester') || raw.includes('kiểm thử')) return 'qc';
+    if (raw.includes('hạ tầng') || raw.includes('devops')) return 'devops';
+    if (raw.includes('trí tuệ')) return 'ai';
+    if (raw.includes('product owner')) return 'po';
+    if (raw.includes('project manager')) return 'pm';
+    if (raw.includes('back office') || raw.includes('back-office')) return 'back office';
+    return raw;
+}
+
+/**
+ * Kiểm tra một chuỗi prefix (trước dấu "|" hoặc trong "[...]") có phải là Role hợp lệ của hệ thống không
+ */
+function isRecognizedRoleToken(token, allDbRoles) {
+    if (!token) return false;
+    const trimmed = String(token).trim();
+    const tLower = trimmed.toLowerCase();
+    const tUpper = trimmed.toUpperCase();
+    const tNorm = normalizeRoleToken(trimmed);
+
+    if (Array.isArray(allDbRoles) && allDbRoles.length > 0) {
+        const found = allDbRoles.some(r => {
+            if (!r) return false;
+            const code = String(r.code || '').trim();
+            const name = String(r.name || '').trim();
+            return (
+                code.toUpperCase() === tUpper ||
+                name.toLowerCase() === tLower ||
+                (tNorm && (normalizeRoleToken(code) === tNorm || normalizeRoleToken(name) === tNorm))
+            );
+        });
+        if (found) return true;
+    }
+
+    return Boolean(RECOGNIZED_ROLE_TOKEN_MAP[tLower]);
+}
+
+/**
+ * Xác định Role chuẩn của task ưu tiên tuyệt đối theo prefix ở đầu tiêu đề (VD: "FE | ..." -> "FE"),
+ * fallback về `fallbackRole` (`task.role`). Đảm bảo task có prefix nào luôn nằm đúng hàng của Role đó.
+ */
+function resolveTaskDisplayRole(title, fallbackRole, allDbRoles) {
+    const mapTokenToCanonicalRole = (token) => {
+        const trimmed = String(token || '').trim();
+        if (!trimmed) return '';
+        const tUpper = trimmed.toUpperCase();
+        const tLower = trimmed.toLowerCase();
+        const tNorm = normalizeRoleToken(trimmed);
+
+        if (Array.isArray(allDbRoles) && allDbRoles.length > 0) {
+            const exactCode = allDbRoles.find(r => r && String(r.code || '').trim().toUpperCase() === tUpper);
+            if (exactCode && exactCode.code) return String(exactCode.code).trim();
+
+            const byName = allDbRoles.find(r => r && String(r.name || '').trim().toLowerCase() === tLower);
+            if (byName && byName.code) return String(byName.code).trim();
+
+            if (tNorm) {
+                const byNorm = allDbRoles.find(r =>
+                    r && (normalizeRoleToken(r.code) === tNorm || normalizeRoleToken(r.name) === tNorm)
+                );
+                if (byNorm && byNorm.code) return String(byNorm.code).trim();
+            }
+        }
+        return tUpper || trimmed;
+    };
+
+    const trimmedTitle = String(title || '').trim().replace(/^↳\s*/, '');
+    if (trimmedTitle) {
+        const pipeMatch = trimmedTitle.match(/^([A-Za-z0-9_.\-&/]+)\s*\|\s*/);
+        if (pipeMatch && isRecognizedRoleToken(pipeMatch[1], allDbRoles)) {
+            return mapTokenToCanonicalRole(pipeMatch[1]);
+        }
+
+        const bracketMatch = trimmedTitle.match(/^\[([A-Za-z0-9_.\-&/]+)\]\s*/);
+        if (bracketMatch && isRecognizedRoleToken(bracketMatch[1], allDbRoles)) {
+            return mapTokenToCanonicalRole(bracketMatch[1]);
+        }
+    }
+
+    return fallbackRole ? mapTokenToCanonicalRole(fallbackRole) : 'BA';
+}
+
 /**
  * Chuẩn hóa tên Role hiển thị trên hàng Banner Vàng (Cột A) và gom nhóm Role
  */
 function normalizeRoleBannerName(roleName) {
     const raw = String(roleName || 'BA').trim();
-    const lower = raw.toLowerCase();
+    const norm = normalizeRoleToken(raw);
 
-    if (lower === 'ba' || lower.includes('business analyst') || lower.includes('nghiệp vụ')) return 'BA';
-    if (lower === 'des' || lower === 'design' || lower === 'designer' || lower.includes('ui/ux') || lower.includes('thiết kế')) return 'Design';
-    if (lower === 'fe' || lower === 'frontend' || lower === 'front-end') return 'FE';
-    if (lower === 'be' || lower === 'backend' || lower === 'back-end' || lower === 'dev') return 'BE';
-    if (lower === 'sa' || lower.includes('solution architect') || lower.includes('kiến trúc')) return 'SA';
-    if (lower === 'qa') return 'QA';
-    if (lower === 'qc' || lower === 'qc / tester' || lower.includes('tester') || lower.includes('kiểm thử')) return 'QC';
-    if (lower === 'ops' || lower === 'devops' || lower.includes('hạ tầng')) return 'DevOps';
-    if (lower === 'ai' || lower.includes('trí tuệ')) return 'AI';
-    if (lower === 'po' || lower.includes('product owner')) return 'PO';
-    if (lower === 'pm' || lower.includes('project manager')) return 'PM';
-    if (lower === 'bof' || lower === 'back office' || lower === 'back-office') return 'Back Office';
+    if (norm === 'ba') return 'BA';
+    if (norm === 'design') return 'Design';
+    if (norm === 'fe') return 'FE';
+    if (norm === 'be') return 'BE';
+    if (norm === 'sa') return 'SA';
+    if (norm === 'qa') return 'QA';
+    if (norm === 'qc') return 'QC';
+    if (norm === 'devops') return 'DevOps';
+    if (norm === 'ai') return 'AI';
+    if (norm === 'po') return 'PO';
+    if (norm === 'pm') return 'PM';
+    if (norm === 'back office') return 'Back Office';
 
     return raw || 'BA';
 }
@@ -62,39 +201,87 @@ function normalizeRoleBannerName(roleName) {
  */
 function formatTaskRoleForCell(rawRole, bannerName, allowedRoleChipValues) {
     const raw = String(rawRole || bannerName || 'BA').trim();
-    const lower = raw.toLowerCase();
+    const norm = normalizeRoleToken(raw);
     const hasOption = (opt) =>
         Array.isArray(allowedRoleChipValues) &&
         allowedRoleChipValues.some(v => String(v).trim().toLowerCase() === opt.toLowerCase());
 
-    if (lower === 'des' || lower === 'design' || lower === 'designer') {
+    if (norm === 'design') {
         if (hasOption('Designer')) return 'Designer';
         if (hasOption('Design')) return 'Design';
         if (hasOption('DES')) return 'DES';
         return 'Designer';
     }
-    if (lower === 'ops' || lower === 'devops') {
+    if (norm === 'devops') {
         if (hasOption('DevOps')) return 'DevOps';
         if (hasOption('OPS')) return 'OPS';
         return 'DevOps';
     }
-    if (lower === 'qc' || lower === 'qc / tester' || lower.includes('tester')) {
+    if (norm === 'qc') {
         if (hasOption('QC')) return 'QC';
         if (hasOption('QA')) return 'QA';
         return 'QC';
     }
-    if (lower === 'bof' || lower === 'back office') {
+    if (norm === 'back office') {
         if (hasOption('Back Office')) return 'Back Office';
+        if (hasOption('BOP')) return 'BOP';
         if (hasOption('BOF')) return 'BOF';
         return 'Back Office';
     }
+    if (hasOption(raw)) return raw;
+    if (hasOption(bannerName)) return bannerName;
     return raw;
 }
 
-function getRoleOrderIndex(roleName) {
+/**
+ * Xây dựng bộ xếp hạng thứ tự Role động đồng bộ theo thứ tự Admin cấu hình trong Firebase (/roles.json)
+ */
+function buildDynamicRoleOrderRankMap(allDbRoles) {
+    const rankMap = {};
+    if (Array.isArray(allDbRoles) && allDbRoles.length > 0) {
+        const sorted = allDbRoles
+            .filter(Boolean)
+            .slice()
+            .sort((a, b) => {
+                const orderA = typeof a.order === 'number' ? a.order : 999;
+                const orderB = typeof b.order === 'number' ? b.order : 999;
+                return orderA - orderB;
+            });
+
+        sorted.forEach((r, idx) => {
+            const rank = typeof r.order === 'number' ? r.order : idx + 1;
+            const banner = normalizeRoleBannerName(r.code || r.name);
+            const norm = normalizeRoleToken(r.code || r.name);
+            if (banner && rankMap[banner.toLowerCase()] === undefined) {
+                rankMap[banner.toLowerCase()] = rank;
+            }
+            if (norm && rankMap[norm] === undefined) {
+                rankMap[norm] = rank;
+            }
+            if (r.code) {
+                const codeLower = String(r.code).trim().toLowerCase();
+                if (rankMap[codeLower] === undefined) rankMap[codeLower] = rank;
+            }
+        });
+    }
+    return rankMap;
+}
+
+function getRoleOrderIndex(roleName, dynamicRoleRankMap) {
     const normalized = normalizeRoleBannerName(roleName);
-    const index = ROLE_ORDER.findIndex(r => r.toLowerCase() === normalized.toLowerCase());
-    return index !== -1 ? index : 999;
+    const normToken = normalizeRoleToken(roleName);
+
+    if (dynamicRoleRankMap) {
+        if (dynamicRoleRankMap[normalized.toLowerCase()] !== undefined) {
+            return dynamicRoleRankMap[normalized.toLowerCase()];
+        }
+        if (normToken && dynamicRoleRankMap[normToken] !== undefined) {
+            return dynamicRoleRankMap[normToken];
+        }
+    }
+
+    const index = DEFAULT_ROLE_ORDER.findIndex(r => r.toLowerCase() === normalized.toLowerCase());
+    return index !== -1 ? 500 + index : 999;
 }
 
 /**
@@ -136,6 +323,76 @@ function getCurrentSahoWeekNum() {
 }
 
 /**
+ * Lấy mốc 12:00 trưa Chủ nhật của tuần `sahoWeekNum` (mốc mở cổng báo cáo tuần)
+ */
+function getWeekSundayNoonMs(sahoWeekNum, yearNum) {
+    const isoWeekNo = sahoWeekNum > 50 ? sahoWeekNum - 55 : sahoWeekNum;
+    const yr = yearNum || 2026;
+
+    const jan4 = new Date(yr, 0, 4);
+    const dayOfWeek = jan4.getDay() || 7;
+    const firstMonday = new Date(jan4);
+    firstMonday.setDate(jan4.getDate() - dayOfWeek + 1);
+
+    const sundayNoon = new Date(firstMonday);
+    sundayNoon.setDate(firstMonday.getDate() + (isoWeekNo - 1) * 7 + 6);
+    sundayNoon.setHours(12, 0, 0, 0);
+    return sundayNoon.getTime();
+}
+
+/**
+ * Kiểm tra task đã được xác nhận báo cáo trong tuần đó chưa:
+ * - Đã hoàn thành 100% (hoặc Status = Done) -> mặc định đã báo cáo
+ * - Hoặc đã bấm báo cáo từ 12:00 Chủ nhật của tuần đó trở đi
+ */
+function isTaskReportedForWeek(t, sahoWeekNum, yearNum) {
+    if (!t) return false;
+    const rawPct = (t.completionPercentage !== undefined && t.completionPercentage !== null)
+        ? Number(t.completionPercentage)
+        : 0;
+    if (rawPct >= 100 || t.status === 'Done') return true;
+    if (!t.lastSubmittedAt) return false;
+    const submittedMs = new Date(t.lastSubmittedAt).getTime();
+    if (isNaN(submittedMs)) return false;
+    return submittedMs >= getWeekSundayNoonMs(sahoWeekNum, yearNum);
+}
+
+/**
+ * Lấy effort thực tế của một thành viên cụ thể trong task (đồng nhất với `getMemberTaskEffort` trong `types/task.ts`)
+ */
+function getMemberActualEffort(t, accName) {
+    if (!t) return 0;
+    const rawPct = (t.completionPercentage !== undefined && t.completionPercentage !== null)
+        ? Number(t.completionPercentage)
+        : 0;
+    const act = Number(t.actualEffort) || 0;
+    if (act <= 0 || rawPct === 0) return 0;
+
+    const cleanAcc = String(accName || '').trim().toLowerCase();
+    if (!cleanAcc) return act;
+
+    if (t.memberEfforts && typeof t.memberEfforts === 'object') {
+        if (t.memberEfforts[accName] !== undefined) {
+            return Number(t.memberEfforts[accName]) || 0;
+        }
+        const keys = Object.keys(t.memberEfforts);
+        for (let i = 0; i < keys.length; i++) {
+            if (keys[i].trim().toLowerCase() === cleanAcc) {
+                return Number(t.memberEfforts[keys[i]]) || 0;
+            }
+        }
+    }
+
+    const primaryAcc = String(t.assigneeAccount || '').trim().toLowerCase();
+    const isSupporter = Array.isArray(t.supporterAccounts) &&
+        t.supporterAccounts.some(s => String(s || '').trim().toLowerCase() === cleanAcc);
+
+    if (primaryAcc === cleanAcc) return act;
+    if (isSupporter) return 0;
+    return act;
+}
+
+/**
  * Tính toán Chuỗi ngày cho Tuần (Ví dụ: "(14/09-20/09)", "(21/09-27/09)")
  */
 function getWeekDateRangeStr(sahoWeekNum, yearNum) {
@@ -163,63 +420,49 @@ function getWeekDateRangeStr(sahoWeekNum, yearNum) {
 }
 
 /**
- * Tính số giờ effort điền thêm riêng biệt trên Task cha (nếu có).
- * Nghiệp vụ:
- * - Trên hệ thống, effort của task cha mặc định là tổng các effort của các task con.
- *   Nếu đồng bộ cả task cha lẫn các task con lên Sheet thì sẽ bị trùng lặp / dư thừa effort của nhân sự.
- * - Do đó, khi sync dữ liệu lên Sheet, mặc định KHÔNG sync task cha nữa, chỉ sync các task con.
- * - Trừ khi task cha có effort riêng do người phụ trách thêm (khi số effort của task cha lớn hơn
- *   tổng các effort của các task con cộng lại), lúc đó sẽ hiện task cha lên với số effort chênh lệch được điền thêm đó.
- * - Nếu extraEffort <= 0 (bằng hoặc nhỏ hơn tổng subtasks) -> Trả về 0 (không hiển thị task cha).
+ * Thu thập toàn bộ ID của Main task (Task cha) trên toàn hệ thống (live + archives)
+ * để đảm bảo Main task TUYỆT ĐỐI không hiển thị lên Google Sheet.
  */
-function calculateParentExtraEffort(parentTask, allSubtasksOfT, accName, isPastWeek) {
-    if (!allSubtasksOfT || allSubtasksOfT.length === 0) return 0;
+function buildMainTaskIdSet(taskList, archiveList) {
+    const mainIdSet = new Set();
 
-    // 1. Số effort hiện tại của Task cha (trước khi trừ subtask)
-    let rawParentEffort = 0;
-    if (isPastWeek) {
-        if (parentTask.memberEfforts && typeof parentTask.memberEfforts === 'object' && Object.keys(parentTask.memberEfforts).length > 0) {
-            rawParentEffort = parentTask.memberEfforts[accName] !== undefined
-                ? (Number(parentTask.memberEfforts[accName]) || 0)
-                : (Number(parentTask.actualEffort) || 0);
-        } else {
-            rawParentEffort = Number(parentTask.actualEffort) || 0;
-        }
-        if (rawParentEffort === 0 && Number(parentTask.estimatedEffort) > 0) {
-            rawParentEffort = Number(parentTask.estimatedEffort);
-        }
-    } else {
-        if (parentTask.memberEfforts && parentTask.memberEfforts[accName] !== undefined) {
-            rawParentEffort = Number(parentTask.memberEfforts[accName]) || 0;
-        } else {
-            const act = Number(parentTask.actualEffort) || 0;
-            const est = Number(parentTask.estimatedEffort) || 0;
-            rawParentEffort = act > 0 ? act : est;
-        }
-    }
+    const scanTask = (t) => {
+        if (!t) return;
+        const tid = String(t.id || '').trim();
+        const pid = String(t.parentTaskId || '').trim();
+        const subParentId = String(t.subtaskParentId || '').trim();
 
-    // 2. Tổng effort của toàn bộ các Task con trực thuộc
-    const getSubEffort = (st) => {
-        let act = Number(st.actualEffort) || 0;
-        if (act === 0 && st.memberEfforts && typeof st.memberEfforts === 'object') {
-            act = Object.values(st.memberEfforts).reduce((mSum, v) => mSum + (Number(v) || 0), 0);
+        if (t.isParentTask === true) {
+            if (tid) mainIdSet.add(tid);
+            if (pid) mainIdSet.add(pid);
         }
-        let est = Number(st.estimatedEffort) || 0;
-        return { act, est };
+        if (subParentId) {
+            mainIdSet.add(subParentId);
+        }
     };
 
-    const sumChildrenAct = Math.round(allSubtasksOfT.reduce((s, st) => s + getSubEffort(st).act, 0) * 100) / 100;
-    const sumChildrenEst = Math.round(allSubtasksOfT.reduce((s, st) => s + getSubEffort(st).est, 0) * 100) / 100;
-    const sumChildrenEffort = sumChildrenAct > 0 ? sumChildrenAct : sumChildrenEst;
+    (taskList || []).forEach(scanTask);
+    (archiveList || []).forEach(arch => {
+        if (arch && Array.isArray(arch.tasksSnapshot)) {
+            arch.tasksSnapshot.forEach(scanTask);
+        }
+    });
 
-    // 3. Tính số effort chênh lệch (effort riêng được điền thêm trên task cha)
-    const extraEffort = Math.round((rawParentEffort - sumChildrenEffort) * 100) / 100;
+    return mainIdSet;
+}
 
-    return extraEffort > 0 ? extraEffort : 0;
+function isMainTaskItem(t, mainTaskIdSet) {
+    if (!t) return false;
+    if (t.isParentTask === true) return true;
+    const tid = String(t.id || '').trim();
+    const pid = String(t.parentTaskId || '').trim();
+    if (tid && mainTaskIdSet.has(tid)) return true;
+    if (pid && mainTaskIdSet.has(pid)) return true;
+    return false;
 }
 
 /**
- * Chuẩn hóa số tuần về hệ tuần cộng dồn Saho (Week 95, 96, ..., 102)
+ * Chuẩn hóa số tuần về hệ tuần cộng dồn Saho (Week 95, 96, ..., 105)
  */
 function normalizeSahoWeekNum(rawWeek) {
     const n = Number(rawWeek) || 38;
@@ -266,13 +509,13 @@ function projectTaskForSahoWeek(baseTask, entry, targetSahoWeek, fallbackYear) {
 }
 
 /**
- * Mở rộng và hợp nhất toàn bộ task theo từng tuần Saho (>= 95) từ 3 nguồn:
+ * Mở rộng và hợp nhất toàn bộ task thực thi (đã loại bỏ hoàn toàn Main task) theo từng tuần Saho (>= 95) từ 3 nguồn:
  * 1. Task live trên /tasks.json ở đúng tuần `t.weekNumber`
  * 2. Các tuần trước lưu trong `t.weeklyHistory` (do nghiệp vụ mới chỉ giữ 1 task duy nhất rollover qua các tuần)
  * 3. Các task lịch sử từ /weeklyArchives.json (bù những task tuần cũ không còn trong /tasks.json hoặc chưa có weeklyHistory)
  * Có chống trùng lặp trong từng tuần theo id, parentTaskId, code và (title + assigneeAccount).
  */
-function buildExpandedWeeklyTasks(taskList, archiveList) {
+function buildExpandedWeeklyTasks(taskList, archiveList, mainTaskIdSet) {
     const tasksBySahoWeek = {};
     const weekSeenMeta = {};
 
@@ -291,6 +534,10 @@ function buildExpandedWeeklyTasks(taskList, archiveList) {
 
     const registerTaskInWeek = (w, taskObj, checkDuplicate) => {
         if (!taskObj || w < 95) return;
+        if (taskObj.deleted === true || taskObj.isDeleted === true) return;
+        // Bỏ qua hoàn toàn Main task (Task cha) - không hiển thị lên Google Sheet
+        if (isMainTaskItem(taskObj, mainTaskIdSet)) return;
+
         const titleClean = String(taskObj.title || '').trim();
         if (!titleClean) return;
 
@@ -321,7 +568,7 @@ function buildExpandedWeeklyTasks(taskList, archiveList) {
 
     // Nguồn 1: Task trực tiếp trên /tasks.json theo t.weekNumber
     (taskList || []).forEach(t => {
-        if (!t) return;
+        if (!t || t.weekNumber === undefined || t.weekNumber === null || t.weekNumber === '') return;
         const w = normalizeSahoWeekNum(t.weekNumber);
         if (w < 95) return;
         registerTaskInWeek(w, { ...t, weekNumber: w }, false);
@@ -385,7 +632,7 @@ function syncTasksFormattedToSheet() {
         }
     } catch (e) {}
 
-    // A. Lấy danh sách Staff Code (Account) TRỰC TIẾP ĐỘNG từ Firebase DB /users.json (Lấy cả user đang hoạt động và user cũ để đồng bộ đầy đủ vào Dropdown)
+    // A. Lấy danh sách Staff Code (Account) TRỰC TIẾP ĐỘNG từ Firebase DB /users.json
     let allDbUsers = [];
     let usersList = [];
     try {
@@ -400,7 +647,7 @@ function syncTasksFormattedToSheet() {
         Logger.log("Chưa lấy được danh sách user: " + err.toString());
     }
 
-    // A2. Lấy danh sách Roles động từ Firebase DB /roles.json
+    // A2. Lấy danh sách Roles động & thứ tự sắp xếp từ Firebase DB /roles.json
     let allDbRoles = [];
     try {
         const roleRes = UrlFetchApp.fetch(`${FIREBASE_URL}/roles.json`);
@@ -412,6 +659,7 @@ function syncTasksFormattedToSheet() {
     } catch (err) {
         Logger.log("Chưa lấy được danh sách roles: " + err.toString());
     }
+    const dynamicRoleRankMap = buildDynamicRoleOrderRankMap(allDbRoles);
 
     // B. Lấy dữ liệu Task từ Firebase RTDB /tasks.json và lịch sử tuần từ /weeklyArchives.json
     let firebaseTasks = {};
@@ -438,18 +686,28 @@ function syncTasksFormattedToSheet() {
         Logger.log("Chưa lấy được weeklyArchives: " + err.toString());
     }
 
+    // Tập hợp các tuần đã được chốt (archived) trên hệ thống
+    const archivedWeekSet = new Set();
+    archiveList.forEach(arch => {
+        if (arch && arch.weekNumber !== undefined && arch.weekNumber !== null) {
+            archivedWeekSet.add(normalizeSahoWeekNum(arch.weekNumber));
+        }
+    });
+
     const taskList = Object.values(firebaseTasks).filter(Boolean);
-    const { expandedTaskList, tasksBySahoWeek } = buildExpandedWeeklyTasks(taskList, archiveList);
+    const mainTaskIdSet = buildMainTaskIdSet(taskList, archiveList);
+    const { expandedTaskList } = buildExpandedWeeklyTasks(taskList, archiveList, mainTaskIdSet);
 
     if (expandedTaskList.length === 0) {
         safeAlert("ℹ️ Chưa có Task nào trên Hệ thống.");
         return;
     }
 
-    // C. Nhóm toàn bộ Task theo từng Tuần khác nhau (Tuần 95, Tuần 96...)
+    // C. Nhóm toàn bộ Task thực thi (không có Main task) theo từng Tuần (>= 95) và đúng Role theo Prefix tên task
     const tasksByWeekAndRole = {};
 
     expandedTaskList.forEach(t => {
+        if (isMainTaskItem(t, mainTaskIdSet)) return;
         const titleClean = String(t.title || '').trim();
         if (!titleClean) return;
 
@@ -465,57 +723,44 @@ function syncTasksFormattedToSheet() {
         if (!tasksByWeekAndRole[weekHeaderKey]) {
             tasksByWeekAndRole[weekHeaderKey] = {
                 sahoWeekNum: sahoWeekNum,
+                yearNum: yr,
                 headerText: weekHeaderKey,
                 roles: {}
             };
         }
 
-        const pushTask = (roleName, taskItem) => {
-            const r = normalizeRoleBannerName(roleName);
+        // Xác định Role chuẩn theo prefix tên task (VD: "FE | ..." -> FE), áp dụng thống nhất cho cả Primary & Collab
+        const canonicalRole = resolveTaskDisplayRole(t.title, t.role, allDbRoles) || t.role || 'BA';
+
+        const pushTask = (roleCode, taskItem) => {
+            const r = normalizeRoleBannerName(roleCode);
             if (!tasksByWeekAndRole[weekHeaderKey].roles[r]) {
                 tasksByWeekAndRole[weekHeaderKey].roles[r] = [];
             }
             tasksByWeekAndRole[weekHeaderKey].roles[r].push(taskItem);
         };
 
-        const primaryAcc = (t.assigneeAccount || '').trim();
+        const primaryAcc = String(t.assigneeAccount || '').trim();
 
         // 1. Primary Assignee Task Row
         if (primaryAcc && primaryAcc.toLowerCase() !== 'unassigned') {
-            pushTask(t.role, {
+            pushTask(canonicalRole, {
                 ...t,
+                canonicalRole: canonicalRole,
                 syncAccount: primaryAcc,
                 isCollab: false
             });
         }
 
-        // 2. Collab Supporter Members Task Rows (Break out cho từng thành viên Collab!)
+        // 2. Collab Supporter Members Task Rows (luôn đặt đúng hàng Role của task, không nhảy sang Role khác)
         if (t.supporterAccounts && Array.isArray(t.supporterAccounts) && t.supporterAccounts.length > 0) {
             t.supporterAccounts.forEach(supAcc => {
                 const cleanSupAcc = String(supAcc || '').trim();
                 if (!cleanSupAcc || (primaryAcc && cleanSupAcc.toLowerCase() === primaryAcc.toLowerCase())) return;
 
-                const supUser = usersList.find(u => u.account && u.account.trim().toLowerCase() === cleanSupAcc.toLowerCase());
-                const supRoles = (supUser && supUser.specializations && supUser.specializations.length > 0)
-                    ? supUser.specializations
-                    : (supUser && supUser.role)
-                        ? [supUser.role]
-                        : [t.role];
-
-                // Xác định role phù hợp cho thành viên Collab này theo thứ tự ưu tiên ROLE_ORDER
-                let targetRole = normalizeRoleBannerName(t.role);
-                let bestOrderIdx = 9999;
-                for (let r of supRoles) {
-                    const normR = normalizeRoleBannerName(r);
-                    const idx = getRoleOrderIndex(normR);
-                    if (idx < bestOrderIdx) {
-                        bestOrderIdx = idx;
-                        targetRole = normR;
-                    }
-                }
-
-                pushTask(targetRole, {
+                pushTask(canonicalRole, {
                     ...t,
+                    canonicalRole: canonicalRole,
                     syncAccount: cleanSupAcc,
                     isCollab: true
                 });
@@ -612,10 +857,7 @@ function syncTasksFormattedToSheet() {
         }
     }
 
-    // Tổng hợp danh sách Account ĐỘNG từ:
-    // 1. Toàn bộ thành viên trong Firebase DB (/users.json)
-    // 2. Toàn bộ thành viên xuất hiện trong Tasks (/tasks.json - cả người nhận chính và người collab)
-    // 3. Các thành viên cũ đã có sẵn trong Dropdown của Google Sheet
+    // Tổng hợp danh sách Account ĐỘNG
     const dynamicAccountSet = new Set();
     existingAccountChipValues.forEach(acc => {
         const clean = String(acc || '').trim();
@@ -642,12 +884,13 @@ function syncTasksFormattedToSheet() {
         dynamicAccountList.push('Chưa phân công');
     }
 
-    // Tổng hợp danh sách Role ĐỘNG từ ROLE_ORDER + Firebase DB (/roles.json) + Tasks + Dropdown sẵn có trên Sheet
+    // Tổng hợp danh sách Role ĐỘNG
     const dynamicRoleSet = new Set([
-        ...ROLE_ORDER,
+        ...DEFAULT_ROLE_ORDER,
         'Designer',
         'DES',
         'OPS',
+        'BOP',
         'BOF'
     ]);
     allowedRoleChipValues.forEach(r => {
@@ -663,7 +906,7 @@ function syncTasksFormattedToSheet() {
     });
     const dynamicRoleList = Array.from(dynamicRoleSet).filter(Boolean);
 
-    // Tạo quy tắc DataValidation động có chứa đầy đủ thành viên & role mới từ DB, đồng thời bật setAllowInvalid(true) để không bao giờ văng lỗi chặn đồng bộ
+    // Tạo quy tắc DataValidation động có bật setAllowInvalid(true) để không bao giờ bị chặn đồng bộ
     const dynamicAccountValidation = (existingRuleH ? existingRuleH.copy() : SpreadsheetApp.newDataValidation())
         .requireValueInList(dynamicAccountList, true)
         .setAllowInvalid(true)
@@ -682,18 +925,22 @@ function syncTasksFormattedToSheet() {
     // E. Xây dựng toàn bộ các dòng dữ liệu và định dạng cho TẤT CẢ các tuần thành một khối liền mạch
     const allRowsToInsert = [];
     const rowFormats = [];
+    const currentWeekNum = getCurrentSahoWeekNum() || 105;
 
     sortedWeekKeys.forEach((weekHeaderKey, wIdx) => {
         const weekData = tasksByWeekAndRole[weekHeaderKey];
         const rolesMap = weekData.roles;
-        const currentWeekNum = getCurrentSahoWeekNum() || 96;
-        const isPastWeek = weekData.sahoWeekNum < currentWeekNum;
+        const yr = weekData.yearNum || 2026;
+        // Tuần đã chốt (có trong weeklyArchives hoặc < tuần hiện tại)
+        const isFinalizedWeek = archivedWeekSet.has(weekData.sahoWeekNum) || weekData.sahoWeekNum < currentWeekNum;
 
-        // 1. Tiêu đề Tuần Chữ Đỏ (VD: Week 95 (28/09-04/10))
+        // 1. Tiêu đề Tuần Chữ Đỏ (VD: Week 105 (07/12-13/12))
         allRowsToInsert.push([weekData.headerText, "", "", "", "", "", "", "", "", ""]);
         rowFormats.push({ type: 'WEEK_HEADER', text: weekData.headerText });
 
-        const sortedRoles = Object.keys(rolesMap).sort((a, b) => getRoleOrderIndex(a) - getRoleOrderIndex(b));
+        const sortedRoles = Object.keys(rolesMap).sort(
+            (a, b) => getRoleOrderIndex(a, dynamicRoleRankMap) - getRoleOrderIndex(b, dynamicRoleRankMap)
+        );
 
         sortedRoles.forEach(bannerName => {
             const tasksInRole = rolesMap[bannerName];
@@ -709,8 +956,8 @@ function syncTasksFormattedToSheet() {
 
             // Sắp xếp thứ tự các thành viên theo cấp bậc (Admin/Leader/Advisor trước) rồi đến bảng chữ cái
             const assignees = Object.keys(tasksByAssignee).sort((a, b) => {
-                const userA = usersList.find(u => u.account && u.account.trim().toLowerCase() === a.toLowerCase());
-                const userB = usersList.find(u => u.account && u.account.trim().toLowerCase() === b.toLowerCase());
+                const userA = allDbUsers.find(u => u.account && u.account.trim().toLowerCase() === a.toLowerCase());
+                const userB = allDbUsers.find(u => u.account && u.account.trim().toLowerCase() === b.toLowerCase());
                 const getRank = (u) => {
                     if (!u) return 99;
                     if (u.role === 'Admin') return 0;
@@ -728,10 +975,11 @@ function syncTasksFormattedToSheet() {
 
             assignees.forEach(accName => {
                 const rawPersonTasks = tasksByAssignee[accName];
-                // Deduplicate tasks for this person in this week by title
+                // Chống trùng task trong cùng tuần của 1 nhân sự theo title (giữ bản cập nhật mới nhất)
                 const personTasksMap = new Map();
                 rawPersonTasks.forEach(t => {
-                    const titleKey = String(t.title || '').trim().toLowerCase();
+                    if (isMainTaskItem(t, mainTaskIdSet)) return;
+                    const titleKey = normalizeTaskDedupeText(t.title);
                     const existing = personTasksMap.get(titleKey);
                     if (!existing) {
                         personTasksMap.set(titleKey, t);
@@ -744,18 +992,7 @@ function syncTasksFormattedToSheet() {
                     }
                 });
 
-                const weekTasksList = tasksBySahoWeek[weekData.sahoWeekNum] || expandedTaskList;
-                const findWeekSubtasksOf = (parentTask) => {
-                    const pId = String((parentTask && parentTask.id) || '').trim();
-                    const pParentId = String((parentTask && parentTask.parentTaskId) || '').trim();
-                    return weekTasksList.filter(st => {
-                        const subPid = String((st && st.subtaskParentId) || '').trim();
-                        if (!subPid) return false;
-                        return (pId && subPid === pId) || (pParentId && subPid === pParentId);
-                    });
-                };
-
-                // Kiểm tra xem task này đã được chuyển/cắt sang tuần sau hay chưa (bao gồm cả weeklyHistory và weeklyArchives)
+                // Kiểm tra xem task này đã được chuyển/cắt sang tuần sau hay chưa
                 const isTransferredToFutureWeek = (taskItem) => {
                     const rootId = taskItem.parentTaskId || taskItem.id;
                     const tCode = normalizeTaskDedupeText(taskItem.code);
@@ -766,10 +1003,8 @@ function syncTasksFormattedToSheet() {
                         const ntWeekNum = nt.sahoWeekNum || normalizeSahoWeekNum(nt.weekNumber);
                         if (ntWeekNum <= weekData.sahoWeekNum) return false;
 
-                        // 1. Khớp theo parentTaskId hoặc id
                         if (rootId && (nt.parentTaskId === rootId || nt.id === rootId)) return true;
 
-                        // 2. Khớp theo Mã Task (nếu cùng người phụ trách hoặc task hợp nhất)
                         const ntCode = normalizeTaskDedupeText(nt.code);
                         const ntPrimaryAcc = normalizeTaskDedupeText(nt.assigneeAccount || nt.syncAccount);
                         const ntSupporters = Array.isArray(nt.supporterAccounts)
@@ -778,7 +1013,6 @@ function syncTasksFormattedToSheet() {
                         const sameAccount = (ntPrimaryAcc && ntPrimaryAcc === tAcc) || (tAcc && ntSupporters.indexOf(tAcc) !== -1);
                         if (tCode && ntCode && tCode === ntCode && (sameAccount || nt.id === taskItem.id)) return true;
 
-                        // 3. Khớp theo Title và Account
                         const ntTitle = normalizeTaskDedupeText(nt.title);
                         if (ntTitle === tTitle && sameAccount) return true;
 
@@ -787,58 +1021,31 @@ function syncTasksFormattedToSheet() {
                 };
 
                 // Lọc bỏ task:
-                // - Những task 0% của tuần này nếu đã cắt/chuyển sang tuần sau thì sẽ xoá ở tuần này đi.
-                // - Những task nào đã có phần trăm (> 0%) thì giữ nguyên ở tuần này.
+                // - Task 0% của tuần này nếu đã chuyển sang tuần sau -> bỏ ở tuần cũ.
+                // - Với các tuần đã chốt: bỏ qua task unworked (0%, 0h, chưa Done).
                 const filteredTasks = Array.from(personTasksMap.values()).filter(t => {
                     const rawPct = (t.completionPercentage !== undefined && t.completionPercentage !== null) ? Number(t.completionPercentage) : 0;
 
-                    // 1. Task 0% tiến độ nếu đã được chuyển sang tuần sau -> Xóa ở tuần cũ đi
                     if (rawPct === 0 && isTransferredToFutureWeek(t)) {
                         return false;
                     }
 
-                    // 2. Với các tuần cũ trong quá khứ (< currentWeekNum): bỏ qua các task unworked chưa làm
-                    if (isPastWeek) {
-                        const effort = Number(t.actualEffort) || 0;
-                        const isUnworked = rawPct === 0 && effort === 0 && t.status !== 'Done';
+                    if (isFinalizedWeek) {
+                        const memberAct = getMemberActualEffort(t, accName);
+                        const totalAct = Number(t.actualEffort) || 0;
+                        const isUnworked = rawPct === 0 && memberAct === 0 && totalAct === 0 && t.status !== 'Done';
                         if (isUnworked) return false;
                     }
 
                     return true;
                 });
 
-                // Sắp xếp dạng cây: Task cha đứng trước (nếu có effort riêng), các subtask trực thuộc xếp ngay liền kề bên dưới.
-                // Nghiệp vụ: Nếu effort task cha chỉ là tổng subtasks -> không sync task cha.
-                // Chỉ sync task cha khi có effort riêng (> tổng các subtask), với số effort chênh lệch đó.
-                const arrangedTasks = [];
-                const subtasksNestedSet = new Set();
-                const personTasksList = filteredTasks;
-
-                personTasksList.forEach(t => {
-                    if (t.subtaskParentId && personTasksList.some(p => p.id === t.subtaskParentId)) {
-                        subtasksNestedSet.add(t.id);
-                    }
-                });
-
-                personTasksList.forEach(t => {
-                    if (!subtasksNestedSet.has(t.id)) {
-                        const allSubtasksOfT = findWeekSubtasksOf(t);
-                        if (allSubtasksOfT.length > 0) {
-                            const extraEffort = calculateParentExtraEffort(t, allSubtasksOfT, accName, isPastWeek);
-                            // Chỉ đưa task cha vào danh sách hiển thị khi có effort điền thêm riêng biệt (> tổng effort các task con)
-                            if (extraEffort > 0) {
-                                arrangedTasks.push({ ...t, calculatedParentExtraEffort: extraEffort });
-                            }
-                            // Các subtask con thuộc về thành viên này vẫn luôn được đưa vào hiển thị đầy đủ
-                            personTasksList.forEach(st => {
-                                if (st.subtaskParentId === t.id || (t.parentTaskId && st.subtaskParentId === t.parentTaskId)) {
-                                    arrangedTasks.push(st);
-                                }
-                            });
-                        } else {
-                            arrangedTasks.push(t);
-                        }
-                    }
+                // Sắp xếp task gọn gàng theo mức ưu tiên (High -> Medium -> Low) rồi theo tên
+                const getPriorityRank = (p) => (p === 'High' ? 1 : p === 'Low' ? 3 : 2);
+                const arrangedTasks = filteredTasks.slice().sort((a, b) => {
+                    const rankDiff = getPriorityRank(a.priority) - getPriorityRank(b.priority);
+                    if (rankDiff !== 0) return rankDiff;
+                    return String(a.title || '').localeCompare(String(b.title || ''), undefined, { sensitivity: 'base', numeric: true });
                 });
 
                 if (arrangedTasks.length > 0) {
@@ -853,117 +1060,59 @@ function syncTasksFormattedToSheet() {
             allRowsToInsert.push([bannerName, "", "", "", "", "", "", "", "", ""]);
             rowFormats.push({ type: 'BANNER', name: bannerName });
 
-            const weekTasksForRole = tasksBySahoWeek[weekData.sahoWeekNum] || expandedTaskList;
             validAssignees.forEach((assigneeItem, accIdx) => {
                 const { accName, arrangedTasks } = assigneeItem;
 
                 arrangedTasks.forEach(t => {
-                    let rawPct = (t.completionPercentage !== undefined && t.completionPercentage !== null)
+                    const rawPct = (t.completionPercentage !== undefined && t.completionPercentage !== null)
                         ? Number(t.completionPercentage)
                         : 0;
-
-                    const isSub = Boolean(t.isSubtask || (t.subtaskParentId && String(t.subtaskParentId).trim() !== ''));
-                    const tId = String((t && t.id) || '').trim();
-                    const tParentId = String((t && t.parentTaskId) || '').trim();
-                    const allSubtasksOfT = weekTasksForRole.filter(st => {
-                        const subPid = String((st && st.subtaskParentId) || '').trim();
-                        if (!subPid) return false;
-                        return (tId && subPid === tId) || (tParentId && subPid === tParentId);
-                    });
-                    const isParent = Boolean(t.isParentTask || allSubtasksOfT.length > 0);
-
-                    // Nếu là task cha và không ghi đè thủ công, tự động tổng hợp số liệu từ các subtask
-                    if (allSubtasksOfT.length > 0 && !t.isManualOverride && !isPastWeek) {
-                        const sumEst = Math.round(allSubtasksOfT.reduce((s, st) => s + (Number(st.estimatedEffort) || 0), 0) * 100) / 100;
-                        const sumAct = Math.round(allSubtasksOfT.reduce((s, st) => s + (Number(st.actualEffort) || 0), 0) * 100) / 100;
-                        const totalWeight = allSubtasksOfT.reduce((s, st) => s + (Number(st.estimatedEffort) || Number(st.actualEffort) || 1), 0);
-                        let calcPct = 0;
-                        if (totalWeight > 0) {
-                            const weightedSum = allSubtasksOfT.reduce((s, st) => {
-                                const weight = Number(st.estimatedEffort) || Number(st.actualEffort) || 1;
-                                const pct = Number(st.completionPercentage) || 0;
-                                return s + pct * weight;
-                            }, 0);
-                            calcPct = Math.round(weightedSum / totalWeight);
-                        } else {
-                            const sumPct = allSubtasksOfT.reduce((s, st) => s + (Number(st.completionPercentage) || 0), 0);
-                            calcPct = Math.round(sumPct / allSubtasksOfT.length);
-                        }
-                        rawPct = calcPct;
-                    }
+                    const isReported = isTaskReportedForWeek(t, weekData.sahoWeekNum, yr);
+                    const memberActual = getMemberActualEffort(t, accName);
 
                     let finalStatus = "To do";
                     let effortVal = 0;
-                    let pctStr = `${rawPct}%`;
+                    const pctStr = `${rawPct}%`;
 
-                    if (isPastWeek) {
+                    if (isFinalizedWeek) {
                         // ==========================================
-                        // TUẦN CŨ: Tuần đã chốt trong quá khứ
+                        // TUẦN ĐÃ CHỐT (Quá khứ / Đã lưu trữ Archive):
+                        // - Chỉ ghi effort cho task ĐÃ BÁO CÁO (đồng bộ 100% với Thưởng & Cảnh báo)
+                        // - Task chưa báo cáo -> effort = 0
                         // ==========================================
                         finalStatus = "Done";
-                        if (t.calculatedParentExtraEffort !== undefined) {
-                            effortVal = t.calculatedParentExtraEffort;
-                        } else if (t.memberEfforts && typeof t.memberEfforts === 'object' && Object.keys(t.memberEfforts).length > 0) {
-                            effortVal = t.memberEfforts[accName] !== undefined ? (Number(t.memberEfforts[accName]) || 0) : 0;
-                        } else {
-                            effortVal = Number(t.actualEffort) || 0;
-                        }
+                        effortVal = isReported ? memberActual : 0;
                     } else {
                         // ==========================================
-                        // TUẦN HIỆN TẠI & TUẦN TƯƠNG LAI:
+                        // TUẦN HIỆN TẠI & TUẦN KẾ HOẠCH:
                         // ==========================================
-                        if (t.calculatedParentExtraEffort !== undefined) {
-                            effortVal = t.calculatedParentExtraEffort;
-                            if (allSubtasksOfT.length > 0 && !t.isManualOverride) {
-                                const allSubDone = allSubtasksOfT.every(st => st.status === 'Done' || (Number(st.completionPercentage) || 0) >= 100);
-                                const anySubProg = allSubtasksOfT.some(st => st.status === 'In Progress' || (Number(st.completionPercentage) || 0) > 0);
-                                if (allSubDone && rawPct >= 100) {
-                                    finalStatus = "Done";
-                                } else if (anySubProg || rawPct > 0) {
-                                    finalStatus = "In Progress";
-                                } else {
-                                    finalStatus = "To do";
-                                }
-                            } else {
-                                if (rawPct >= 100 || t.status === 'Done') {
-                                    finalStatus = "Done";
-                                } else if (rawPct > 0 || t.status === 'In Progress') {
-                                    finalStatus = "In Progress";
-                                } else {
-                                    finalStatus = "To do";
-                                }
-                            }
+                        if (rawPct >= 100 || t.status === 'Done') {
+                            finalStatus = "Done";
+                        } else if (rawPct > 0 || t.status === 'In Progress') {
+                            finalStatus = "In Progress";
                         } else {
-                            if (rawPct >= 100 || t.status === 'Done') {
-                                finalStatus = "Done";
-                            } else if (rawPct > 0 || t.status === 'In Progress') {
-                                finalStatus = "In Progress";
-                            } else {
-                                finalStatus = "To do";
-                            }
+                            finalStatus = "To do";
+                        }
 
-                            if (t.memberEfforts && t.memberEfforts[accName] !== undefined) {
-                                effortVal = Number(t.memberEfforts[accName]) || 0;
-                            } else {
-                                effortVal = (t.estimatedEffort !== undefined && t.estimatedEffort !== null && t.estimatedEffort !== '')
-                                    ? Number(t.estimatedEffort) || 0
-                                    : (Number(t.actualEffort) || 0);
-                            }
+                        if (isReported || memberActual > 0) {
+                            effortVal = memberActual;
+                        } else if (t.isCollab) {
+                            // Thành viên Collab chưa nhập giờ thực tế -> ghi 0 để không nhân đôi Est của người chính
+                            effortVal = 0;
+                        } else {
+                            effortVal = (t.estimatedEffort !== undefined && t.estimatedEffort !== null && t.estimatedEffort !== '')
+                                ? Number(t.estimatedEffort) || 0
+                                : 0;
                         }
                     }
 
-                    // Tên task hiển thị: Thêm thụt dòng "   ↳ " cho các Subtask
-                    let sheetTitle = t.title || "";
-                    if (isSub) {
-                        const trimmedTitle = sheetTitle.trim();
-                        sheetTitle = trimmedTitle.startsWith('↳') ? `   ${trimmedTitle}` : `   ↳ ${trimmedTitle}`;
-                    }
-
-                    const cellRoleValue = formatTaskRoleForCell(t.role || bannerName, bannerName, allowedRoleChipValues);
+                    // Làm sạch tên task (không còn Main task trong Sheet nên hiển thị tên gốc gọn gàng, không thêm "↳")
+                    const sheetTitle = String(t.title || '').trim().replace(/^↳\s*/, '');
+                    const cellRoleValue = formatTaskRoleForCell(t.canonicalRole || t.role || bannerName, bannerName, allowedRoleChipValues);
 
                     allRowsToInsert.push([
                         "",                      // Col A (1): Trống (Bỏ STT)
-                        sheetTitle,              // Col B (2): Tên Task (Có thụt dòng nếu là subtask)
+                        sheetTitle,              // Col B (2): Tên Task
                         cellRoleValue,           // Col C (3): Role
                         "",                      // Col D (4): Trống
                         pctStr,                  // Col E (5): Phần trăm công việc (%)
@@ -973,7 +1122,13 @@ function syncTasksFormattedToSheet() {
                         "",                      // Col I (9): Trống
                         ""                       // Col J (10): Trống
                     ]);
-                    rowFormats.push({ type: 'TASK', task: t, finalStatus: finalStatus, accName: accName, role: cellRoleValue, isParent: isParent, isSub: isSub });
+                    rowFormats.push({
+                        type: 'TASK',
+                        task: t,
+                        finalStatus: finalStatus,
+                        accName: accName,
+                        role: cellRoleValue
+                    });
                 });
 
                 // Hàng trống phân cách 2 người khác nhau
@@ -1009,10 +1164,8 @@ function syncTasksFormattedToSheet() {
         }
     }
 
-    // F. Cập nhật trước danh sách thành viên & role mới từ DB cho các dòng phía trên startRow (ví dụ Week 95),
-    // đồng thời làm sạch toàn bộ DataValidation, nội dung và định dạng cũ từ startRow đến hết vùng dữ liệu mới (endRowNeeded).
-    // Phải xóa DataValidation tới tận endRowNeeded và flush() TRƯỚC khi setValues,
-    // vì các hàng trống bên dưới getLastRow() (ví dụ H2033) vẫn giữ DataValidation cũ chặn thành viên mới!
+    // F. Cập nhật trước danh sách thành viên & role mới từ DB cho các dòng phía trên startRow,
+    // đồng thời làm sạch toàn bộ DataValidation, nội dung và định dạng cũ từ startRow đến hết vùng dữ liệu mới.
     try {
         if (existingAccountCellsAboveStart.length > 0) {
             for (let k = 0; k < existingAccountCellsAboveStart.length; k += 50) {
@@ -1091,7 +1244,6 @@ function syncTasksFormattedToSheet() {
             const fmt = rowFormats[i];
 
             if (fmt.type === 'WEEK_HEADER') {
-                // Hàng tiêu đề Tuần: Chữ Đỏ (#CC0000), In đậm, Cỡ 14, Không wrap để tràn ngang đẹp mắt
                 backgrounds.push(["#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF"]);
                 fontColors.push(["#CC0000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000"]);
                 fontWeights.push(["bold", "normal", "normal", "normal", "normal", "normal", "normal", "normal", "normal", "normal"]);
@@ -1100,7 +1252,6 @@ function syncTasksFormattedToSheet() {
                 horizontalAlignments.push(["left", "left", "center", "center", "center", "center", "center", "center", "center", "center"]);
                 wraps.push([false, false, false, false, false, false, false, false, false, false]);
             } else if (fmt.type === 'BANNER') {
-                // Hàng Banner Role riêng biệt: Nền Vàng (#FFE599) toàn dòng A:J, Chữ Đen In đậm ở Cột A
                 backgrounds.push(["#FFE599", "#FFE599", "#FFE599", "#FFE599", "#FFE599", "#FFE599", "#FFE599", "#FFE599", "#FFE599", "#FFE599"]);
                 fontColors.push(["#000000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000"]);
                 fontWeights.push(["bold", "normal", "normal", "normal", "normal", "normal", "normal", "normal", "normal", "normal"]);
@@ -1109,7 +1260,6 @@ function syncTasksFormattedToSheet() {
                 horizontalAlignments.push(["left", "left", "center", "center", "center", "center", "center", "center", "center", "center"]);
                 wraps.push([false, false, false, false, false, false, false, false, false, false]);
             } else if (fmt.type === 'TASK') {
-                // Task row: Nếu Sheet chưa có Chip Status thì tô màu trực tiếp cho ô Status (Cột G)
                 let statusBg = "#FFFFFF";
                 let statusColor = "#000000";
                 let statusWeight = "normal";
@@ -1131,13 +1281,12 @@ function syncTasksFormattedToSheet() {
 
                 backgrounds.push(["#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", statusBg, "#FFFFFF", "#FFFFFF", "#FFFFFF"]);
                 fontColors.push(["#000000", "#1E293B", "#334155", "#000000", "#0F172A", "#0F172A", statusColor, "#1E293B", "#000000", "#000000"]);
-                fontWeights.push(["normal", fmt.isParent ? "bold" : "normal", "normal", "normal", "bold", "normal", statusWeight, "normal", "normal", "normal"]);
+                fontWeights.push(["normal", "normal", "normal", "normal", "bold", "normal", statusWeight, "normal", "normal", "normal"]);
                 fontSizes.push([10, 10, 10, 10, 10, 10, 10, 10, 10, 10]);
                 fontFamilies.push(["Arial", "Arial", "Arial", "Arial", "Arial", "Arial", "Arial", "Arial", "Arial", "Arial"]);
                 horizontalAlignments.push(["center", "left", "center", "center", "center", "center", "center", "center", "center", "center"]);
                 wraps.push([false, true, false, false, false, false, false, false, false, false]);
             } else {
-                // EMPTY row
                 backgrounds.push(["#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF"]);
                 fontColors.push(["#000000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000", "#000000"]);
                 fontWeights.push(["normal", "normal", "normal", "normal", "normal", "normal", "normal", "normal", "normal", "normal"]);
@@ -1160,7 +1309,7 @@ function syncTasksFormattedToSheet() {
         // Kẻ viền cho toàn bộ dữ liệu
         dataRange.setBorder(true, true, true, true, true, true, "#E2E8F0", SpreadsheetApp.BorderStyle.SOLID);
 
-        // Ép định dạng trực tiếp lần 2 trên RangeList cho các dòng Week Header & Role Banner để đảm bảo 100% hiển thị màu chuẩn
+        // Ép định dạng trực tiếp lần 2 trên RangeList cho các dòng Week Header & Role Banner
         if (weekHeaderCellA1s.length > 0) {
             for (let k = 0; k < weekHeaderCellA1s.length; k += 50) {
                 const chunk = weekHeaderCellA1s.slice(k, k + 50);
@@ -1187,25 +1336,20 @@ function syncTasksFormattedToSheet() {
             }
         }
 
-        // Flush ngay màu sắc và định dạng xuống Sheet
         SpreadsheetApp.flush();
 
-        // 4. Gán Dropdown / Data Validation ĐỘNG (đã đồng bộ đầy đủ thành viên & role mới nhất từ Firebase DB)
+        // 4. Gán Dropdown / Data Validation ĐỘNG
         try {
-            // Cột C (Role): Gán danh sách Role động từ DB + ROLE_ORDER
             sheet.getRange(startRow, 3, numRows, 1).setDataValidation(dynamicRoleValidation);
 
-            // Cột G (Status): Sao chép Chip màu xanh/xám có sẵn (vì Status luôn chỉ có To do / In Progress / Done), hoặc dùng rule động
             if (statusTemplateRange !== null) {
                 statusTemplateRange.copyTo(sheet.getRange(startRow, 7, numRows, 1), SpreadsheetApp.CopyPasteType.PASTE_DATA_VALIDATION, false);
             } else {
                 sheet.getRange(startRow, 7, numRows, 1).setDataValidation(dynamicStatusValidation);
             }
 
-            // Cột H (Account): Gán danh sách Thành viên động lấy trực tiếp từ Firebase DB (/users.json + /tasks.json) + danh sách cũ trên Sheet
             sheet.getRange(startRow, 8, numRows, 1).setDataValidation(dynamicAccountValidation);
 
-            // Cập nhật luôn danh sách thành viên & role mới từ DB cho cả các dòng phía trên startRow (ví dụ Week 95)
             if (existingAccountCellsAboveStart.length > 0) {
                 for (let k = 0; k < existingAccountCellsAboveStart.length; k += 50) {
                     const chunk = existingAccountCellsAboveStart.slice(k, k + 50);
@@ -1239,7 +1383,6 @@ function syncTasksFormattedToSheet() {
             } catch (e) {}
         }
 
-        // Flush hoàn tất toàn bộ thay đổi
         SpreadsheetApp.flush();
     }
 

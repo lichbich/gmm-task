@@ -12,6 +12,7 @@ import {
   removeCustomQuickLink,
   QUICK_RESOURCE_UPDATE_EVENT,
   normalizeUrl,
+  subscribeQuickResourcesFromFirebase,
 } from '../lib/quickResourceHelper';
 import {
   FolderGit2,
@@ -173,6 +174,7 @@ export const QuickResourceFloatingButton: React.FC<QuickResourceFloatingButtonPr
 
   useEffect(() => {
     reloadQuickState();
+    const unsubscribeFirebase = subscribeQuickResourcesFromFirebase(userAccount);
 
     const handleCustomEvent = () => reloadQuickState();
     const handleStorageEvent = (e: StorageEvent) => {
@@ -188,6 +190,7 @@ export const QuickResourceFloatingButton: React.FC<QuickResourceFloatingButtonPr
     window.addEventListener('storage', handleStorageEvent);
 
     return () => {
+      unsubscribeFirebase();
       window.removeEventListener(QUICK_RESOURCE_UPDATE_EVENT, handleCustomEvent);
       window.removeEventListener('storage', handleStorageEvent);
     };

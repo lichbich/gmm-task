@@ -1073,7 +1073,8 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
     isDone: boolean,
     milestoneId?: string,
     isNestedSubtask?: boolean,
-    isLastSubtask?: boolean
+    isLastSubtask?: boolean,
+    parentHasDragHandle?: boolean
   ) => {
     const isDragging = draggedMilestoneTaskId === t.id;
     const isOver = dragOverTaskId === t.id && !isDragging;
@@ -1094,6 +1095,15 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
     const isSub = Boolean(t.isSubtask || t.subtaskParentId);
     const visibleChildSubtasks = hasSub ? taskSubtasks.filter((st) => isTaskSearchMatch(st)) : [];
     const showTreeStemDown = hasSub && !isCollapsed && visibleChildSubtasks.length > 0;
+    const canDragRow = Boolean(
+      !isNestedSubtask &&
+      !isDone &&
+      milestoneId &&
+      (currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser))
+    );
+    const treeUsesDragOffset = isNestedSubtask ? Boolean(parentHasDragHandle) : canDragRow;
+    const treeLeftClass = treeUsesDragOffset ? 'left-[50px]' : 'left-[24px]';
+    const nestedPaddingClass = treeUsesDragOffset ? 'pl-[74px]' : 'pl-[48px]';
     const displayEst = (hasSub && parentMetrics)
       ? parentMetrics.totalEstimatedEffort
       : t.estimatedEffort;
@@ -1167,12 +1177,12 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
           }}
           onClick={() => handleTaskClick(t)}
           data-tour={hasSub || idx === 0 ? 'subtask-parent-row' : undefined}
-          className={`relative px-4 py-3 transition-colors hidden md:flex items-center justify-between gap-4 text-xs cursor-pointer group select-none ${
+          className={`relative py-3 transition-colors hidden md:flex items-center justify-between gap-4 text-xs cursor-pointer group select-none ${
             isNestedSubtask
-              ? 'pl-[52px] !border-t-0 bg-white dark:bg-slate-900 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
+              ? `${nestedPaddingClass} pr-4 !border-t-0 bg-white dark:bg-slate-900 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40`
               : isDone
-              ? 'bg-[#F8FAFB]/45 dark:bg-slate-900/40 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
-              : 'bg-white dark:bg-slate-900 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
+              ? 'px-4 bg-[#F8FAFB]/45 dark:bg-slate-900/40 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
+              : 'px-4 bg-white dark:bg-slate-900 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
           } ${
             isDragging ? 'opacity-35 bg-[rgba(24,144,255,0.06)] border border-dashed border-[#1890FF]' : ''
           } ${
@@ -1180,18 +1190,18 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
           }`}
           title={isDone ? 'Bấm để xem chi tiết task đã hoàn thành' : 'Kéo thả để sắp xếp thứ tự ưu tiên, hoặc bấm để xem chi tiết'}
         >
-          {/* Minimal tree connector lines */}
+          {/* Minimal tree connector lines — starts cleanly below parent checkbox */}
           {!isNestedSubtask && showTreeStemDown && (
             <span
               aria-hidden="true"
-              className="pointer-events-none absolute left-[28px] top-[34px] bottom-0 w-[1.5px] bg-[#D0D5DF] dark:bg-slate-700"
+              className={`pointer-events-none absolute ${treeLeftClass} top-[calc(50%+13px)] bottom-0 w-[1.5px] bg-[#D0D5DF] dark:bg-slate-700`}
             />
           )}
           {isNestedSubtask && (
             <>
               <span
                 aria-hidden="true"
-                className={`pointer-events-none absolute left-[28px] top-0 w-[1.5px] bg-[#D0D5DF] dark:bg-slate-700 ${
+                className={`pointer-events-none absolute ${treeLeftClass} top-0 w-[1.5px] bg-[#D0D5DF] dark:bg-slate-700 ${
                   isLastSubtask ? 'h-[calc(50%-5px)]' : 'bottom-0'
                 }`}
               />
@@ -1199,7 +1209,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
                 aria-hidden="true"
                 viewBox="0 0 18 14"
                 fill="none"
-                className="pointer-events-none absolute left-[28px] top-1/2 -translate-y-1/2 w-[17px] h-[14px] text-[#C5CBD8] dark:text-slate-600"
+                className={`pointer-events-none absolute ${treeLeftClass} top-1/2 -translate-y-1/2 w-[17px] h-[14px] text-[#C5CBD8] dark:text-slate-600`}
               >
                 {isLastSubtask ? (
                   <path
@@ -1223,7 +1233,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
           )}
           {/* Left: Drag Handle, Checkbox, Index & Title */}
           <div className="flex items-center gap-3 flex-1 min-w-0">
-            {!isDone && milestoneId && (currentUser?.role === 'Leader' || currentUser?.role === 'Advisor' || isUserAdminOrPM(currentUser)) && (
+            {canDragRow && (
               <div
                 className="text-[#C7CBD6] group-hover:text-[#838899] hover:text-[#1D202A] cursor-grab active:cursor-grabbing p-0.5 -ml-1 transition-colors shrink-0"
                 title="Kéo thả để sắp xếp thứ tự ưu tiên"
@@ -1766,7 +1776,8 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
               st.status === 'Done' || (st.completionPercentage || 0) >= 100,
               milestoneId,
               true,
-              sIdx === visibleChildSubtasks.length - 1
+              sIdx === visibleChildSubtasks.length - 1,
+              canDragRow
             )
           )
         )}

@@ -138,20 +138,106 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     }
   };
 
-  const [searchQuery, setSearchQuery] = useState(
-    () => readUrlFilterParam('/work-schedules', 'q') || ''
+  type WorkScheduleTabFilters = {
+    searchQuery: string;
+    role: string;
+    account: string;
+    milestone: string;
+    status: string;
+  };
+
+  const [tabFilters, setTabFilters] = useState<{
+    MY_TASKS: WorkScheduleTabFilters;
+    ALL_TASKS: WorkScheduleTabFilters;
+  }>(() => {
+    const emptyFilters: WorkScheduleTabFilters = {
+      searchQuery: '',
+      role: 'ALL',
+      account: 'ALL',
+      milestone: 'ALL',
+      status: 'ALL',
+    };
+    const urlQ = readUrlFilterParam('/work-schedules', 'q') || '';
+    const urlRole = readUrlFilterParam('/work-schedules', 'role') || 'ALL';
+    const urlMember = readUrlFilterParam('/work-schedules', 'member') || 'ALL';
+    const urlMilestone = readUrlFilterParam('/work-schedules', 'milestone') || 'ALL';
+    const urlStatus = readUrlFilterParam('/work-schedules', 'status') || 'ALL';
+
+    if (subTab === 'ALL_TASKS') {
+      return {
+        MY_TASKS: { ...emptyFilters },
+        ALL_TASKS: {
+          searchQuery: urlQ,
+          role: urlRole,
+          account: urlMember,
+          milestone: urlMilestone,
+          status: urlStatus,
+        },
+      };
+    }
+
+    return {
+      MY_TASKS: {
+        searchQuery: urlQ,
+        role: 'ALL',
+        account: 'ALL',
+        milestone: urlMilestone,
+        status: urlStatus,
+      },
+      ALL_TASKS: { ...emptyFilters },
+    };
+  });
+
+  const activeFilterTab: 'MY_TASKS' | 'ALL_TASKS' =
+    subTab === 'ALL_TASKS' ? 'ALL_TASKS' : 'MY_TASKS';
+  const currentFilters = tabFilters[activeFilterTab];
+
+  const searchQuery = currentFilters.searchQuery;
+  const selectedRole = activeFilterTab === 'ALL_TASKS' ? currentFilters.role : 'ALL';
+  const selectedAccount = activeFilterTab === 'ALL_TASKS' ? currentFilters.account : 'ALL';
+  const selectedMilestone = currentFilters.milestone;
+  const selectedStatus = currentFilters.status;
+
+  const updateCurrentTabFilters = useCallback(
+    (patch: Partial<WorkScheduleTabFilters>) => {
+      setTabFilters((prev) => ({
+        ...prev,
+        [activeFilterTab]: {
+          ...prev[activeFilterTab],
+          ...patch,
+        },
+      }));
+    },
+    [activeFilterTab]
   );
-  const [selectedRole, setSelectedRole] = useState<string>(
-    () => readUrlFilterParam('/work-schedules', 'role') || 'ALL'
+
+  const setSearchQuery = useCallback(
+    (val: string) => updateCurrentTabFilters({ searchQuery: val }),
+    [updateCurrentTabFilters]
   );
-  const [selectedAccount, setSelectedAccount] = useState<string>(
-    () => readUrlFilterParam('/work-schedules', 'member') || 'ALL'
+  const setSelectedRole = useCallback(
+    (val: string) =>
+      setTabFilters((prev) => ({
+        ...prev,
+        ALL_TASKS: { ...prev.ALL_TASKS, role: val },
+      })),
+    []
   );
-  const [selectedMilestone, setSelectedMilestone] = useState<string>(
-    () => readUrlFilterParam('/work-schedules', 'milestone') || 'ALL'
+  const setSelectedAccount = useCallback(
+    (val: string) =>
+      setTabFilters((prev) => ({
+        ...prev,
+        ALL_TASKS: { ...prev.ALL_TASKS, account: val },
+      })),
+    []
   );
-  const [selectedStatus, setSelectedStatus] = useState<string>(
-    () => readUrlFilterParam('/work-schedules', 'status') || 'ALL'
+  const setSelectedMilestone = useCallback(
+    (val: string) => updateCurrentTabFilters({ milestone: val }),
+    [updateCurrentTabFilters]
+  );
+  const setSelectedStatus = useCallback(
+    (val: string) => updateCurrentTabFilters({ status: val }),
+    [updateCurrentTabFilters]
   );
   const [isMobileFilterOpen, setIsMobileFilterOpen] = useState(false);
 
@@ -365,7 +451,37 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     }
   };
 
-  const isSunday = new Date(simulatedTime || Date.now()).getDay() === 0;
+  const currentTimeMs = new Date(simulatedTime || Date.now()).getTime();
+  const isSunday = new Date(currentTimeMs).getDay() === 0;
+  const selectedWeekSundayNoonMs = useMemo(
+    () => getWeekSundayNoon(selectedWeek, selectedYear).getTime(),
+    [selectedWeek, selectedYear]
+  );
+  const selectedWeekDeadlineMs = useMemo(
+    () => getWeekDeadline(selectedWeek, selectedYear).getTime(),
+    [selectedWeek, selectedYear]
+  );
+  // Show "Đã báo cáo / Chưa báo cáo" in the Status column on Sunday once the report window opens (same trigger as Báo cáo feature)
+  const isReportColumnMode = currentTimeMs >= selectedWeekSundayNoonMs;
+  const isPastSelectedWeekDeadline = currentTimeMs > selectedWeekDeadlineMs;
+
+  const isTaskReportedInWeek = useCallback(
+    (t: Task): boolean => {
+      const parentMetrics = parentMetricsMap.get(t.id) || null;
+      const effStatus = parentMetrics ? parentMetrics.status : getEffectiveTaskStatus(t);
+      const displayPct = parentMetrics
+        ? parentMetrics.completionPercentage
+        : (t.completionPercentage ?? 0);
+      const isTaskDone = effStatus === 'Done' || t.status === 'Done' || displayPct >= 100;
+      const sundayNoon = getWeekSundayNoon(t.weekNumber || selectedWeek, t.year || selectedYear);
+      return (
+        isTaskDone ||
+        (!!t.lastSubmittedAt &&
+          new Date(t.lastSubmittedAt).getTime() >= sundayNoon.getTime())
+      );
+    },
+    [parentMetricsMap, selectedWeek, selectedYear]
+  );
 
   // Force default 'MY_TASKS' on component mount or if not Sunday
   useEffect(() => {
@@ -373,6 +489,13 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
       setSubTab('MY_TASKS');
     }
   }, [isSunday, subTab]);
+
+  // If user switches to a non-report week while filtering by REPORTED / UNREPORTED, reset status filter
+  useEffect(() => {
+    if (!isReportColumnMode && (selectedStatus === 'REPORTED' || selectedStatus === 'UNREPORTED')) {
+      setSelectedStatus('ALL');
+    }
+  }, [isReportColumnMode, selectedStatus, setSelectedStatus]);
 
   const activeFilterCount = useMemo(() => {
     let count = 0;
@@ -384,16 +507,28 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
   }, [selectedRole, selectedMilestone, selectedStatus, selectedAccount, subTab]);
 
   const handleResetFilters = () => {
-    setSelectedRole('ALL');
-    setSelectedMilestone('ALL');
-    setSelectedStatus('ALL');
-    setSelectedAccount('ALL');
+    setTabFilters((prev) => ({
+      ...prev,
+      [activeFilterTab]: {
+        ...prev[activeFilterTab],
+        role: 'ALL',
+        account: 'ALL',
+        milestone: 'ALL',
+        status: 'ALL',
+      },
+    }));
   };
 
   const handleRoleChange = (roleCode: string) => {
-    setSelectedRole(roleCode);
-    setSelectedAccount('ALL');
-    setSelectedMilestone('ALL');
+    setTabFilters((prev) => ({
+      ...prev,
+      ALL_TASKS: {
+        ...prev.ALL_TASKS,
+        role: roleCode,
+        account: 'ALL',
+        milestone: 'ALL',
+      },
+    }));
   };
 
   const isMemberInRole = useCallback(
@@ -505,12 +640,24 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     [milestones, selectedRole, isMilestoneInRole, subTab]
   );
 
-  const statusOptions: DropdownOption[] = [
-    { value: 'ALL', label: 'Tất cả Trạng Thái' },
-    { value: 'To do', label: 'To do (Cần làm)' },
-    { value: 'In Progress', label: 'In Progress (Đang làm)' },
-    { value: 'Done', label: 'Done (Đã hoàn thành)' },
-  ];
+  const statusOptions: DropdownOption[] = useMemo(() => {
+    if (isReportColumnMode) {
+      return [
+        { value: 'ALL', label: 'Tất cả Trạng Thái' },
+        { value: 'REPORTED', label: 'Đã báo cáo' },
+        { value: 'UNREPORTED', label: 'Chưa báo cáo' },
+        { value: 'To do', label: 'To do (Cần làm)' },
+        { value: 'In Progress', label: 'In Progress (Đang làm)' },
+        { value: 'Done', label: 'Done (Đã hoàn thành)' },
+      ];
+    }
+    return [
+      { value: 'ALL', label: 'Tất cả Trạng Thái' },
+      { value: 'To do', label: 'To do (Cần làm)' },
+      { value: 'In Progress', label: 'In Progress (Đang làm)' },
+      { value: 'Done', label: 'Done (Đã hoàn thành)' },
+    ];
+  }, [isReportColumnMode]);
 
   const getPriorityRank = (priority?: string): number => {
     if (priority === 'High') return 1;
@@ -582,7 +729,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
           const taskCanonicalRole = resolveTaskDisplayRole(t.title, t.role, roles);
           if (!isSpecializationMatchingRole(taskCanonicalRole, selectedRole)) return false;
         }
-        if (selectedAccount !== 'ALL') {
+        if (subTab === 'ALL_TASKS' && selectedAccount !== 'ALL') {
           const accLower = selectedAccount.toLowerCase();
           const isAssignee = Boolean(t.assigneeAccount && t.assigneeAccount.toLowerCase() === accLower);
           const isSupporter = Boolean(t.supporterAccounts && t.supporterAccounts.some((s) => s.toLowerCase() === accLower));
@@ -593,14 +740,28 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
         } else if (selectedMilestone !== 'ALL') {
           if (t.milestoneId !== selectedMilestone) return false;
         }
-        if (selectedStatus !== 'ALL') {
+        if (isReportColumnMode && selectedStatus === 'REPORTED') {
+          const subs = subtasksByParentIdMap.get(t.id) || [];
+          if (subs.length > 0 || t.isParentTask) {
+            if (subs.length === 0 || !subs.some((st) => isTaskReportedInWeek(st))) return false;
+          } else if (!isTaskReportedInWeek(t)) {
+            return false;
+          }
+        } else if (isReportColumnMode && selectedStatus === 'UNREPORTED') {
+          const subs = subtasksByParentIdMap.get(t.id) || [];
+          if (subs.length > 0 || t.isParentTask) {
+            if (subs.length === 0 || !subs.some((st) => !isTaskReportedInWeek(st))) return false;
+          } else if (isTaskReportedInWeek(t)) {
+            return false;
+          }
+        } else if (selectedStatus !== 'ALL') {
           const effStatus = getEffectiveTaskStatus(t);
           if (effStatus !== selectedStatus) return false;
         }
         return true;
       })
       .sort(sortByPriority);
-  }, [tasks, selectedWeek, selectedYear, subTab, currentUser, searchQuery, selectedRole, selectedAccount, selectedMilestone, selectedStatus, milestones, users, roles, subtasksByParentIdMap]);
+  }, [tasks, selectedWeek, selectedYear, subTab, currentUser, searchQuery, selectedRole, selectedAccount, selectedMilestone, selectedStatus, milestones, users, roles, subtasksByParentIdMap, isReportColumnMode, isTaskReportedInWeek]);
 
   const ROLE_ORDER: Specialization[] = useMemo(() => {
     const sortedRoles = [...roles].sort((a, b) => {
@@ -1472,15 +1633,24 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
           )}
         </td>
 
-        {/* Status (hidden on Main task rows for clean list view) */}
+        {/* Status / Sunday Report Status (hidden on Main task rows for clean list view) */}
         <td className={`py-3 px-3 text-center ${subCellBorder}`}>
           {!isParent && (
-            <SahoStatusTag
-              variant={effStatus === 'Done' ? 'success' : effStatus === 'In Progress' ? 'info' : 'neutral'}
-              showDot
-            >
-              {effStatus}
-            </SahoStatusTag>
+            isReportColumnMode ? (
+              <SahoStatusTag
+                variant={isReported ? 'success' : isPastSelectedWeekDeadline ? 'danger' : 'warning'}
+                showDot
+              >
+                {isReported ? 'Đã báo cáo' : 'Chưa báo cáo'}
+              </SahoStatusTag>
+            ) : (
+              <SahoStatusTag
+                variant={effStatus === 'Done' ? 'success' : effStatus === 'In Progress' ? 'info' : 'neutral'}
+                showDot
+              >
+                {effStatus}
+              </SahoStatusTag>
+            )
           )}
         </td>
 
@@ -1852,9 +2022,19 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
           </div>
 
           {!isParent && (
-            <span className={`whitespace-nowrap px-2.5 py-0.5 text-[10px] font-bold rounded-full border ${getStatusBadge(effStatus)}`}>
-              {effStatus}
-            </span>
+            isReportColumnMode ? (
+              <SahoStatusTag
+                variant={isReported ? 'success' : isPastSelectedWeekDeadline ? 'danger' : 'warning'}
+                showDot
+                size="sm"
+              >
+                {isReported ? 'Đã báo cáo' : 'Chưa báo cáo'}
+              </SahoStatusTag>
+            ) : (
+              <span className={`whitespace-nowrap px-2.5 py-0.5 text-[10px] font-bold rounded-full border ${getStatusBadge(effStatus)}`}>
+                {effStatus}
+              </span>
+            )
           )}
         </div>
 
@@ -2503,7 +2683,9 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
                         <th className="py-3.5 px-4 min-w-[280px]">Task Name (Bấm xem chi tiết)</th>
                         <th className="py-3.5 px-3 w-24">Role</th>
                         <th className="py-3.5 px-3 w-24 text-center">Effort (h)</th>
-                        <th className="py-3.5 px-3 w-28 text-center">Status</th>
+                        <th className={`py-3.5 px-3 text-center ${isReportColumnMode ? 'w-32' : 'w-28'}`}>
+                          {isReportColumnMode ? 'Báo cáo' : 'Status'}
+                        </th>
                         <th className="py-3.5 px-3 w-36">Account</th>
                         <th className="py-3.5 px-3 w-36">Tiến độ (%)</th>
                         <th className="py-3.5 px-3 w-36 text-center">End Date</th>

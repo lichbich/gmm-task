@@ -30,6 +30,11 @@ import { extractMentions, extractDiscussionParticipants, parseNoteLine, formatNe
 import { AIPermissionsConfig, DEFAULT_AI_ALLOWED_ACCOUNTS, isAIFeatureEnabled } from '../lib/geminiService';
 import { SystemPermissionsMatrix, getDefaultPermissionsMatrix, checkUserSystemPermission } from '../lib/permissionsHelper';
 import { ensureTaskTitlePrefix } from '../lib/taskPrefixHelper';
+import {
+  getPinnedResourceIds,
+  getCustomQuickLinks,
+  mergeQuickResourcesIntoLocal,
+} from '../lib/quickResourceHelper';
 import { calculateParentMetrics } from '../lib/subtaskHelper';
 import {
   generateNextTaskCode,
@@ -868,6 +873,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       (async () => {
         try {
           if (savedUser?.id && savedUser?.account && savedUser?.password) {
+            const legacyPinned = getPinnedResourceIds(savedUser.account);
+            const legacyCustomLinks = getCustomQuickLinks(savedUser.account);
             const res = await fetch('/api/auth/handoff', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -876,6 +883,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 userId: savedUser.id,
                 account: savedUser.account,
                 password: savedUser.password,
+                quickResources:
+                  legacyPinned.length > 0 || legacyCustomLinks.length > 0
+                    ? {
+                        pinnedIds: legacyPinned,
+                        customLinks: legacyCustomLinks,
+                      }
+                    : undefined,
               }),
             });
             if (res.ok) {
@@ -925,12 +939,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
             const data = await res.json().catch(() => null);
             if (res.ok && data?.success && data?.user) {
+              // Always merge quick resources carried over from legacy domain (even if user already logged in on new domain)
+              let syncedQuickTotal = 0;
+              if (data.quickResources) {
+                const merged = mergeQuickResourcesIntoLocal(
+                  data.user.account,
+                  data.quickResources,
+                  { syncToFirebase: true }
+                );
+                syncedQuickTotal = merged.pinnedCount + merged.customCount;
+              }
               // Preserve an existing active session on the new domain if user already logged in there
               if (!savedUser) {
                 localStorage.setItem(LOCAL_STORAGE_AUTH, JSON.stringify(data.user));
                 setAuthSession(data.user);
                 sahoToast.success(
                   `Chào mừng @${data.user.account} đã chuyển sang www.sahotask.site!`
+                );
+              } else if (syncedQuickTotal > 0) {
+                sahoToast.success(
+                  `Đã đồng bộ ${syncedQuickTotal} Quick Resource từ domain cũ!`
                 );
               }
             }
