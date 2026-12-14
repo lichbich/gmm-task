@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import { loadDecryptedImageUrl } from '../../lib/imageCryptoHelper';
+import { getCachedDecryptedImageUrl, loadDecryptedImageUrl } from '../../lib/imageCryptoHelper';
 import { Loader2, ImageOff } from 'lucide-react';
 
 interface DecryptedImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
@@ -22,16 +22,26 @@ export const DecryptedImage: React.FC<DecryptedImageProps> = ({
   draggable = false,
   ...props
 }) => {
-  const [decryptedSrc, setDecryptedSrc] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [hasError, setHasError] = useState<boolean>(false);
+  const initialCached = src ? getCachedDecryptedImageUrl(src) : null;
+  const [decryptedSrc, setDecryptedSrc] = useState<string | null>(initialCached);
+  const [isLoading, setIsLoading] = useState<boolean>(Boolean(src) && !initialCached);
+  const [hasError, setHasError] = useState<boolean>(!src);
 
   useEffect(() => {
     let isMounted = true;
 
     if (!src) {
+      setDecryptedSrc(null);
       setIsLoading(false);
       setHasError(true);
+      return;
+    }
+
+    const cached = getCachedDecryptedImageUrl(src);
+    if (cached) {
+      setDecryptedSrc(cached);
+      setHasError(false);
+      setIsLoading(false);
       return;
     }
 

@@ -4,7 +4,8 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const MAX_PROXY_BYTES = 25 * 1024 * 1024; // 25MB safety cap
-const FETCH_TIMEOUT_MS = 15_000;
+const FETCH_TIMEOUT_MS = 8_000;
+const MAX_FETCH_ATTEMPTS = 2;
 
 function isPrivateOrDisallowedHost(hostname: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -65,21 +66,39 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Disallowed target host' }, { status: 403 });
     }
 
-    // Fetch binary from source with timeout
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-    let response: Response;
-    try {
-      response = await fetch(imageUrl, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          Accept: '*/*',
-        },
-      });
-    } finally {
-      clearTimeout(timeoutId);
+    // Fetch binary from source with timeout and 1 automatic retry on transient timeout/5xx
+    let response: Response | null = null;
+    let lastError: unknown = null;
+
+    for (let attempt = 1; attempt <= MAX_FETCH_ATTEMPTS; attempt++) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+      try {
+        const res = await fetch(imageUrl, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          },
+        });
+        response = res;
+        if (res.ok || (res.status >= 400 && res.status < 500)) {
+          break;
+        }
+      } catch (err: any) {
+        lastError = err;
+        // Don't burn another 8s if the upstream already timed out (AbortError)
+        if (err?.name === 'AbortError') {
+          break;
+        }
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    if (!response) {
+      throw lastError || new Error('Upstream image fetch failed');
     }
 
     if (!response.ok) {
@@ -104,7 +123,12 @@ export async function GET(request: NextRequest) {
       status: 200,
       headers: {
         'Content-Type': contentType,
-        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Content-Length': String(buffer.byteLength),
+        // Cache at browser + Vercel Edge CDN globally so subsequent views hit Edge POP in ~30-100ms
+        // without re-invoking the serverless function or re-fetching from ImgBB/Catbox.
+        'Cache-Control': 'public, max-age=31536000, s-maxage=31536000, immutable',
+        'CDN-Cache-Control': 'public, s-maxage=31536000, stale-while-revalidate=86400, immutable',
+        'Vercel-CDN-Cache-Control': 'public, s-maxage=31536000, immutable',
         'Access-Control-Allow-Origin': '*',
       },
     });

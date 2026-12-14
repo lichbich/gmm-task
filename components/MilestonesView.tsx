@@ -67,6 +67,7 @@ import { ActionMenu, ActionMenuItem } from './common/ActionMenu';
 import { DatePicker } from './common/DatePicker';
 import { SahoCheckbox, SahoProgressLine, SahoStatusTag } from './common/SahoControls';
 import { UserAvatar } from './common/UserAvatar';
+import { TaskSupportersBadge } from './common/TaskSupportersBadge';
 import { isSubtask, isParentTask, getSubtasksOfParent, calculateParentMetrics } from '../lib/subtaskHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
 import { RoleUnassignedMembersTag } from './common/RoleUnassignedMembersTag';
@@ -1172,6 +1173,10 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
     const assigneeUser = !isUnassigned
       ? usersByAccountMap.get(t.assigneeAccount?.toLowerCase() || '')
       : undefined;
+    const collabs =
+      parentMetrics && parentMetrics.collaboratorAccounts.length > 0
+        ? parentMetrics.collaboratorAccounts
+        : (t.supporterAccounts || []);
     const doneSubCount = hasSub
       ? taskSubtasks.filter((s) => s.status === 'Done' || (s.completionPercentage || 0) >= 100).length
       : 0;
@@ -1450,35 +1455,43 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
               </div>
             )}
 
-            {/* Assignee Cell (hidden on Main task rows) */}
-            <div className="w-[144px] flex items-center gap-2 min-w-0">
-              {!isParent && (
-                isMyPendingRequest ? (
-                  <SahoStatusTag variant="warning" size="sm" className="truncate">
-                    Bạn xin nhận (T{t.requestedWeekNumber || selectedWeek})
-                  </SahoStatusTag>
-                ) : isOtherPendingRequest ? (
-                  <SahoStatusTag variant="warning" size="sm" className="truncate">
-                    @{t.assignmentRequestedBy} xin nhận
-                  </SahoStatusTag>
-                ) : isUnassigned ? (
-                  <span className="text-[11px] text-[#A2A6B4] italic flex items-center gap-1.5">
-                    <span className="w-5 h-5 rounded-full bg-[#F3F4F7] dark:bg-slate-800 border border-dashed border-[#C7CBD6] dark:border-slate-700 inline-flex items-center justify-center shrink-0">
-                      <UserIcon className="w-3 h-3 text-[#A2A6B4]" />
-                    </span>
-                    <span>Chưa gán</span>
+            {/* Assignee & Collaborators Cell */}
+            <div className="w-[144px] flex flex-col justify-center gap-1 min-w-0">
+              {isMyPendingRequest ? (
+                <SahoStatusTag variant="warning" size="sm" className="truncate">
+                  Bạn xin nhận (T{t.requestedWeekNumber || selectedWeek})
+                </SahoStatusTag>
+              ) : isOtherPendingRequest ? (
+                <SahoStatusTag variant="warning" size="sm" className="truncate">
+                  @{t.assignmentRequestedBy} xin nhận
+                </SahoStatusTag>
+              ) : isUnassigned ? (
+                <span className="text-[11px] text-[#A2A6B4] italic flex items-center gap-1.5">
+                  <span className="w-5 h-5 rounded-full bg-[#F3F4F7] dark:bg-slate-800 border border-dashed border-[#C7CBD6] dark:border-slate-700 inline-flex items-center justify-center shrink-0">
+                    <UserIcon className="w-3 h-3 text-[#A2A6B4]" />
                   </span>
-                ) : (
-                  <div className="flex items-center gap-2 min-w-0">
-                    <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
-                    <span
-                      className={`text-[12px] font-medium truncate ${getUserRoleColorClass(assigneeUser?.role)}`}
-                      title={assigneeUser?.name ? `${assigneeUser.name} (@${t.assigneeAccount})` : t.assigneeAccount}
-                    >
-                      {t.assigneeAccount}
-                    </span>
-                  </div>
-                )
+                  <span>Chưa gán</span>
+                </span>
+              ) : (
+                <div className="flex items-center gap-2 min-w-0">
+                  <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
+                  <span
+                    className={`text-[12px] font-medium truncate ${getUserRoleColorClass(assigneeUser?.role)}`}
+                    title={assigneeUser?.name ? `${assigneeUser.name} (@${t.assigneeAccount})` : t.assigneeAccount}
+                  >
+                    {t.assigneeAccount}
+                  </span>
+                </div>
+              )}
+              {collabs.length > 0 && (
+                <div>
+                  <TaskSupportersBadge
+                    supporterAccounts={collabs}
+                    users={users}
+                    primaryAssignee={t.assigneeAccount || t.subtaskReviewerAccount}
+                    size="xs"
+                  />
+                </div>
               )}
             </div>
 
@@ -1723,20 +1736,28 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
 
           <div className="flex items-center justify-between text-xs pt-2 border-t border-[#E8E9EF]/80 dark:border-slate-800 gap-2 flex-wrap">
             <div className="text-[11px] text-[#838899] flex items-center gap-2 flex-wrap">
+              {isMyPendingRequest ? (
+                <SahoStatusTag variant="warning" size="sm">Bạn đã xin nhận</SahoStatusTag>
+              ) : isOtherPendingRequest ? (
+                <SahoStatusTag variant="warning" size="sm">@{t.assignmentRequestedBy} xin nhận</SahoStatusTag>
+              ) : isUnassigned ? (
+                <span className="text-[#A2A6B4] italic">Chưa gán</span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5">
+                  <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
+                  <strong className={getUserRoleColorClass(assigneeUser?.role)}>{t.assigneeAccount}</strong>
+                </span>
+              )}
+              {collabs.length > 0 && (
+                <TaskSupportersBadge
+                  supporterAccounts={collabs}
+                  users={users}
+                  primaryAssignee={t.assigneeAccount || t.subtaskReviewerAccount}
+                  size="xs"
+                />
+              )}
               {!isParent && (
                 <>
-                  {isMyPendingRequest ? (
-                    <SahoStatusTag variant="warning" size="sm">Bạn đã xin nhận</SahoStatusTag>
-                  ) : isOtherPendingRequest ? (
-                    <SahoStatusTag variant="warning" size="sm">@{t.assignmentRequestedBy} xin nhận</SahoStatusTag>
-                  ) : isUnassigned ? (
-                    <span className="text-[#A2A6B4] italic">Chưa gán</span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1.5">
-                      <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
-                      <strong className={getUserRoleColorClass(assigneeUser?.role)}>{t.assigneeAccount}</strong>
-                    </span>
-                  )}
                   <span className="text-[#D0D5DF]">•</span>
                   <span className="font-mono font-semibold text-[#1D202A] dark:text-slate-200">{displayEst}h</span>
                 </>

@@ -1159,32 +1159,30 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                                       </td>
 
                                       <td className="py-3 px-3">
-                                        {!(archivedParentIdsWithSubtasks.has(t.id) || t.isParentTask) && (
-                                          <div className="flex flex-col gap-1">
-                                            <div className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-200">
-                                              <UserAvatar
-                                                user={assigneeUser}
-                                                account={currentAcc}
-                                                size="xs"
-                                                shape="circle"
-                                              />
-                                              <span className={`truncate ${currentAcc ? getUserRoleColorClass(assigneeUser?.role) : 'text-slate-400 italic'}`}>
-                                                {currentAcc || 'Chưa phân công'}
-                                              </span>
-                                            </div>
-                                            {t.supporterAccounts && t.supporterAccounts.length > 0 && (
-                                              <div className="pt-0.5">
-                                                <TaskSupportersBadge
-                                                  supporterAccounts={t.supporterAccounts}
-                                                  users={users}
-                                                  primaryAssignee={t.assigneeAccount}
-                                                  currentViewingAccount={acc}
-                                                  size="xs"
-                                                />
-                                              </div>
-                                            )}
+                                        <div className="flex flex-col gap-1">
+                                          <div className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-200">
+                                            <UserAvatar
+                                              user={assigneeUser}
+                                              account={currentAcc}
+                                              size="xs"
+                                              shape="circle"
+                                            />
+                                            <span className={`truncate ${currentAcc ? getUserRoleColorClass(assigneeUser?.role) : 'text-slate-400 italic'}`}>
+                                              {currentAcc || 'Chưa phân công'}
+                                            </span>
                                           </div>
-                                        )}
+                                          {t.supporterAccounts && t.supporterAccounts.length > 0 && (
+                                            <div className="pt-0.5">
+                                              <TaskSupportersBadge
+                                                supporterAccounts={t.supporterAccounts}
+                                                users={users}
+                                                primaryAssignee={t.assigneeAccount}
+                                                currentViewingAccount={acc}
+                                                size="xs"
+                                              />
+                                            </div>
+                                          )}
+                                        </div>
                                       </td>
 
                                       <td className="py-3 px-3">

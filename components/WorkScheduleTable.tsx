@@ -1827,86 +1827,86 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
             )}
         </td>
 
-        {/* Account & Supporters (hidden on Main task rows) */}
+        {/* Account & Supporters */}
         <td className={`${isNestedSubtask ? 'p-0' : 'py-3 px-3'} font-medium ${subCellBorder}`}>
-          {!isParent &&
-            wrapSubCell(
-              <div className="space-y-1">
-                {(() => {
-                  const primaryAcc = t.assigneeAccount || (hasSub ? t.subtaskReviewerAccount : '');
-                  const isForAccountSupporter = Boolean(
-                    forAccount &&
-                    (t.supporterAccounts || []).some((s) => s.trim().toLowerCase() === forAccount.trim().toLowerCase())
-                  );
-                  const displayAcc =
-                    forAccount && (!isSubtask || isForAccountSupporter || !primaryAcc)
-                      ? forAccount
-                      : primaryAcc;
-                  const collabs = (parentMetrics && parentMetrics.collaboratorAccounts.length > 0)
+          {wrapSubCell(
+            <div className="space-y-1">
+              {(() => {
+                const primaryAcc = t.assigneeAccount || (hasSub ? t.subtaskReviewerAccount : '');
+                const collabs =
+                  parentMetrics && parentMetrics.collaboratorAccounts.length > 0
                     ? parentMetrics.collaboratorAccounts
                     : (t.supporterAccounts || []);
+                const isForAccountSupporter = Boolean(
+                  forAccount &&
+                  collabs.some((s) => s.trim().toLowerCase() === forAccount.trim().toLowerCase())
+                );
+                const displayAcc =
+                  forAccount && (!isSub || isForAccountSupporter || !primaryAcc)
+                    ? forAccount
+                    : primaryAcc;
 
-                  if (displayAcc) {
-                    const userObj = userByAccountMap.get(displayAcc.toLowerCase());
-                    const userRole = userObj ? getUserRoleInSpec(userObj, t.role) : 'Member';
-                    const isAccountDisabled = Boolean(
-                      userObj && (userObj.disabled || userObj.status === 'disabled')
-                    );
-                    return (
-                      <div className="flex flex-col gap-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <UserAvatar
-                            user={userObj}
-                            account={displayAcc}
-                            size="xs"
-                            shape="circle"
-                          />
-                          <span className={getUserRoleColorClass(userRole)}>{displayAcc}</span>
-                          {isAccountDisabled && (
-                            <span
-                              className="px-1.5 py-0.2 rounded bg-rose-50 dark:bg-rose-950/80 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[9px] font-bold shrink-0"
-                              title="Tài khoản đã bị khóa — task chưa hoàn thành sẽ tự động hủy phụ trách từ tuần tiếp theo"
-                            >
-                              Đã khóa
-                            </span>
-                          )}
-                        </div>
-
-                        {collabs.length > 0 && (
-                          <div className="pt-0.5">
-                            <TaskSupportersBadge
-                              supporterAccounts={collabs}
-                              users={users}
-                              primaryAssignee={primaryAcc}
-                              currentViewingAccount={forAccount}
-                              size="sm"
-                            />
-                          </div>
+                if (displayAcc) {
+                  const userObj = userByAccountMap.get(displayAcc.toLowerCase());
+                  const userRole = userObj ? getUserRoleInSpec(userObj, t.role) : 'Member';
+                  const isAccountDisabled = Boolean(
+                    userObj && (userObj.disabled || userObj.status === 'disabled')
+                  );
+                  return (
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <UserAvatar
+                          user={userObj}
+                          account={displayAcc}
+                          size="xs"
+                          shape="circle"
+                        />
+                        <span className={getUserRoleColorClass(userRole)}>{displayAcc}</span>
+                        {isAccountDisabled && (
+                          <span
+                            className="px-1.5 py-0.2 rounded bg-rose-50 dark:bg-rose-950/80 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[9px] font-bold shrink-0"
+                            title="Tài khoản đã bị khóa — task chưa hoàn thành sẽ tự động hủy phụ trách từ tuần tiếp theo"
+                          >
+                            Đã khóa
+                          </span>
                         )}
                       </div>
-                    );
-                  }
 
-                  return (
-                    <div className="space-y-1">
-                      <span className="text-amber-600 dark:text-amber-400 font-semibold flex items-center gap-1 text-[11px]">
-                        <UserX className="w-3.5 h-3.5" /> Task trống
-                      </span>
                       {collabs.length > 0 && (
                         <div className="pt-0.5">
                           <TaskSupportersBadge
                             supporterAccounts={collabs}
                             users={users}
+                            primaryAssignee={primaryAcc}
+                            currentViewingAccount={forAccount}
                             size="sm"
                           />
                         </div>
                       )}
                     </div>
                   );
-                })()}
-              </div>,
-              'py-2.5 px-3'
-            )}
+                }
+
+                return (
+                  <div className="space-y-1">
+                    <span className="text-amber-600 dark:text-amber-400 font-semibold flex items-center gap-1 text-[11px]">
+                      <UserX className="w-3.5 h-3.5" /> Task trống
+                    </span>
+                    {collabs.length > 0 && (
+                      <div className="pt-0.5">
+                        <TaskSupportersBadge
+                          supporterAccounts={collabs}
+                          users={users}
+                          size="sm"
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>,
+            'py-2.5 px-3'
+          )}
         </td>
 
         {/* Completion Progress Bar (hidden on Main task rows) */}
@@ -2209,97 +2209,102 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
           </div>
         </div>
 
-        {/* Stats Box: Assignee, Supporters, Effort, Progress (hidden on Main task unless End Date is set) */}
-        {(!isParent || hasEndDate) && (
-          <div className="bg-slate-50/80 dark:bg-slate-800/60 p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 space-y-2">
-            {!isParent && (
-              <>
-                <div className="flex items-center justify-between text-xs">
-                  {/* Assignee & Supporters */}
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-1.5">
-                      {(() => {
-                        const primaryAcc = t.assigneeAccount || (hasSub ? t.subtaskReviewerAccount : '');
-                        const isForAccountSupporter = Boolean(
-                          forAccount &&
-                          (t.supporterAccounts || []).some((s) => s.trim().toLowerCase() === forAccount.trim().toLowerCase())
-                        );
-                        const displayAcc =
-                          forAccount && (!isSubtask || isForAccountSupporter || !primaryAcc)
-                            ? forAccount
-                            : primaryAcc;
-                        if (displayAcc) {
-                          const userObj = userByAccountMap.get(displayAcc.toLowerCase());
-                          const userRole = userObj ? getUserRoleInSpec(userObj, t.role) : 'Member';
-                          return (
-                            <>
-                              <UserAvatar
-                                user={userObj}
-                                account={displayAcc}
-                                size="xs"
-                                shape="circle"
-                              />
-                              <span className={`text-xs ${getUserRoleColorClass(userRole)}`}>
-                                {displayAcc}
-                              </span>
-                            </>
-                          );
-                        }
-                        return (
-                          <span className="text-amber-600 dark:text-amber-400 font-semibold flex items-center gap-1 text-[11px]">
-                            <UserX className="w-3 h-3" /> Chưa giao
-                          </span>
-                        );
-                      })()}
-                    </div>
-
-                    {(() => {
-                      const collabs = (parentMetrics && parentMetrics.collaboratorAccounts.length > 0)
-                        ? parentMetrics.collaboratorAccounts
-                        : (t.supporterAccounts || []);
-                      return collabs.length > 0 ? (
-                        <TaskSupportersBadge
-                          supporterAccounts={collabs}
-                          users={users}
-                          primaryAssignee={t.assigneeAccount || t.subtaskReviewerAccount}
-                          currentViewingAccount={forAccount}
+        {/* Stats Box: Assignee, Supporters, Effort (non-parent), Progress (non-parent), End Date */}
+        <div className="bg-slate-50/80 dark:bg-slate-800/60 p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 space-y-2">
+          <div className="flex items-center justify-between text-xs gap-2">
+            {/* Assignee & Supporters (always visible on both Main task and regular task) */}
+            <div className="space-y-1">
+              <div className="flex items-center gap-1.5">
+                {(() => {
+                  const primaryAcc = t.assigneeAccount || (hasSub ? t.subtaskReviewerAccount : '');
+                  const collabs =
+                    parentMetrics && parentMetrics.collaboratorAccounts.length > 0
+                      ? parentMetrics.collaboratorAccounts
+                      : (t.supporterAccounts || []);
+                  const isForAccountSupporter = Boolean(
+                    forAccount &&
+                    collabs.some((s) => s.trim().toLowerCase() === forAccount.trim().toLowerCase())
+                  );
+                  const displayAcc =
+                    forAccount && (!isSub || isForAccountSupporter || !primaryAcc)
+                      ? forAccount
+                      : primaryAcc;
+                  if (displayAcc) {
+                    const userObj = userByAccountMap.get(displayAcc.toLowerCase());
+                    const userRole = userObj ? getUserRoleInSpec(userObj, t.role) : 'Member';
+                    return (
+                      <>
+                        <UserAvatar
+                          user={userObj}
+                          account={displayAcc}
                           size="xs"
+                          shape="circle"
                         />
-                      ) : null;
-                    })()}
-                  </div>
-
-                  {/* Effort */}
-                  <div className="text-right">
-                    <span className="text-[11px] text-[#838899] mr-1">Effort:</span>
-                    <span className="font-mono font-bold text-[#1890FF] dark:text-sky-400 text-xs">
-                      {(() => {
-                        const currentEffort = forAccount
-                          ? getMemberTaskEffort(t, forAccount)
-                          : (isReported ? displayActual : (displayActual > 0 ? displayActual : displayEst));
-                        return `${currentEffort}h`;
-                      })()}
+                        <span className={`text-xs ${getUserRoleColorClass(userRole)}`}>
+                          {displayAcc}
+                        </span>
+                      </>
+                    );
+                  }
+                  return (
+                    <span className="text-amber-600 dark:text-amber-400 font-semibold flex items-center gap-1 text-[11px]">
+                      <UserX className="w-3 h-3" /> Chưa giao
                     </span>
-                    {displayEst !== undefined && (
-                      <span className="text-[10px] text-[#A2A6B4] ml-1 font-mono">
-                        (est: {displayEst}h)
-                      </span>
-                    )}
-                    {accEffort.hasMultiWeekHistory && (
-                      <div className="text-[9.5px] font-bold text-[#1890FF] dark:text-sky-400 font-mono">
-                        (Tổng: {accEffort.totalEffort}h)
-                      </div>
-                    )}
+                  );
+                })()}
+              </div>
+
+              {(() => {
+                const collabs =
+                  parentMetrics && parentMetrics.collaboratorAccounts.length > 0
+                    ? parentMetrics.collaboratorAccounts
+                    : (t.supporterAccounts || []);
+                return collabs.length > 0 ? (
+                  <TaskSupportersBadge
+                    supporterAccounts={collabs}
+                    users={users}
+                    primaryAssignee={t.assigneeAccount || t.subtaskReviewerAccount}
+                    currentViewingAccount={forAccount}
+                    size="xs"
+                  />
+                ) : null;
+              })()}
+            </div>
+
+            {/* Effort (hidden on Main task) */}
+            {!isParent && (
+              <div className="text-right">
+                <span className="text-[11px] text-[#838899] mr-1">Effort:</span>
+                <span className="font-mono font-bold text-[#1890FF] dark:text-sky-400 text-xs">
+                  {(() => {
+                    const currentEffort = forAccount
+                      ? getMemberTaskEffort(t, forAccount)
+                      : (isReported ? displayActual : (displayActual > 0 ? displayActual : displayEst));
+                    return `${currentEffort}h`;
+                  })()}
+                </span>
+                {displayEst !== undefined && (
+                  <span className="text-[10px] text-[#A2A6B4] ml-1 font-mono">
+                    (est: {displayEst}h)
+                  </span>
+                )}
+                {accEffort.hasMultiWeekHistory && (
+                  <div className="text-[9.5px] font-bold text-[#1890FF] dark:text-sky-400 font-mono">
+                    (Tổng: {accEffort.totalEffort}h)
                   </div>
-                </div>
-
-                {/* Progress Bar */}
-                <SahoProgressLine value={displayPct} size="sm" status={displayPct === 100 ? 'success' : 'normal'} />
-              </>
+                )}
+              </div>
             )}
+          </div>
 
-            {/* End Date row */}
-            <div className={`flex items-center justify-between text-xs ${!isParent ? 'pt-1.5 border-t border-slate-100 dark:border-slate-800' : ''}`}>
+          {/* Progress Bar (hidden on Main task) */}
+          {!isParent && (
+            <SahoProgressLine value={displayPct} size="sm" status={displayPct === 100 ? 'success' : 'normal'} />
+          )}
+
+          {/* End Date row */}
+          {(!isParent || hasEndDate) && (
+            <div className="flex items-center justify-between text-xs pt-1.5 border-t border-slate-100 dark:border-slate-800">
               <span className="text-[11px] text-slate-400 dark:text-slate-400">Hạn chót (End Date):</span>
               {hasEndDate ? (
                 isOverdue ? (
@@ -2325,8 +2330,8 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
                 <span className="text-xs font-mono text-slate-400 dark:text-slate-500">-</span>
               )}
             </div>
-          </div>
-        )}
+          )}
+        </div>
 
         {/* Action Buttons Row */}
         <div className="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-slate-800 gap-2">
