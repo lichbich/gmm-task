@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useApp } from '../context/AppContext';
 import { useSyncModalUrl } from '../lib/sahoUrl';
 import { calculateUserCumulativeEffortStats } from '../lib/taskEffortHelper';
-import { User, UserRole, Specialization, validateRoleQuota, calculateHighestRole, getUserRoleInSpec } from '../types/task';
+import { User, UserRole, Specialization, validateRoleQuota, calculateHighestRole, getUserRoleInSpec, isUserAdminOrPO } from '../types/task';
 import {
   X,
   User as UserIcon,
@@ -297,6 +297,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
   if (!liveUser) return null;
 
   const isAdmin = currentUser?.role === 'Admin';
+  const canViewTempPassword = isUserAdminOrPO(currentUser);
   const {
     activeTasksCount,
     completedTasksCount,
@@ -352,6 +353,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
   };
 
   const handleResetPassword = () => {
+    if (!isAdmin) return;
     confirmDialog({
       title: 'Xác nhận đặt lại mật khẩu',
       message: `Bạn có chắc chắn muốn đặt lại mật khẩu cho tài khoản ${liveUser.name} (${liveUser.account})? Hệ thống sẽ ngay lập tức đăng xuất tài khoản này khỏi tất cả các thiết bị đã đăng nhập và tạo mật khẩu tạm thời mới để bạn gửi cho nhân viên.`,
@@ -558,7 +560,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
       }
       afterModal={
         <Modal
-          isOpen={!!tempCredModal}
+          isOpen={canViewTempPassword && !!tempCredModal}
           onClose={() => setTempCredModal(null)}
           size="md"
           zIndex="z-[150]"
@@ -717,8 +719,8 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
             )}
           </div>
 
-          {/* Temporary Password Notice Banner for Admin */}
-          {liveUser.firstLoginCompleted === false && liveUser.tempPassword && (
+          {/* Temporary Password Notice Banner (STRICTLY Admin / PO only) */}
+          {canViewTempPassword && liveUser.firstLoginCompleted === false && liveUser.tempPassword && (
             <div className="bg-amber-50 border border-amber-200/90 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs shadow-2xs">
               <div className="flex items-start gap-3">
                 <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0 mt-0.5">

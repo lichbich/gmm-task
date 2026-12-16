@@ -170,6 +170,33 @@ export const isUserAdminOrPM = (user?: User | null): boolean => {
 };
 
 /**
+ * Kiểm tra người dùng có phải là Product Owner (PO) hay không.
+ */
+export const isUserPO = (user?: User | null): boolean => {
+  if (!user) return false;
+  if (user.role === 'Admin') return true;
+  const normalizedSpecs = (user.specializations || []).map((s) => s.trim().toUpperCase());
+  if (normalizedSpecs.includes('PO') || normalizedSpecs.includes('PRODUCT OWNER')) return true;
+  if (user.specializationRoles) {
+    for (const [spec, roleVal] of Object.entries(user.specializationRoles)) {
+      const norm = spec.trim().toUpperCase();
+      if ((norm === 'PO' || norm === 'PRODUCT OWNER') && roleVal) {
+        return true;
+      }
+    }
+  }
+  return false;
+};
+
+/**
+ * Kiểm tra người dùng có phải là Admin hoặc Product Owner (PO) hay không.
+ */
+export const isUserAdminOrPO = (user?: User | null): boolean => {
+  if (!user) return false;
+  return user.role === 'Admin' || isUserPO(user);
+};
+
+/**
  * Tính toán vai trò tổng thể cao nhất của user dựa trên các vai trò từng nghiệp vụ.
  * Leader > Advisor > Member (Admin giữ nguyên)
  */

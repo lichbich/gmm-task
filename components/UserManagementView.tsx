@@ -13,6 +13,7 @@ import {
   getUserRoleColorClass,
   getUserRoleInSpec,
   calculateHighestRole,
+  isUserAdminOrPO,
 } from '../types/task';
 import {
   Users,
@@ -336,6 +337,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
   // SUB-TAB & SEARCH STATE (controlled by Sidebar/MainAppClient when props provided)
   const isAdmin = currentUser?.role === 'Admin';
+  const canViewTempPassword = isUserAdminOrPO(currentUser);
   const [internalSubTab, setInternalSubTab] = useState<'USERS' | 'ROLES' | 'PERMISSIONS'>(() => {
     if (typeof window !== 'undefined') {
       const parsed = parseSahoRoute(window.location.pathname, window.location.search);
@@ -487,6 +489,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   };
 
   const handleBatchReset = () => {
+    if (!isAdmin) return;
     if (pendingFirstLoginUsers.length === 0) {
       confirmDialog({
         title: 'Tất cả nhân sự đã kích hoạt',
@@ -1348,6 +1351,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   };
 
   const handleResetPassword = (user: User) => {
+    if (!isAdmin) return;
     confirmDialog({
       title: 'Xác nhận đặt lại mật khẩu',
       message: `Bạn có chắc chắn muốn đặt lại mật khẩu cho tài khoản ${user.name} (${user.account})? Hệ thống sẽ ngay lập tức đăng xuất tài khoản này khỏi tất cả các thiết bị đã đăng nhập và tạo mật khẩu tạm thời mới để bạn gửi cho nhân viên.`,
@@ -2801,7 +2805,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
       {/* Temporary Credentials Modal (Displayed when Admin creates user or resets password) */}
       <Modal
-        isOpen={!!tempCredModal}
+        isOpen={canViewTempPassword && !!tempCredModal}
         onClose={() => setTempCredModal(null)}
         size="md"
         icon={
@@ -2929,7 +2933,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
       {/* Batch Temporary Credentials Modal */}
       <Modal
-        isOpen={!!batchCredModal}
+        isOpen={canViewTempPassword && !!batchCredModal}
         onClose={() => setBatchCredModal(null)}
         size="2xl"
         className="max-w-2xl"

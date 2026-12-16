@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { User, Milestone, Task, TaskStatus, TaskWeeklyHistoryEntry, WeeklyAwardSummary, WeeklyHistoryArchive, RoleItem, ProjectResource, TaskActivityLog, TicketActivityLog, UserRole, Specialization, isTaskUnworked, Ticket, TicketComment, TicketPriority, TicketStatus, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, getMemberTaskEffort, isRoleMatched, getUserLevelRank, isUserDisabled, DeletedTaskRecord, TRASH_RETENTION_DAYS } from '../types/task';
+import { User, Milestone, Task, TaskStatus, TaskWeeklyHistoryEntry, WeeklyAwardSummary, WeeklyHistoryArchive, RoleItem, ProjectResource, TaskActivityLog, TicketActivityLog, UserRole, Specialization, isTaskUnworked, Ticket, TicketComment, TicketPriority, TicketStatus, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, isUserAdminOrPO, getMemberTaskEffort, isRoleMatched, getUserLevelRank, isUserDisabled, DeletedTaskRecord, TRASH_RETENTION_DAYS } from '../types/task';
 import { sahoToast } from '../components/common/SahoToast';
 import {
   getWeeklyHistoryKey,
@@ -2169,6 +2169,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const resetUserPassword = async (userId: string): Promise<{ success: boolean; tempPassword?: string; error?: string }> => {
+    if (!authSession || authSession.role !== 'Admin') {
+      return { success: false, error: 'Chỉ Admin mới có quyền đặt lại mật khẩu tài khoản.' };
+    }
     try {
       const targetUser = users.find((u) => u.id === userId);
       if (!targetUser) return { success: false, error: 'Không tìm thấy thông tin tài khoản.' };
@@ -2197,6 +2200,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     newlyGeneratedCount: number;
     results: { id: string; name: string; account: string; tempPassword: string; isNewlyGenerated: boolean }[];
   }> => {
+    if (!authSession || authSession.role !== 'Admin') {
+      return { count: 0, newlyGeneratedCount: 0, results: [] };
+    }
     try {
       const pendingUsers = users.filter((u) => {
         const isDisabled = u.disabled || u.status === 'disabled';
@@ -6603,6 +6609,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
+  // Defense-in-depth: strip plaintext temporary passwords from React context
+  // for everyone except Admin and Product Owner (PO).
+  const exposedUsers = useMemo(() => {
+    if (isUserAdminOrPO(authSession)) return users;
+    return users.map((u) => {
+      if (!u.tempPassword) return u;
+      const { tempPassword: _hiddenTempPassword, ...safeUser } = u;
+      return safeUser;
+    });
+  }, [users, authSession]);
+
   return (
     <AppContext.Provider
       value={{
@@ -6613,7 +6630,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setupFirstTimePassword,
         changePassword,
         logout,
-        users,
+        users: exposedUsers,
         addUser,
         updateUser,
         batchImportUsers,
