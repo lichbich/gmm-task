@@ -14,8 +14,8 @@ import {
   normalizeActivityLogsList,
   toSafeActivityLogKey,
 } from '../lib/taskEffortHelper';
-import { INITIAL_USERS, INITIAL_MILESTONES, INITIAL_TASKS, INITIAL_PROJECT_RESOURCES } from '../lib/mockData';
-import { database, ref, onValue, set, update, remove, DB_ROOT_NODE } from '../lib/firebase';
+import { INITIAL_PROJECT_RESOURCES } from '../lib/mockData';
+import { database, ref, onValue, set, update, remove, get, DB_ROOT_NODE } from '../lib/firebase';
 import { hashPassword, verifyPassword, generateTemporaryPassword } from '../lib/crypto';
 import { ConfirmModal, ConfirmDialogOptions } from '../components/ConfirmModal';
 import { AppNotification } from '../types/notification';
@@ -29,7 +29,7 @@ import {
 import { extractMentions, extractDiscussionParticipants, parseNoteLine, splitNotesIntoEntries, formatNewNoteLine } from '../lib/notesHelper';
 import { AIPermissionsConfig, DEFAULT_AI_ALLOWED_ACCOUNTS, isAIFeatureEnabled } from '../lib/geminiService';
 import { SystemPermissionsMatrix, getDefaultPermissionsMatrix, checkUserSystemPermission } from '../lib/permissionsHelper';
-import { ensureTaskTitlePrefix } from '../lib/taskPrefixHelper';
+import { ensureTaskTitlePrefix, resolveTaskDisplayRole } from '../lib/taskPrefixHelper';
 import {
   getPinnedResourceIds,
   getCustomQuickLinks,
@@ -121,88 +121,7 @@ export function getWeekDeadline(weekNo: number, year: number = 2026): Date {
   return deadline;
 }
 
-export const DEFAULT_ROLES: RoleItem[] = [
-  {
-    id: 'role-pm',
-    code: 'PM',
-    name: 'Project Manager (Quản lý dự án)',
-    description: 'Quản lý tiến độ, điều phối & giám sát toàn bộ hoạt động dự án',
-    color: 'purple',
-    order: 0,
-  },
-  {
-    id: 'role-ba',
-    code: 'BA',
-    name: 'Business Analyst (Nghiệp vụ)',
-    description: 'Phân tích yêu cầu, quy trình nghiệp vụ & viết đặc tả chức năng',
-    color: 'purple',
-    order: 1,
-  },
-  {
-    id: 'role-design',
-    code: 'Design',
-    name: 'UI/UX Design (Thiết kế)',
-    description: 'Thiết kế giao diện, trải nghiệm người dùng & design system',
-    color: 'amber',
-    order: 2,
-  },
-  {
-    id: 'role-fe',
-    code: 'FE',
-    name: 'Front-End Development (FE)',
-    description: 'Lập trình giao diện web, tối ưu tương tác người dùng',
-    color: 'blue',
-    order: 3,
-  },
-  {
-    id: 'role-be',
-    code: 'BE',
-    name: 'Back-End Development (BE)',
-    description: 'Xây dựng API, cơ sở dữ liệu và hệ thống logic máy chủ',
-    color: 'emerald',
-    order: 4,
-  },
-  {
-    id: 'role-sa',
-    code: 'SA',
-    name: 'System Architecture (Kiến trúc hệ thống)',
-    description: 'Thiết kế kiến trúc tổng thể, cơ sở dữ liệu & giải pháp kĩ thuật',
-    color: 'indigo',
-    order: 5,
-  },
-  {
-    id: 'role-qa',
-    code: 'QA',
-    name: 'Quality Assurance (Kiểm thử)',
-    description: 'Kiểm thử tính năng, kiểm soát chất lượng và viết test cases',
-    color: 'rose',
-    order: 6,
-  },
-  {
-    id: 'role-devops',
-    code: 'DevOps',
-    name: 'DevOps & Cloud (Hạ tầng)',
-    description: 'Triển khai CI/CD, hạ tầng đám mây và vận hành hệ thống',
-    color: 'cyan',
-    order: 7,
-  },
-  {
-    id: 'role-ai',
-    code: 'AI',
-    name: 'AI & Machine Learning (Trí tuệ nhân tạo)',
-    description: 'Nghiên cứu & tích hợp mô hình AI, xử lý dữ liệu thông minh',
-    color: 'slate',
-    order: 8,
-  },
-  {
-    id: 'role-mobile',
-    code: 'Mobile',
-    name: 'Mobile Development (Ứng dụng di động)',
-    description: 'Phát triển ứng dụng di động iOS/Android',
-    color: 'amber',
-    order: 9,
-  },
-];
+// Roles are managed dynamically by Admin in Firebase (`/${DB_ROOT_NODE}/roles`) — never hardcoded.
 
 
 interface LoginResult {
@@ -406,6 +325,83 @@ const AppContext = createContext<AppContextType | undefined>(undefined);
 const LOCAL_STORAGE_AUTH = 'gmm_task_auth_session_v2';
 const LOCAL_STORAGE_TASKS_CACHE = 'saho_tasks_cache_backup_v2';
 const LOCAL_STORAGE_DELETED_TASKS = 'saho_deleted_task_ids_v2';
+const LOCAL_STORAGE_ROLES_CACHE = 'saho_roles_cache_v1';
+const LOCAL_STORAGE_USERS_CACHE = 'saho_users_cache_v1';
+const LOCAL_STORAGE_MILESTONES_CACHE = 'saho_milestones_cache_v1';
+
+const getLocalRolesCache = (): RoleItem[] => {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_ROLES_CACHE);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr) && arr.length > 0) return arr;
+    }
+  } catch (e) {
+    console.warn('Failed to parse local roles cache', e);
+  }
+  return [];
+};
+
+const saveLocalRolesCache = (roleList: RoleItem[]) => {
+  if (typeof window === 'undefined' || !Array.isArray(roleList)) return;
+  try {
+    localStorage.setItem(LOCAL_STORAGE_ROLES_CACHE, JSON.stringify(roleList));
+  } catch (_) {}
+};
+
+const getLocalUsersCache = (): User[] => {
+  if (typeof window === 'undefined') return [];
+  try {
+    // Only hydrate cached member directory when user already has an active session;
+    // logged-out LoginScreen waits for live Firebase users for real password verification.
+    if (!localStorage.getItem(LOCAL_STORAGE_AUTH)) return [];
+    const raw = localStorage.getItem(LOCAL_STORAGE_USERS_CACHE);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr) && arr.length > 0) return arr;
+    }
+  } catch (e) {
+    console.warn('Failed to parse local users cache', e);
+  }
+  return [];
+};
+
+const saveLocalUsersCache = (userList: User[]) => {
+  if (typeof window === 'undefined' || !Array.isArray(userList)) return;
+  try {
+    // Security: never persist plaintext tempPassword or password hashes into localStorage cache
+    const sanitized = userList.map((u) => {
+      const { tempPassword: _omitTemp, password: rawPass, ...rest } = u;
+      return {
+        ...rest,
+        password: rawPass && rawPass.trim() !== '' ? '__cached__' : '',
+      };
+    });
+    localStorage.setItem(LOCAL_STORAGE_USERS_CACHE, JSON.stringify(sanitized));
+  } catch (_) {}
+};
+
+const getLocalMilestonesCache = (): Milestone[] => {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_MILESTONES_CACHE);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr) && arr.length > 0) return arr;
+    }
+  } catch (e) {
+    console.warn('Failed to parse local milestones cache', e);
+  }
+  return [];
+};
+
+const saveLocalMilestonesCache = (msList: Milestone[]) => {
+  if (typeof window === 'undefined' || !Array.isArray(msList)) return;
+  try {
+    localStorage.setItem(LOCAL_STORAGE_MILESTONES_CACHE, JSON.stringify(msList));
+  } catch (_) {}
+};
 
 export const getLocalDeletedTaskIds = (): Set<string> => {
   if (typeof window === 'undefined') return new Set();
@@ -652,20 +648,18 @@ export const syncParentTaskMetricsInList = (
 };
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [users, setUsers] = useState<User[]>(INITIAL_USERS);
-  const [roles, setRoles] = useState<RoleItem[]>(DEFAULT_ROLES);
-  const [resources, setResources] = useState<ProjectResource[]>(INITIAL_PROJECT_RESOURCES as ProjectResource[]);
-  const [milestones, setMilestones] = useState<Milestone[]>(INITIAL_MILESTONES);
-  const [tasks, setTasks] = useState<Task[]>(() => {
-    const cached = getLocalTasksCache();
-    return cached.length > 0 ? cached : INITIAL_TASKS;
-  });
+  const [users, setUsers] = useState<User[]>(() => getLocalUsersCache());
+  const [roles, setRoles] = useState<RoleItem[]>(() => getLocalRolesCache());
+  const [resources, setResources] = useState<ProjectResource[]>([]);
+  const [milestones, setMilestones] = useState<Milestone[]>(() => getLocalMilestonesCache());
+  const [tasks, setTasks] = useState<Task[]>(() => getLocalTasksCache());
   const [weeklyArchives, setWeeklyArchives] = useState<WeeklyHistoryArchive[]>([]);
   const [deletedTasks, setDeletedTasks] = useState<DeletedTaskRecord[]>([]);
   const [authSession, setAuthSession] = useState<User | null>(null);
   const [isAuthHandoffInProgress, setIsAuthHandoffInProgress] = useState<boolean>(false);
   const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(false);
   const [confirmState, setConfirmState] = useState<ConfirmDialogOptions | null>(null);
+  const hasRootSnapshotRef = useRef<boolean>(false);
   const hasConsolidatedClonesRef = useRef<boolean>(false);
   const healedSubtaskMilestoneIdsRef = useRef<Set<string>>(new Set());
   const purgedExpiredTrashRef = useRef<Set<string>>(new Set());
@@ -987,9 +981,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Subscribe to Firebase Realtime Database
   useEffect(() => {
+    let isCancelled = false;
+
+    // Fast-path bootstrap (~28 KB total) so roles, users, and milestones hydrate in ~200ms
+    // instead of waiting for the full multi-MB root snapshot (tasks + weeklyArchives + notifications).
+    Promise.all([
+      get(ref(database, `${DB_ROOT_NODE}/roles`)).catch(() => null),
+      get(ref(database, `${DB_ROOT_NODE}/users`)).catch(() => null),
+      get(ref(database, `${DB_ROOT_NODE}/milestones`)).catch(() => null),
+    ]).then(([rolesSnap, usersSnap, milestonesSnap]) => {
+      if (isCancelled || hasRootSnapshotRef.current) return;
+
+      if (rolesSnap && rolesSnap.exists()) {
+        const roleList = Object.values(rolesSnap.val() || {}) as RoleItem[];
+        const activeRoles = roleList.sort((a, b) => (a.order || 0) - (b.order || 0));
+        setRoles(activeRoles);
+        saveLocalRolesCache(activeRoles);
+      }
+
+      if (usersSnap && usersSnap.exists()) {
+        const userList = Object.values(usersSnap.val() || {}) as User[];
+        const formattedUsers = userList.map((u: any) => ({
+          ...u,
+          specializations: Array.isArray(u.specializations)
+            ? u.specializations
+            : u.specialization
+            ? [u.specialization]
+            : [],
+        }));
+        setUsers(formattedUsers);
+        saveLocalUsersCache(formattedUsers);
+      }
+
+      if (milestonesSnap && milestonesSnap.exists()) {
+        const milestoneList = Object.values(milestonesSnap.val() || {}) as Milestone[];
+        const { renumbered } = renumberMilestonesByRole(milestoneList);
+        setMilestones(renumbered);
+        saveLocalMilestonesCache(renumbered);
+      }
+    });
+
     try {
       const rootRef = ref(database, DB_ROOT_NODE);
       const unsubscribe = onValue(rootRef, (snapshot) => {
+        hasRootSnapshotRef.current = true;
         setIsFirebaseConnected(true);
         if (snapshot.exists()) {
           const data = snapshot.val();
@@ -1002,9 +1037,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 ? u.specializations
                 : u.specialization
                 ? [u.specialization]
-                : ['BA'],
+                : [],
             }));
             setUsers(formattedUsers);
+            saveLocalUsersCache(formattedUsers);
           }
           let activeMilestones: Milestone[] = [];
           if (data.milestones) {
@@ -1012,11 +1048,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const { renumbered, changed } = renumberMilestonesByRole(milestoneList);
             activeMilestones = renumbered;
             setMilestones(renumbered);
+            saveLocalMilestonesCache(renumbered);
             if (changed) {
               syncMilestonesToFirebase(renumbered);
             }
           } else {
             setMilestones([]);
+            saveLocalMilestonesCache([]);
           }
 
           let activeRoles: RoleItem[] = [];
@@ -1024,8 +1062,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const roleList = Object.values(data.roles) as RoleItem[];
             activeRoles = roleList.sort((a, b) => (a.order || 0) - (b.order || 0));
             setRoles(activeRoles);
+            saveLocalRolesCache(activeRoles);
           } else {
             setRoles([]);
+            saveLocalRolesCache([]);
           }
 
           let deduplicatedArchives: WeeklyHistoryArchive[] = [];
@@ -1417,10 +1457,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Firebase listener warning:', error);
       });
 
-      return () => unsubscribe();
+      return () => {
+        isCancelled = true;
+        unsubscribe();
+      };
     } catch (e) {
       console.error('Error connecting to Firebase RTDB', e);
     }
+    return () => {
+      isCancelled = true;
+    };
   }, []);
 
   // Auto-sync assigned tickets to Tasks list if not yet present in tasks state
@@ -1522,40 +1568,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // When Admin resets a user's password, disables a user, or updates credentials in Firebase Realtime Database,
   // any active session on any device/browser for that member will immediately be logged out in real time.
   useEffect(() => {
-    if (!isFirebaseConnected || !authSession) return;
+    if (!authSession || users.length === 0) return;
 
     const currentUserInDb = users.find((u) => u.id === authSession.id);
 
-    // 1. Account not found in DB (deleted)
+    // Only enforce account-deletion logout once live Firebase data has arrived
     if (!currentUserInDb) {
-      logout();
+      if (isFirebaseConnected) {
+        logout();
+      }
       return;
     }
 
+    // Wait for real Firebase user record (not localStorage placeholder) before password/logout checks
+    const isCachedPlaceholder = currentUserInDb.password === '__cached__';
+
     // 2. Account disabled by Admin
     if (currentUserInDb.disabled || currentUserInDb.status === 'disabled') {
-      logout();
+      if (!isCachedPlaceholder || isFirebaseConnected) {
+        logout();
+      }
       return;
     }
 
     // 3. Password reset by Admin (firstLoginCompleted set back to false)
-    if (currentUserInDb.firstLoginCompleted === false) {
+    if (!isCachedPlaceholder && currentUserInDb.firstLoginCompleted === false) {
       logout();
       return;
     }
 
     // 4. Password hash changed in DB (password reset or changed on another device)
-    if (currentUserInDb.password && authSession.password && currentUserInDb.password !== authSession.password) {
+    if (
+      !isCachedPlaceholder &&
+      currentUserInDb.password &&
+      authSession.password &&
+      currentUserInDb.password !== authSession.password
+    ) {
       logout();
       return;
     }
 
-    // 5. Account attributes changed (e.g. role, name, specializations) -> synchronize local authSession
+    // 5. Account attributes changed (e.g. role, name, specializations, specializationRoles) -> synchronize local authSession
     if (
-      currentUserInDb.name !== authSession.name ||
-      currentUserInDb.role !== authSession.role ||
-      currentUserInDb.account !== authSession.account ||
-      JSON.stringify(currentUserInDb.specializations || []) !== JSON.stringify(authSession.specializations || [])
+      !isCachedPlaceholder &&
+      (currentUserInDb.name !== authSession.name ||
+        currentUserInDb.role !== authSession.role ||
+        currentUserInDb.account !== authSession.account ||
+        JSON.stringify(currentUserInDb.specializations || []) !== JSON.stringify(authSession.specializations || []) ||
+        JSON.stringify(currentUserInDb.specializationRoles || {}) !== JSON.stringify(authSession.specializationRoles || {}))
     ) {
       setAuthSession(currentUserInDb);
       try {
@@ -1750,15 +1810,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const seedFirebaseMockData = async () => {
     try {
-      const usersObj: Record<string, User> = {};
-      INITIAL_USERS.forEach((u) => { usersObj[u.id] = u; });
-
-      const rolesObj: Record<string, RoleItem> = {};
-      DEFAULT_ROLES.forEach((r) => { rolesObj[r.id] = r; });
-
       await set(ref(database, `${DB_ROOT_NODE}`), {
-        users: usersObj,
-        roles: rolesObj,
+        users: {},
+        roles: {},
       });
     } catch (e) {
       console.error('Failed to seed Firebase data', e);
@@ -1954,12 +2008,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     JSON.parse(JSON.stringify(data, (_, v) => (v === undefined ? null : v)));
 
   const syncUsersToFirebase = async (newUsers: User[]) => {
+    saveLocalUsersCache(newUsers);
     const obj: Record<string, User> = {};
     newUsers.forEach((u) => { obj[u.id] = sanitizeForFirebase(u); });
     await set(ref(database, `${DB_ROOT_NODE}/users`), obj);
   };
 
   const syncMilestonesToFirebase = async (newMs: Milestone[]) => {
+    saveLocalMilestonesCache(newMs);
     const obj: Record<string, Milestone> = {};
     newMs.forEach((m) => { obj[m.id] = sanitizeForFirebase(m); });
     await set(ref(database, `${DB_ROOT_NODE}/milestones`), obj);
@@ -2144,6 +2200,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const syncRolesToFirebase = async (newRoles: RoleItem[]) => {
+    saveLocalRolesCache(newRoles);
     const obj: Record<string, RoleItem> = {};
     newRoles.forEach((r) => { obj[r.id] = sanitizeForFirebase(r); });
     await set(ref(database, `${DB_ROOT_NODE}/roles`), obj);
@@ -4224,36 +4281,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updatedAt: new Date().toISOString(),
     });
 
-    // Helper to normalize role names to standard tokens (prevent substring false positives)
-    const normalizeRoleToken = (role?: string): string => {
-      if (!role) return '';
-      const r = role.toLowerCase().trim();
-      if (r === 'des' || r === 'designer' || r === 'design' || r.includes('thiết kế')) return 'design';
-      if (r === 'fe' || r === 'frontend' || r.includes('front-end') || r.includes('giao diện')) return 'fe';
-      if (r === 'be' || r === 'backend' || r.includes('back-end') || r.includes('máy chủ')) return 'be';
-      if (r === 'ba' || r.includes('business analyst') || r.includes('nghiệp vụ')) return 'ba';
-      if (r === 'devops' || r === 'ops' || r.includes('hạ tầng') || r.includes('cloud')) return 'devops';
-      if (r === 'ai' || r.includes('trí tuệ') || r.includes('machine learning')) return 'ai';
-      if (r === 'po' || r.includes('product owner')) return 'po';
-      if (r === 'qc' || r.includes('qc') || r.includes('tester') || r.includes('kiểm thử')) return 'qc';
-      if (r === 'qa') return 'qa';
-      if (r === 'sa' || r.includes('kiến trúc')) return 'sa';
-      return r;
-    };
-
-    // Determine the exact target role of this task
+    // Determine the exact target role of this task dynamically from Admin-configured roles
     const task = tasks.find((t) => t.id === taskId);
-    let targetRole = normalizeRoleToken(task?.role);
+    let targetRole = resolveTaskDisplayRole(task?.title, task?.role, roles);
     if (!targetRole && task?.milestoneId) {
       const parentMilestone = milestones.find((m) => m.id === task.milestoneId);
       if (parentMilestone?.role && parentMilestone.role !== 'ALL') {
-        targetRole = normalizeRoleToken(parentMilestone.role);
-      }
-    }
-    if (!targetRole && task?.title) {
-      const prefixMatch = task.title.trim().match(/^(FE|BE|BA|DES|Design|Designer|DevOps|OPS|AI|PO|QA|QC|SA)\b/i);
-      if (prefixMatch) {
-        targetRole = normalizeRoleToken(prefixMatch[1]);
+        targetRole = parentMilestone.role;
       }
     }
 
@@ -4262,12 +4296,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (u.role !== 'Leader' && u.role !== 'Advisor') return false;
       if (!targetRole) return false; // If role is undetermined, do NOT broadcast to all leaders
 
-      const specs = [
-        ...(u.specializations || []),
+      const specs: string[] = [
+        ...(Array.isArray(u.specializations) ? u.specializations : []),
         ...(u.specialization ? [u.specialization] : []),
-      ].map((s: string) => normalizeRoleToken(s)).filter(Boolean);
+      ].filter(Boolean);
 
-      return specs.includes(targetRole);
+      return specs.some((s) => isRoleMatched(s, targetRole, roles));
     };
 
     const targetUsers = users.filter((u) => {

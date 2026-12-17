@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { useSyncModalUrl, getTaskRouteIdentifier, findTaskByRouteIdentifier } from '../lib/sahoUrl';
-import { Task, Specialization, TaskStatus, TaskActivityLog, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, isSpecializationMatchingRole, getEffectiveTaskStatus } from '../types/task';
+import { Task, Specialization, TaskStatus, TaskActivityLog, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, isRoleMatched, getEffectiveTaskStatus } from '../types/task';
 import { X, Save, Plus, Edit2, ShieldAlert, MessageSquare, FileText, CheckSquare, Image as ImageIcon, Loader2, AlertTriangle, Sparkles, Calendar, Users, UserPlus, Trash2, CornerDownRight, GitFork, Layers, ChevronDown, ChevronRight, ChevronUp, Check, Copy, Link2, User, Flag, FolderOpen, FolderPlus, History, Activity, Clock, UserCheck, CheckCircle2 } from 'lucide-react';
 import { Modal } from './common/Modal';
 import { sahoToast } from './common/SahoToast';
@@ -112,36 +112,31 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   const allRoleCodes = roles.map((r) => r.code);
 
-  // Helper to match a role string against roles list
+  // Match a specialization string strictly against Admin-configured dynamic roles (no fuzzy substring hacks)
   const matchRoleCode = (spec: string): string => {
-    const direct = roles.find((r) => r.code.toLowerCase() === spec.toLowerCase());
-    if (direct) return direct.code;
-    const fuzzy = roles.find(
-      (r) => r.code.toLowerCase().includes(spec.toLowerCase()) || spec.toLowerCase().includes(r.code.toLowerCase())
-    );
-    if (fuzzy) return fuzzy.code;
-    return spec;
+    const clean = (spec || '').trim();
+    if (!clean) return '';
+    const matched = roles.find((r) => isRoleMatched(r.code, clean, roles) || isRoleMatched(r.name, clean, roles));
+    return matched?.code || clean;
   };
 
-  // Compute allowed roles for the current user: Admin/PM can define any role, Leader only within specializations
+  // Compute allowed roles for the current user: Admin/PM can define any role, Leader/Advisor/Member strictly within their specializations
   const allowedRoles: Specialization[] =
     isUserAdminOrPM(currentUser)
       ? allRoleCodes
       : currentUser?.specializations && currentUser.specializations.length > 0
-      ? Array.from(new Set(currentUser.specializations.map(matchRoleCode)))
-      : [allRoleCodes[0] || 'BA'];
+      ? Array.from(new Set(currentUser.specializations.map(matchRoleCode).filter(Boolean)))
+      : allRoleCodes[0]
+      ? [allRoleCodes[0]]
+      : [];
 
-  // Match target role against allowedRoles (direct, case-insensitive, fuzzy)
+  // Match target role strictly against allowedRoles using dynamic roles table
   const matchRoleInAllowed = (target?: string): Specialization | undefined => {
     if (!target) return undefined;
     const direct = allowedRoles.find((r) => r === target);
     if (direct) return direct;
-    const ci = allowedRoles.find((r) => r.toLowerCase() === target.toLowerCase());
-    if (ci) return ci;
-    const fuzzy = allowedRoles.find(
-      (r) => r.toLowerCase().includes(target.toLowerCase()) || target.toLowerCase().includes(r.toLowerCase())
-    );
-    if (fuzzy) return fuzzy;
+    const matched = allowedRoles.find((r) => isRoleMatched(r, target, roles));
+    if (matched) return matched;
     return undefined;
   };
 
@@ -152,7 +147,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       const match = matchRoleInAllowed(spec);
       if (match) return match;
     }
-    return allowedRoles[0] || 'BA';
+    return allowedRoles[0] || '';
   };
 
   const defaultRole: Specialization =
@@ -283,7 +278,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         if (!t.isParentTask && !parentIdSet.has(t.id)) return false;
 
         // Only suggest Main tasks matching current task's role
-        if (role && !isSpecializationMatchingRole(t.role, role)) return false;
+        if (role && !isRoleMatched(t.role, role, roles)) return false;
 
         return true;
       })
@@ -926,6 +921,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     setIsHistoryOpen(false);
   }, [isOpen, task?.id, initialSubtaskParent?.id]);
 
+  // Keep selected role in sync if dynamic roles or user specializations finish hydrating after modal opens
+  useEffect(() => {
+    if (!isOpen || task || initialSubtaskParent) return;
+    if (!defaultRole) return;
+    if (!role || (allowedRoles.length > 0 && !allowedRoles.some((r) => isRoleMatched(r, role, roles)))) {
+      setRole(defaultRole);
+    }
+  }, [isOpen, task, initialSubtaskParent, defaultRole, role, allowedRoles, roles]);
+
   const todayStr = getTodayDateOnlyString(simulatedTime);
   const userRoleInTaskSpec = getUserRoleInSpec(currentUser, role);
   const isMember = isUserAdminOrPM(currentUser) ? false : userRoleInTaskSpec === 'Member';
@@ -947,12 +951,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     // Always include requester or current assignee or defaultAssignee
     if (isCurrentAssignee || isRequester || isDefault) return true;
 
-    return u.specializations && u.specializations.includes(role);
+    return Boolean(
+      role &&
+        u.specializations &&
+        u.specializations.some((spec) => isRoleMatched(spec, role, roles))
+    );
   });
 
   // Candidate supporters: all active users excluding current assignee, prioritizing members in the same role first
   const eligibleSupporters = useMemo(() => {
-    const targetRoleLower = (role || '').trim().toLowerCase();
     return users
       .filter((u) => {
         const isLocked = u.disabled || u.status === 'disabled';
@@ -961,11 +968,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         return true;
       })
       .sort((a, b) => {
-        const aSameRole = (a.specializations || []).some(
-          (s) => s.trim().toLowerCase() === targetRoleLower
+        const aSameRole = Boolean(
+          role && (a.specializations || []).some((s) => isRoleMatched(s, role, roles))
         );
-        const bSameRole = (b.specializations || []).some(
-          (s) => s.trim().toLowerCase() === targetRoleLower
+        const bSameRole = Boolean(
+          role && (b.specializations || []).some((s) => isRoleMatched(s, role, roles))
         );
         if (aSameRole !== bSameRole) return aSameRole ? -1 : 1;
         const aIsAdmin = a.account.toLowerCase() === 'admin';
@@ -973,7 +980,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         if (aIsAdmin !== bIsAdmin) return aIsAdmin ? 1 : -1;
         return (a.account || '').localeCompare(b.account || '');
       });
-  }, [users, assigneeAccount, role]);
+  }, [users, assigneeAccount, role, roles]);
 
   const generateWeekOptions = (currentWeek: number) => {
     const opts = [];
@@ -1175,7 +1182,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       const sameTitle =
         existingKey === candidateKey ||
         existingPrefixedKey === candidateKey ||
-        (existingKey === rawKey && isSpecializationMatchingRole(existing.role, role));
+        (existingKey === rawKey && isRoleMatched(existing.role, role, roles));
 
       return sameTitle;
     });

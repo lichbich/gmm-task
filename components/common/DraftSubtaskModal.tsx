@@ -3,7 +3,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   Specialization,
-  isSpecializationMatchingRole,
+  isRoleMatched,
 } from '../../types/task';
 import { useApp } from '../../context/AppContext';
 import { Modal } from './Modal';
@@ -128,12 +128,11 @@ export const DraftSubtaskModal: React.FC<DraftSubtaskModalProps> = ({
         assigneeAccount && u.account.toLowerCase() === assigneeAccount.toLowerCase();
       if (isLocked && !isCurrent) return false;
       if (isCurrent) return true;
-      return (u.specializations || []).some((s) => isSpecializationMatchingRole(s, role));
+      return (u.specializations || []).some((s) => isRoleMatched(s, role, roles));
     });
-  }, [users, role, assigneeAccount]);
+  }, [users, role, assigneeAccount, roles]);
 
   const eligibleSupporters = useMemo(() => {
-    const targetRoleLower = (role || '').trim().toLowerCase();
     return users
       .filter((u) => {
         const isLocked = u.disabled || u.status === 'disabled';
@@ -144,19 +143,15 @@ export const DraftSubtaskModal: React.FC<DraftSubtaskModalProps> = ({
         return true;
       })
       .sort((a, b) => {
-        const aSameRole = (a.specializations || []).some(
-          (s) => s.trim().toLowerCase() === targetRoleLower
-        );
-        const bSameRole = (b.specializations || []).some(
-          (s) => s.trim().toLowerCase() === targetRoleLower
-        );
+        const aSameRole = (a.specializations || []).some((s) => isRoleMatched(s, role, roles));
+        const bSameRole = (b.specializations || []).some((s) => isRoleMatched(s, role, roles));
         if (aSameRole !== bSameRole) return aSameRole ? -1 : 1;
         const aIsAdmin = a.account.toLowerCase() === 'admin';
         const bIsAdmin = b.account.toLowerCase() === 'admin';
         if (aIsAdmin !== bIsAdmin) return aIsAdmin ? 1 : -1;
         return (a.account || '').localeCompare(b.account || '');
       });
-  }, [users, assigneeAccount, role]);
+  }, [users, assigneeAccount, role, roles]);
 
   const generateWeekOptions = (currentWeek: number) => {
     const opts = [];

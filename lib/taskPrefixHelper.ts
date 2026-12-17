@@ -1,47 +1,9 @@
-import { RoleItem, normalizeRoleToken } from '../types/task';
+import { RoleItem } from '../types/task';
 
 /**
  * Task Title Role Prefix Helper for Saho Task System.
- * Standardizes prefixes for all teams (Design, BA, FE, BE, DevOps, AI, PO, SA, QC, QA, BOP, OPS, etc.).
- *
- * Example prefixes:
- * - Designer / Design -> "Design | " or "DES | "
- * - BA -> "BA | "
- * - FE / Frontend -> "FE | "
- * - BE / Backend -> "BE | "
- * - DevOps -> "DevOps | " or "OPS | "
- * - AI -> "AI | "
- * - PO -> "PO | "
- * - SA -> "SA | "
- * - QC / Tester -> "QC | "
- * - QA -> "QA | "
+ * 100% driven by dynamic Admin-configured roles from Firebase (no hardcoded role maps).
  */
-
-const ROLE_PREFIX_MAP: Record<string, string> = {
-  designer: 'Design | ',
-  design: 'Design | ',
-  des: 'DES | ',
-  fe: 'FE | ',
-  frontend: 'FE | ',
-  be: 'BE | ',
-  backend: 'BE | ',
-  devops: 'DevOps | ',
-  ops: 'OPS | ',
-  infra: 'DevOps | ',
-  ba: 'BA | ',
-  'business analyst': 'BA | ',
-  ai: 'AI | ',
-  po: 'PO | ',
-  'product owner': 'PO | ',
-  sa: 'SA | ',
-  'solution architect': 'SA | ',
-  qc: 'QC | ',
-  qa: 'QA | ',
-  tester: 'QC | ',
-  pm: 'PM | ',
-  bop: 'BOP | ',
-  'back office': 'BOP | ',
-};
 
 /**
  * Escape a string for use in a RegExp
@@ -51,127 +13,55 @@ function escapeRegExp(str: string): string {
 }
 
 /**
- * Check if a token string represents a recognized role in the system
+ * Strictly resolve a role string against Admin-configured dynamic roles.
+ */
+function findDynamicRole(token: string, roles?: RoleItem[]): RoleItem | undefined {
+  if (!token || !roles || roles.length === 0) return undefined;
+  const trimmed = token.trim();
+  const tUpper = trimmed.toUpperCase();
+  const tLower = trimmed.toLowerCase();
+
+  const byCode = roles.find((r) => r.code?.trim().toUpperCase() === tUpper);
+  if (byCode) return byCode;
+
+  const byNameOrId = roles.find(
+    (r) =>
+      r.name?.trim().toLowerCase() === tLower ||
+      r.id?.trim().toLowerCase() === tLower
+  );
+  if (byNameOrId) return byNameOrId;
+
+  const byNameSegment = roles.find((r) => {
+    if (!r.name) return false;
+    const segments = r.name
+      .split(/[\/(),-]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    return segments.includes(tLower);
+  });
+  return byNameSegment;
+}
+
+/**
+ * Check if a token string represents a recognized Admin-configured role in the system
  */
 export function isRecognizedRoleToken(token: string, roles?: RoleItem[]): boolean {
   if (!token) return false;
-  const trimmed = token.trim();
-  const tLower = trimmed.toLowerCase();
-  const tUpper = trimmed.toUpperCase();
-
-  // 1. Dynamic roles check
-  if (roles && roles.length > 0) {
-    const found = roles.some(
-      (r) =>
-        r.code?.trim().toUpperCase() === tUpper ||
-        r.name?.trim().toLowerCase() === tLower ||
-        normalizeRoleToken(r.code) === normalizeRoleToken(trimmed) ||
-        normalizeRoleToken(r.name) === normalizeRoleToken(trimmed)
-    );
-    if (found) return true;
-  }
-
-  // 2. Static maps check
-  if (ROLE_PREFIX_MAP[tLower]) return true;
-
-  const norm = normalizeRoleToken(trimmed);
-  if (
-    norm &&
-    [
-      'design',
-      'fe',
-      'be',
-      'ba',
-      'qa',
-      'qc',
-      'devops',
-      'ai',
-      'po',
-      'pm',
-      'sa',
-      'bop',
-      'ops',
-      'back office',
-    ].includes(norm)
-  ) {
-    return true;
-  }
-
-  return false;
+  return Boolean(findDynamicRole(token, roles));
 }
 
 /**
  * Get the standard role prefix string for a role or specialization.
- * Always prioritizes dynamic role codes defined in Admin Role Management.
- * E.g., 'QC' -> 'QC | ', 'BA' -> 'BA | ', 'FE' -> 'FE | '
+ * Strictly uses Admin-configured role codes from Firebase; falls back to the raw role string.
  */
 export function getRoleTaskPrefix(role?: string, roles?: RoleItem[]): string {
   if (!role) return '';
   const trimmed = role.trim();
+  if (!trimmed) return '';
 
-  // 1. Match against dynamic roles from database
-  if (roles && roles.length > 0) {
-    // 1a. Direct code match (case-insensitive)
-    const byCode = roles.find((r) => r.code?.trim().toUpperCase() === trimmed.toUpperCase());
-    if (byCode && byCode.code) {
-      return `${byCode.code.trim()} | `;
-    }
-    // 1b. Direct full name match (case-insensitive)
-    const byName = roles.find((r) => r.name?.trim().toLowerCase() === trimmed.toLowerCase());
-    if (byName && byName.code) {
-      return `${byName.code.trim()} | `;
-    }
-    // 1c. Token match on code or name
-    const token = normalizeRoleToken(trimmed);
-    const byToken = roles.find(
-      (r) => normalizeRoleToken(r.code) === token || normalizeRoleToken(r.name) === token
-    );
-    if (byToken && byToken.code) {
-      return `${byToken.code.trim()} | `;
-    }
-    // 1d. Fuzzy contains match
-    const fuzzy = roles.find((r) => {
-      const c = r.code?.trim().toLowerCase();
-      const n = r.name?.trim().toLowerCase();
-      const t = trimmed.toLowerCase();
-      return (
-        (c && (c === t || t.includes(c) || c.includes(t))) ||
-        (n && (n === t || t.includes(n) || n.includes(t)))
-      );
-    });
-    if (fuzzy && fuzzy.code) {
-      return `${fuzzy.code.trim()} | `;
-    }
-  }
-
-  // 2. Static lookup
-  const lower = trimmed.toLowerCase();
-  if (ROLE_PREFIX_MAP[lower]) {
-    return ROLE_PREFIX_MAP[lower];
-  }
-
-  const token = normalizeRoleToken(trimmed);
-  if (ROLE_PREFIX_MAP[token]) {
-    return ROLE_PREFIX_MAP[token];
-  }
-
-  // 3. Fallback for uppercase acronyms or raw role code
-  const r = trimmed.toUpperCase();
-  if (
-    r === 'FE' ||
-    r === 'BE' ||
-    r === 'BA' ||
-    r === 'QA' ||
-    r === 'QC' ||
-    r === 'PO' ||
-    r === 'PM' ||
-    r === 'SA' ||
-    r === 'AI' ||
-    r === 'OPS' ||
-    r === 'BOP' ||
-    r === 'DES'
-  ) {
-    return `${r} | `;
+  const matched = findDynamicRole(trimmed, roles);
+  if (matched?.code) {
+    return `${matched.code.trim()} | `;
   }
 
   return `${trimmed} | `;
@@ -295,28 +185,9 @@ export function resolveTaskDisplayRole(
 ): string {
   const mapTokenToCanonicalRole = (token: string): string => {
     const trimmed = token.trim();
-    const tUpper = trimmed.toUpperCase();
-    const tLower = trimmed.toLowerCase();
-    const tNorm = normalizeRoleToken(trimmed);
-
-    if (roles && roles.length > 0) {
-      const exactCode = roles.find((r) => r.code?.trim().toUpperCase() === tUpper);
-      if (exactCode?.code) return exactCode.code.trim();
-
-      const byName = roles.find((r) => r.name?.trim().toLowerCase() === tLower);
-      if (byName?.code) return byName.code.trim();
-
-      if (tNorm) {
-        const byNorm = roles.find(
-          (r) =>
-            normalizeRoleToken(r.code) === tNorm ||
-            normalizeRoleToken(r.name) === tNorm
-        );
-        if (byNorm?.code) return byNorm.code.trim();
-      }
-    }
-
-    return tUpper || trimmed;
+    const matched = findDynamicRole(trimmed, roles);
+    if (matched?.code) return matched.code.trim();
+    return trimmed;
   };
 
   const trimmedTitle = (title || '').trim();

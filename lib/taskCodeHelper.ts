@@ -1,102 +1,60 @@
-import { Task, Milestone, Specialization, TaskActivityLog, normalizeRoleToken, RoleItem } from '../types/task';
+import { Task, Milestone, Specialization, TaskActivityLog, RoleItem } from '../types/task';
 
 /**
- * Standard prefix mapping for Roles / Domains
+ * Match a role string strictly against Admin-managed dynamic roles from Firebase
+ * (exact code, name, id, or slash-separated segment of name such as "QC / Tester").
  */
-export const ROLE_CODE_MAP: Record<string, string> = {
-  design: 'DES',
-  fe: 'FE',
-  be: 'BE',
-  ba: 'BA',
-  qa: 'QA',
-  qc: 'QC',
-  devops: 'OPS',
-  ops: 'OPS',
-  ai: 'AI',
-  mobile: 'MOB',
-  po: 'PO',
-  pm: 'PM',
-  sa: 'SA',
-  bop: 'BOP',
-  'back office': 'BOP',
-};
+function findMatchingDynamicRole(roleStr: string, roles?: RoleItem[]): RoleItem | undefined {
+  if (!roleStr || !roles || roles.length === 0) return undefined;
+  const trimmed = roleStr.trim();
+  const upper = trimmed.toUpperCase();
+  const lower = trimmed.toLowerCase();
+
+  // 1a. Exact code match (case-insensitive)
+  const byCode = roles.find((r) => r.code?.trim().toUpperCase() === upper);
+  if (byCode) return byCode;
+
+  // 1b. Exact full name or id match (case-insensitive)
+  const byNameOrId = roles.find(
+    (r) =>
+      r.name?.trim().toLowerCase() === lower ||
+      r.id?.trim().toLowerCase() === lower
+  );
+  if (byNameOrId) return byNameOrId;
+
+  // 1c. Exact match on a slash/parenthesis segment of Admin-defined role name (e.g. "Tester" in "QC / Tester")
+  const byNameSegment = roles.find((r) => {
+    if (!r.name) return false;
+    const segments = r.name
+      .split(/[\/(),-]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    return segments.includes(lower);
+  });
+  if (byNameSegment) return byNameSegment;
+
+  return undefined;
+}
 
 /**
  * Convert role / specialization string to standardized Role Prefix.
- * Dynamic: Always checks user-configured roles list (r.code) first.
+ * 100% dynamic: resolves strictly against Admin-configured roles from Firebase,
+ * never hardcoding or cross-mapping one role into another.
  */
 export function getRolePrefix(role?: Specialization | string, roles?: RoleItem[]): string {
   if (!role) return 'ALL';
   const trimmed = role.trim();
+  if (!trimmed) return 'ALL';
 
-  // 1. Dynamic roles check (Single Source of Truth from Database / Admin Management)
-  if (roles && roles.length > 0) {
-    // 1a. Direct match by role code (case-insensitive) e.g. "QC" === "QC"
-    const byCode = roles.find((r) => r.code?.trim().toUpperCase() === trimmed.toUpperCase());
-    if (byCode && byCode.code) {
-      return byCode.code.trim().toUpperCase();
-    }
-    // 1b. Direct match by full name (case-insensitive) e.g. "QC / Tester" -> "QC"
-    const byName = roles.find((r) => r.name?.trim().toLowerCase() === trimmed.toLowerCase());
-    if (byName && byName.code) {
-      return byName.code.trim().toUpperCase();
-    }
-    // 1c. Token match on code or name using normalizeRoleToken
-    const token = normalizeRoleToken(trimmed);
-    const byToken = roles.find(
-      (r) => normalizeRoleToken(r.code) === token || normalizeRoleToken(r.name) === token
-    );
-    if (byToken && byToken.code) {
-      return byToken.code.trim().toUpperCase();
-    }
-    // 1d. Fuzzy substring match (contains)
-    const fuzzy = roles.find((r) => {
-      const c = r.code?.trim().toLowerCase();
-      const n = r.name?.trim().toLowerCase();
-      const t = trimmed.toLowerCase();
-      return (
-        (c && (c === t || t.includes(c) || c.includes(t))) ||
-        (n && (n === t || t.includes(n) || n.includes(t)))
-      );
-    });
-    if (fuzzy && fuzzy.code) {
-      return fuzzy.code.trim().toUpperCase();
-    }
+  const matched = findMatchingDynamicRole(trimmed, roles);
+  if (matched?.code) {
+    return matched.code.trim().toUpperCase();
   }
 
-  // 2. Static canonical map fallback
-  const token = normalizeRoleToken(trimmed);
-  if (ROLE_CODE_MAP[token]) {
-    return ROLE_CODE_MAP[token];
-  }
-
-  // 3. Fallbacks for direct match or known abbreviations
-  const r = trimmed.toUpperCase();
-  if (
-    r === 'FE' ||
-    r === 'BE' ||
-    r === 'BA' ||
-    r === 'QA' ||
-    r === 'QC' ||
-    r === 'PO' ||
-    r === 'PM' ||
-    r === 'SA' ||
-    r === 'AI' ||
-    r === 'OPS' ||
-    r === 'BOP'
-  ) {
-    return r;
-  }
-  if (r.startsWith('DES') || r.includes('DESIGN')) return 'DES';
-  if (r.startsWith('DEV') || r.includes('OPS')) return 'OPS';
-  if (r.startsWith('MOB') || r.includes('APP')) return 'MOB';
-  if (r === 'QC' || r.includes('QC') || r.startsWith('TEST')) return 'QC';
-  if (r === 'QA') return 'QA';
-
-  // 4. Extract alphanumeric letters (2-5 chars) for custom roles
-  const clean = r.replace(/[^A-Z0-9]/g, '');
-  if (clean.length >= 2) return clean.substring(0, 5);
-  return 'ALL';
+  // Clean fallback directly from the role string itself (no hardcoded role dictionary)
+  const clean = trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (clean.length >= 2) return clean.substring(0, 6);
+  return trimmed.toUpperCase() || 'ALL';
 }
 
 /**
