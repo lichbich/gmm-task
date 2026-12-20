@@ -23,6 +23,11 @@ import {
 } from '../lib/firebase';
 import { useApp } from './AppContext';
 import {
+  extractSpeechWavChunksFromFile,
+  formatMmSs,
+  type ExtractedAudioChunk,
+} from '../lib/meetingAudioProcessor';
+import {
   MeetingRoomRecord,
   MeetingRoomKind,
   MeetingParticipant,
@@ -120,6 +125,9 @@ interface MeetingContextValue {
   isAiAudioCapturing: boolean;
   hasCapturedAiAudio: boolean;
   isGeneratingSummary: boolean;
+  aiSummaryStatusText: string;
+  aiSummaryError: string | null;
+  clearAiSummaryError: () => void;
 
   // Room & call actions
   createRoom: (input: CreateRoomInput) => Promise<MeetingRoomRecord | null>;
@@ -142,6 +150,10 @@ interface MeetingContextValue {
   stopLocalRecording: () => void;
   toggleAiAudioCapture: () => void;
   generateAiSummary: () => Promise<MeetingSummaryRecord | null>;
+  generateAiSummaryFromFile: (
+    file: File,
+    options?: { roomId?: string; roomTitle?: string; roleCode?: string }
+  ) => Promise<MeetingSummaryRecord | null>;
   deleteSummary: (summaryId: string) => Promise<void>;
 }
 
@@ -222,6 +234,72 @@ async function fetchIceServers(): Promise<RTCIceServer[]> {
   return [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
 }
 
+const GEMINI_INLINE_MAX_BYTES = 2_400_000; // <= 2.4MB raw -> <= 3.2MB base64 (strictly < 4.5MB Vercel limit)
+
+function isTextMeetingFile(file: File): boolean {
+  const lower = (file.name || '').toLowerCase();
+  const type = (file.type || '').toLowerCase();
+  return (
+    type.startsWith('text/') ||
+    lower.endsWith('.txt') ||
+    lower.endsWith('.md') ||
+    lower.endsWith('.vtt') ||
+    lower.endsWith('.srt')
+  );
+}
+
+function isPureSmallAudioFile(file: File): boolean {
+  if (file.size > GEMINI_INLINE_MAX_BYTES) return false;
+  const type = (file.type || '').split(';')[0].trim().toLowerCase();
+  const lower = (file.name || '').toLowerCase();
+  return (
+    type.startsWith('audio/') ||
+    lower.endsWith('.mp3') ||
+    lower.endsWith('.wav') ||
+    lower.endsWith('.m4a') ||
+    lower.endsWith('.ogg') ||
+    lower.endsWith('.opus')
+  );
+}
+
+async function transcribeAudioChunksOnServer(
+  chunks: ExtractedAudioChunk[],
+  participants: string[],
+  knownMembers: string[],
+  speakerTimeline: string[],
+  onStatus?: (text: string) => void
+): Promise<string[]> {
+  const transcripts: string[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const ch = chunks[i];
+    const rangeLabel = `${formatMmSs(ch.startSec)} – ${formatMmSs(ch.endSec)}`;
+    onStatus?.(`AI đang nghe đoạn ${i + 1}/${chunks.length} (${rangeLabel})...`);
+    const base64 = await blobToBase64(ch.blob);
+    const res = await fetch('/api/meetings/summarize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'transcribe-chunk',
+        audioBase64: base64,
+        audioMimeType: ch.mimeType || 'audio/wav',
+        chunkRangeLabel: rangeLabel,
+        participants,
+        knownMembers,
+        speakerTimeline,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || `Lỗi khi AI phân tích đoạn ${i + 1}/${chunks.length}.`);
+    }
+    const text = String(data?.transcript || '').trim();
+    if (text) {
+      transcripts.push(`[${rangeLabel}]\n${text}`);
+    }
+  }
+  return transcripts;
+}
+
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -275,6 +353,124 @@ function getRnnoiseWasmBinary(): Promise<ArrayBuffer> {
 
 let cachedQuackAudio: HTMLAudioElement | null = null;
 let lastQuackPlayedAt = 0;
+let lastJoinSoundAt = 0;
+let lastLeaveSoundAt = 0;
+let sharedUiSoundCtx: AudioContext | null = null;
+
+function getUiSoundContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    if (!sharedUiSoundCtx || sharedUiSoundCtx.state === 'closed') {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return null;
+      sharedUiSoundCtx = new AudioCtx();
+    }
+    if (sharedUiSoundCtx.state === 'suspended') {
+      sharedUiSoundCtx.resume().catch(() => {});
+    }
+    return sharedUiSoundCtx;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Discord-inspired warm 2-note ascending pop-chime when you or a teammate joins a meeting room.
+ */
+function playMeetingJoinSound() {
+  if (typeof window === 'undefined') return;
+  const nowMs = Date.now();
+  if (nowMs - lastJoinSoundAt < 350) return;
+  lastJoinSoundAt = nowMs;
+
+  const ctx = getUiSoundContext();
+  if (!ctx) return;
+
+  try {
+    const t0 = ctx.currentTime + 0.01;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(2400, t0);
+    lp.connect(ctx.destination);
+
+    const schedulePop = (start: number, fStart: number, fEnd: number, dur: number, peak: number) => {
+      const osc = ctx.createOscillator();
+      const harm = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const harmGain = ctx.createGain();
+
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(fStart, start);
+      osc.frequency.exponentialRampToValueAtTime(fEnd, start + 0.048);
+
+      harm.type = 'triangle';
+      harm.frequency.setValueAtTime(fStart * 2, start);
+      harm.frequency.exponentialRampToValueAtTime(fEnd * 2, start + 0.048);
+
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(peak, start + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+
+      harmGain.gain.setValueAtTime(0.18, start);
+
+      osc.connect(gain);
+      harm.connect(harmGain);
+      harmGain.connect(gain);
+      gain.connect(lp);
+
+      osc.start(start);
+      harm.start(start);
+      osc.stop(start + dur + 0.02);
+      harm.stop(start + dur + 0.02);
+    };
+
+    // Crisp ascending "ba-dum!" (G4->B4 then D5->G5)
+    schedulePop(t0, 392, 493.88, 0.13, 0.22);
+    schedulePop(t0 + 0.082, 587.33, 783.99, 0.2, 0.25);
+  } catch {}
+}
+
+/**
+ * Matching subtle descending pop-chime when someone leaves the meeting room.
+ */
+function playMeetingLeaveSound() {
+  if (typeof window === 'undefined') return;
+  const nowMs = Date.now();
+  if (nowMs - lastLeaveSoundAt < 350) return;
+  lastLeaveSoundAt = nowMs;
+
+  const ctx = getUiSoundContext();
+  if (!ctx) return;
+
+  try {
+    const t0 = ctx.currentTime + 0.01;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(2000, t0);
+    lp.connect(ctx.destination);
+
+    const schedulePop = (start: number, fStart: number, fEnd: number, dur: number, peak: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(fStart, start);
+      osc.frequency.exponentialRampToValueAtTime(fEnd, start + 0.055);
+
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(peak, start + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+
+      osc.connect(gain);
+      gain.connect(lp);
+      osc.start(start);
+      osc.stop(start + dur + 0.02);
+    };
+
+    // Soft descending "dum-ba" (E5->C5 then B4->G4)
+    schedulePop(t0, 659.25, 523.25, 0.12, 0.16);
+    schedulePop(t0 + 0.085, 493.88, 392, 0.18, 0.14);
+  } catch {}
+}
 
 /**
  * Plays a single crisp, real duck quack ("Quạc!") from `/sounds/quack.mp3`
@@ -323,7 +519,7 @@ function sanitizeSdpExtmaps(sdp: string, idToUriMap: Map<number, string>): strin
 }
 
 export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { currentUser, roles, hasPermission } = useApp();
+  const { currentUser, roles, users, hasPermission } = useApp();
   const canUseMeetings = hasPermission('meeting_access', currentUser);
 
   const [dbRoomsMap, setDbRoomsMap] = useState<Record<string, MeetingRoomRecord>>({});
@@ -413,6 +609,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const locallyMutedPeersRef = useRef<Record<string, boolean>>({});
   const prevHandRaisedPeersRef = useRef<Set<string>>(new Set());
   const handRaiseInitializedForRoomRef = useRef<string | null>(null);
+  const prevParticipantAccountsRef = useRef<Set<string>>(new Set());
+  const presenceSoundInitializedForRoomRef = useRef<string | null>(null);
   const lastHandledMuteCmdRef = useRef<number>(0);
 
   // Recording & AI Note state
@@ -421,6 +619,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [isAiAudioCapturing, setIsAiAudioCapturing] = useState<boolean>(false);
   const [hasCapturedAiAudio, setHasCapturedAiAudio] = useState<boolean>(false);
   const [isGeneratingSummary, setIsGeneratingSummary] = useState<boolean>(false);
+  const [aiSummaryStatusText, setAiSummaryStatusText] = useState<string>('');
+  const [aiSummaryError, setAiSummaryError] = useState<string | null>(null);
+  const clearAiSummaryError = useCallback(() => setAiSummaryError(null), []);
 
   // Refs for WebRTC / Cloudflare SFU lifecycle
   // Separate Publish PC (client-offer only) & Subscribe PC (server-offer only)
@@ -518,6 +719,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const aiAudioRecorderRef = useRef<MediaRecorder | null>(null);
   const aiAudioChunksRef = useRef<Blob[]>([]);
+  const aiCaptureStartedAtRef = useRef<number>(0);
+  const aiSpeakerTimelineRef = useRef<Array<{ speaker: string; startSec: number; endSec: number }>>([]);
+  const activeParticipantsByPeerRef = useRef<Record<string, MeetingParticipant>>({});
   const notesDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const audioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
 
@@ -695,6 +899,16 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     () => (activeRoomId ? rooms.find((r) => r.id === activeRoomId) || dbRoomsMap[activeRoomId] || null : null),
     [activeRoomId, rooms, dbRoomsMap]
   );
+
+  useEffect(() => {
+    activeParticipantsByPeerRef.current = activeRoom?.participants || {};
+  }, [activeRoom?.participants]);
+
+  const knownProjectMembersList = useMemo(() => {
+    return (users || [])
+      .filter((u) => !u.disabled && u.status !== 'disabled' && u.account)
+      .map((u) => `${u.name || u.account} (@${u.account})`);
+  }, [users]);
 
   const totalActiveParticipants = useMemo(() => {
     return rooms.reduce((sum, r) => sum + Object.keys(r.participants || {}).length, 0);
@@ -1430,6 +1644,56 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     prevHandRaisedPeersRef.current = currentlyRaised;
   }, [activeRoom, myPeerId, isSpeakerMuted]);
+
+  // Play Discord-inspired join/leave sound effects when other teammates enter or leave your active room
+  useEffect(() => {
+    if (!activeRoom || !myPeerId) {
+      prevParticipantAccountsRef.current = new Set();
+      presenceSoundInitializedForRoomRef.current = null;
+      return;
+    }
+
+    const myAccLower = (currentUser?.account || '').trim().toLowerCase();
+    const currentAccounts = new Set<string>();
+    Object.values(activeRoom.participants || {}).forEach((p) => {
+      if (!p?.account) return;
+      const acc = p.account.trim().toLowerCase();
+      if (acc && acc !== myAccLower) {
+        currentAccounts.add(acc);
+      }
+    });
+
+    // Skip on initial snapshot for this room (self-join sound already plays in joinRoom)
+    if (presenceSoundInitializedForRoomRef.current !== activeRoom.id) {
+      presenceSoundInitializedForRoomRef.current = activeRoom.id;
+      prevParticipantAccountsRef.current = currentAccounts;
+      return;
+    }
+
+    let someoneJoined = false;
+    let someoneLeft = false;
+
+    currentAccounts.forEach((acc) => {
+      if (!prevParticipantAccountsRef.current.has(acc)) {
+        someoneJoined = true;
+      }
+    });
+    prevParticipantAccountsRef.current.forEach((acc) => {
+      if (!currentAccounts.has(acc)) {
+        someoneLeft = true;
+      }
+    });
+
+    if (!isSpeakerMuted) {
+      if (someoneJoined) {
+        playMeetingJoinSound();
+      } else if (someoneLeft) {
+        playMeetingLeaveSound();
+      }
+    }
+
+    prevParticipantAccountsRef.current = currentAccounts;
+  }, [activeRoom, myPeerId, currentUser?.account, isSpeakerMuted]);
 
   // Listen for remote Host Mute command directed at self
   useEffect(() => {
@@ -2563,8 +2827,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setHasCapturedAiAudio(false);
     setPeerVolumes({});
     setLocallyMutedPeers({});
+    if (rId && !isSpeakerMuted) {
+      playMeetingLeaveSound();
+    }
     prevHandRaisedPeersRef.current = new Set();
     handRaiseInitializedForRoomRef.current = null;
+    prevParticipantAccountsRef.current = new Set();
+    presenceSoundInitializedForRoomRef.current = null;
     lastHandledMuteCmdRef.current = 0;
   }, [stopLocalRecording, stopAiAudioCapture, unregisterAudioStreamForPeer]);
 
@@ -2859,6 +3128,48 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setCallStartedAt(Date.now());
         setConnectionState('connected');
         isJoiningRef.current = false;
+        if (!isSpeakerMuted) {
+          playMeetingJoinSound();
+        }
+
+        // Auto-start lightweight 24kbps Opus audio capture for AI Meeting Notes so the full spoken
+        // conversation is captured automatically (user can still pause/stop anytime in Ghi chú tab).
+        try {
+          const mixer = ensureAudioMixer();
+          if (
+            mixer?.dest?.stream &&
+            mixer.dest.stream.getAudioTracks().length > 0 &&
+            typeof MediaRecorder !== 'undefined' &&
+            !aiAudioRecorderRef.current
+          ) {
+            const aiMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+              ? 'audio/webm;codecs=opus'
+              : 'audio/webm';
+            aiAudioChunksRef.current = [];
+            aiCaptureStartedAtRef.current = Date.now();
+            aiSpeakerTimelineRef.current = [];
+            const aiRec = new MediaRecorder(mixer.dest.stream, {
+              mimeType: aiMime,
+              audioBitsPerSecond: 24_000,
+            });
+            aiRec.ondataavailable = (e) => {
+              if (e.data && e.data.size > 0) {
+                aiAudioChunksRef.current.push(e.data);
+              }
+            };
+            aiRec.onstop = () => {
+              if (aiAudioChunksRef.current.length > 0) {
+                setHasCapturedAiAudio(true);
+              }
+            };
+            aiRec.start(2000);
+            aiAudioRecorderRef.current = aiRec;
+            setIsAiAudioCapturing(true);
+            setHasCapturedAiAudio(false);
+          }
+        } catch (aiCapErr) {
+          console.warn('[Meeting] Auto AI audio capture skipped:', aiCapErr);
+        }
 
         // 6. Start heartbeat & voice-activity detection loop
         heartbeatIntervalRef.current = setInterval(() => {
@@ -2893,6 +3204,30 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             }
             return nextSpeaking;
           });
+
+          // Record lightweight live speaker timeline while AI audio capture is running
+          if (aiAudioRecorderRef.current && aiCaptureStartedAtRef.current > 0 && nextSpeaking.size > 0) {
+            const elapsedSec = Math.max(0, Math.floor((Date.now() - aiCaptureStartedAtRef.current) / 1000));
+            const pMap = activeParticipantsByPeerRef.current;
+            const speakerLabels = Array.from(nextSpeaking)
+              .map((pid) => {
+                const p = pMap[pid];
+                if (!p) return '';
+                return `${p.name || p.account} (@${p.account})`;
+              })
+              .filter(Boolean);
+
+            if (speakerLabels.length > 0) {
+              const label = speakerLabels.join(', ');
+              const timeline = aiSpeakerTimelineRef.current;
+              const last = timeline[timeline.length - 1];
+              if (last && last.speaker === label && elapsedSec - last.endSec <= 3) {
+                last.endSec = elapsedSec;
+              } else if (timeline.length < 180) {
+                timeline.push({ speaker: label, startSec: elapsedSec, endSec: elapsedSec });
+              }
+            }
+          }
         }, 260);
 
         return true;
@@ -3528,6 +3863,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         ? 'audio/webm;codecs=opus'
         : 'audio/webm';
       aiAudioChunksRef.current = [];
+      aiCaptureStartedAtRef.current = Date.now();
+      aiSpeakerTimelineRef.current = [];
       const rec = new MediaRecorder(mixer.dest.stream, {
         mimeType,
         audioBitsPerSecond: 24_000, // ~10.8 MB/hour ultra-light Opus speech
@@ -3551,29 +3888,58 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [isAiAudioCapturing, ensureAudioMixer, stopAiAudioCapture]);
 
-  // Generate AI Meeting Note via Gemini and persist to `/saho-meetings/summaries`
+  // Generate AI Meeting Note via Gemini and persist directly to Firebase `/saho-meetings/summaries`
   const generateAiSummary = useCallback(async (): Promise<MeetingSummaryRecord | null> => {
     if (!activeRoom || !currentUser || isGeneratingSummary) return null;
 
+    setAiSummaryError(null);
     if (isAiAudioCapturing) {
       stopAiAudioCapture();
-      // Give MediaRecorder 150ms to flush final chunk
-      await new Promise((r) => setTimeout(r, 180));
+      // Give MediaRecorder time to flush final Opus chunk cleanly
+      await new Promise((r) => setTimeout(r, 250));
     }
 
     setIsGeneratingSummary(true);
+    setAiSummaryStatusText('Đang chuẩn bị dữ liệu cuộc họp...');
     try {
+      const participantNames = Array.from(
+        new Set(
+          Object.values(activeRoom.participants || {}).map(
+            (p) => `${p.name} (@${p.account})`
+          )
+        )
+      );
+
+      const formattedSpeakerTimeline = aiSpeakerTimelineRef.current
+        .filter((item) => item.endSec - item.startSec >= 1 || aiSpeakerTimelineRef.current.length <= 20)
+        .slice(0, 120)
+        .map((item) => `[${formatMmSs(item.startSec)} – ${formatMmSs(item.endSec)}] ${item.speaker}`);
+
       let audioBase64 = '';
       let audioMimeType = 'audio/webm';
+      let transcriptSegments: string[] = [];
+
       if (aiAudioChunksRef.current.length > 0) {
         const audioBlob = new Blob(aiAudioChunksRef.current, { type: 'audio/webm' });
-        // Vercel serverless request body limit safety (~3.5MB raw -> ~4.5MB base64)
-        if (audioBlob.size > 0 && audioBlob.size <= 3_300_000) {
+        if (audioBlob.size > 0 && audioBlob.size <= GEMINI_INLINE_MAX_BYTES) {
+          setAiSummaryStatusText('AI đang nghe & phân tích cuộc họp...');
           audioBase64 = await blobToBase64(audioBlob);
-        } else if (audioBlob.size > 3_300_000) {
-          // Send the most recent ~3.2MB slice so request stays within Vercel body cap
-          const sliced = audioBlob.slice(audioBlob.size - 3_200_000, audioBlob.size, 'audio/webm');
-          audioBase64 = await blobToBase64(sliced);
+        } else if (audioBlob.size > GEMINI_INLINE_MAX_BYTES) {
+          // Process long meeting audio locally in browser -> lightweight 12kHz Mono WAV chunks <= 2.2MB
+          const pseudoFile = new File([audioBlob], 'live-meeting.webm', { type: 'audio/webm' });
+          const extracted = await extractSpeechWavChunksFromFile(pseudoFile, setAiSummaryStatusText);
+          if (extracted.chunks.length === 1) {
+            audioBase64 = await blobToBase64(extracted.chunks[0].blob);
+            audioMimeType = extracted.chunks[0].mimeType;
+          } else {
+            transcriptSegments = await transcribeAudioChunksOnServer(
+              extracted.chunks,
+              participantNames,
+              knownProjectMembersList,
+              formattedSpeakerTimeline,
+              setAiSummaryStatusText
+            );
+          }
         }
       }
 
@@ -3585,23 +3951,20 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           text: m.text,
         }));
 
-      const participantNames = Array.from(
-        new Set(
-          Object.values(activeRoom.participants || {}).map(
-            (p) => `${p.name} (@${p.account})`
-          )
-        )
-      );
-
+      setAiSummaryStatusText('AI đang tổng hợp biên bản chi tiết...');
       const res = await fetch('/api/meetings/summarize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          mode: 'full',
           roomTitle: activeRoom.title,
           roleCode: activeRoom.roleCode || '',
           notes: activeRoom.sharedNotes || '',
           chatMessages: chatList,
           participants: participantNames,
+          knownMembers: knownProjectMembersList,
+          speakerTimeline: formattedSpeakerTimeline.length > 0 ? formattedSpeakerTimeline : undefined,
+          transcriptSegments: transcriptSegments.length > 0 ? transcriptSegments : undefined,
           audioBase64: audioBase64 || undefined,
           audioMimeType,
         }),
@@ -3625,6 +3988,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         durationSec: callStartedAt ? Math.max(1, Math.round((Date.now() - callStartedAt) / 1000)) : undefined,
         participants: participantNames,
         summary: data.summary || '',
+        dialogueHighlights: Array.isArray(data.dialogueHighlights) ? data.dialogueHighlights : [],
         decisions: Array.isArray(data.decisions) ? data.decisions : [],
         actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
         rawNotes: activeRoom.sharedNotes || '',
@@ -3632,15 +3996,146 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       await set(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`), record);
       aiAudioChunksRef.current = [];
+      aiSpeakerTimelineRef.current = [];
       setHasCapturedAiAudio(false);
       return record;
     } catch (err: any) {
       console.warn('[Meeting] AI summary failed:', err);
+      setAiSummaryError(err?.message || 'Không thể tạo biên bản AI.');
       return null;
     } finally {
       setIsGeneratingSummary(false);
+      setAiSummaryStatusText('');
     }
   }, [activeRoom, currentUser, isGeneratingSummary, isAiAudioCapturing, stopAiAudioCapture, callStartedAt]);
+
+  // Process any `.webm` / `.mp4` / `.mp3` / `.wav` / `.m4a` / `.ogg` / `.txt` meeting file locally on
+  // the client (stripping 100% of video frames & skipping silence so Vercel handles almost zero data),
+  // then synthesize the AI Meeting Note and save it straight to Firebase!
+  const generateAiSummaryFromFile = useCallback(
+    async (
+      file: File,
+      options?: { roomId?: string; roomTitle?: string; roleCode?: string }
+    ): Promise<MeetingSummaryRecord | null> => {
+      if (!currentUser || isGeneratingSummary || !file) return null;
+
+      setAiSummaryError(null);
+      setIsGeneratingSummary(true);
+      setAiSummaryStatusText('Đang đọc file trên máy bạn...');
+
+      try {
+        const targetRoomId = options?.roomId || activeRoom?.id || 'uploaded-recording';
+        const cleanFileTitle = file.name
+          .replace(/\.[^.]+$/, '')
+          .replace(/^saho[-_]/i, '')
+          .replace(/[-_]+/g, ' ')
+          .trim();
+        const targetRoomTitle =
+          options?.roomTitle || activeRoom?.title || cleanFileTitle || 'Cuộc họp từ thông tin tải lên';
+        const targetRoleCode = options?.roleCode || activeRoom?.roleCode || '';
+
+        const participantNames = activeRoom
+          ? Array.from(
+              new Set(
+                Object.values(activeRoom.participants || {}).map(
+                  (p) => `${p.name} (@${p.account})`
+                )
+              )
+            )
+          : [`${currentUser.name || currentUser.account} (@${currentUser.account})`];
+
+        let audioBase64 = '';
+        let audioMimeType = 'audio/wav';
+        let transcriptSegments: string[] = [];
+        let durationSec: number | undefined = undefined;
+
+        if (isTextMeetingFile(file)) {
+          const textContent = (await file.text()).trim();
+          if (!textContent) {
+            throw new Error('File văn bản rỗng, không có nội dung để phân tích.');
+          }
+          transcriptSegments = [textContent.slice(0, 60_000)];
+        } else if (isPureSmallAudioFile(file)) {
+          setAiSummaryStatusText('AI đang nghe & phân tích file âm thanh...');
+          audioBase64 = await blobToBase64(file);
+          audioMimeType = (file.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+        } else {
+          // Extract pure speech audio locally in browser (strips video frames, skips silence, <= 2.2MB WAV chunks)
+          const extracted = await extractSpeechWavChunksFromFile(file, setAiSummaryStatusText);
+          durationSec = Math.round(extracted.durationSec);
+          if (extracted.chunks.length === 1) {
+            setAiSummaryStatusText('AI đang nghe & phân tích cuộc họp...');
+            audioBase64 = await blobToBase64(extracted.chunks[0].blob);
+            audioMimeType = extracted.chunks[0].mimeType;
+          } else {
+            transcriptSegments = await transcribeAudioChunksOnServer(
+              extracted.chunks,
+              participantNames,
+              knownProjectMembersList,
+              [],
+              setAiSummaryStatusText
+            );
+            if (transcriptSegments.length === 0) {
+              throw new Error('Không nghe thấy nội dung lời nói đáng kể trong file này.');
+            }
+          }
+        }
+
+        setAiSummaryStatusText('AI đang tổng hợp biên bản họp...');
+        const res = await fetch('/api/meetings/summarize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'full',
+            roomTitle: targetRoomTitle,
+            roleCode: targetRoleCode,
+            notes: activeRoom?.sharedNotes || '',
+            participants: participantNames,
+            knownMembers: knownProjectMembersList,
+            transcriptSegments: transcriptSegments.length > 0 ? transcriptSegments : undefined,
+            audioBase64: audioBase64 || undefined,
+            audioMimeType,
+            sourceFileName: file.name,
+          }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || 'Không thể phân tích file cuộc họp.');
+        }
+
+        const summaryId = `sum-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const record: MeetingSummaryRecord = {
+          id: summaryId,
+          roomId: targetRoomId,
+          roomTitle: targetRoomTitle,
+          roomKind: activeRoom?.kind || 'team',
+          roleCode: targetRoleCode,
+          createdAt: Date.now(),
+          createdByAccount: currentUser.account,
+          createdByName: currentUser.name || currentUser.account,
+          durationSec,
+          participants: participantNames,
+          summary: data.summary || '',
+          dialogueHighlights: Array.isArray(data.dialogueHighlights) ? data.dialogueHighlights : [],
+          decisions: Array.isArray(data.decisions) ? data.decisions : [],
+          actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
+          rawNotes: `Phân tích từ file: ${file.name}`,
+        };
+
+        await set(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`), record);
+        return record;
+      } catch (err: any) {
+        console.warn('[Meeting] File AI summary failed:', err);
+        setAiSummaryError(err?.message || 'Không thể phân tích file cuộc họp.');
+        return null;
+      } finally {
+        setIsGeneratingSummary(false);
+        setAiSummaryStatusText('');
+      }
+    },
+    [currentUser, isGeneratingSummary, activeRoom]
+  );
 
   const deleteSummary = useCallback(async (summaryId: string) => {
     await remove(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`));
@@ -3703,6 +4198,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         isAiAudioCapturing,
         hasCapturedAiAudio,
         isGeneratingSummary,
+        aiSummaryStatusText,
+        aiSummaryError,
+        clearAiSummaryError,
         createRoom,
         updateRoom,
         deleteRoom,
@@ -3719,6 +4217,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         stopLocalRecording,
         toggleAiAudioCapture,
         generateAiSummary,
+        generateAiSummaryFromFile,
         deleteSummary,
       }}
     >

@@ -64,6 +64,12 @@ export interface MeetingActionItem {
   role?: string;
 }
 
+export interface MeetingDialogueEntry {
+  speaker: string;
+  timestamp?: string;
+  content: string;
+}
+
 export interface MeetingSummaryRecord {
   id: string;
   roomId: string;
@@ -76,6 +82,7 @@ export interface MeetingSummaryRecord {
   durationSec?: number;
   participants: string[];
   summary: string;
+  dialogueHighlights?: MeetingDialogueEntry[];
   decisions: string[];
   actionItems: MeetingActionItem[];
   rawNotes?: string;

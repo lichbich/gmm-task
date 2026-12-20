@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { useMeeting } from '../context/MeetingContext';
-import { MeetingRoomKind, MeetingRoomRecord, MeetingParticipant } from '../types/meeting';
+import { MeetingRoomKind, MeetingRoomRecord, MeetingParticipant, MeetingSummaryRecord } from '../types/meeting';
 import { isUserAdminOrPM, Specialization } from '../types/task';
 import { UserAvatar } from './common/UserAvatar';
 import { SahoStatusTag } from './common/SahoControls';
@@ -55,6 +55,7 @@ import {
   Info,
   Pencil,
   RefreshCw,
+  Upload,
 } from 'lucide-react';
 
 interface MeetingsViewProps {
@@ -234,6 +235,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     isAiAudioCapturing,
     hasCapturedAiAudio,
     isGeneratingSummary,
+    aiSummaryStatusText,
+    aiSummaryError,
+    clearAiSummaryError,
     createRoom,
     updateRoom,
     deleteRoom,
@@ -250,6 +254,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     stopLocalRecording,
     toggleAiAudioCapture,
     generateAiSummary,
+    generateAiSummaryFromFile,
     deleteSummary,
   } = useMeeting();
 
@@ -262,7 +267,72 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [detailRoom, setDetailRoom] = useState<MeetingRoomRecord | null>(null);
+  const [viewingSummary, setViewingSummary] = useState<MeetingSummaryRecord | null>(null);
   const [editingRoom, setEditingRoom] = useState<MeetingRoomRecord | null>(null);
+  const [isDraggingMeetingFile, setIsDraggingMeetingFile] = useState(false);
+  const roomMediaFileInputRef = useRef<HTMLInputElement | null>(null);
+  const lobbyMediaFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const processDroppedOrPickedMeetingFile = async (
+    file: File | undefined,
+    roomContext?: MeetingRoomRecord | null
+  ) => {
+    if (!file || isGeneratingSummary) return;
+    clearAiSummaryError();
+    const record = await generateAiSummaryFromFile(
+      file,
+      roomContext
+        ? {
+            roomId: roomContext.id,
+            roomTitle: roomContext.title,
+            roleCode: roomContext.roleCode || '',
+          }
+        : undefined
+    );
+    if (record) {
+      const now = new Date(record.createdAt);
+      setSelectedDate(now);
+      setCalendarMonth(new Date(now.getFullYear(), now.getMonth(), 1));
+      if (!roomContext) {
+        setViewingSummary(record);
+      }
+    }
+  };
+
+  const handleUploadMeetingFile = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    roomContext?: MeetingRoomRecord | null
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    await processDroppedOrPickedMeetingFile(file, roomContext);
+  };
+
+  const handleDragOverMeetingZone = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isGeneratingSummary && !isDraggingMeetingFile) {
+      setIsDraggingMeetingFile(true);
+    }
+  };
+
+  const handleDragLeaveMeetingZone = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setIsDraggingMeetingFile(false);
+  };
+
+  const handleDropMeetingFile = async (
+    e: React.DragEvent,
+    roomContext?: MeetingRoomRecord | null
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingMeetingFile(false);
+    const file = e.dataTransfer?.files?.[0];
+    await processDroppedOrPickedMeetingFile(file, roomContext);
+  };
   const [editRoomTitle, setEditRoomTitle] = useState('');
   const [editRoomDesc, setEditRoomDesc] = useState('');
   const [isSavingEditRoom, setIsSavingEditRoom] = useState(false);
@@ -441,6 +511,152 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     await sendChatMessage(text);
   };
 
+  const summaryDetailModal = (
+    <Modal
+      isOpen={Boolean(viewingSummary)}
+      onClose={() => setViewingSummary(null)}
+      title={viewingSummary?.roomTitle || 'Biên bản họp AI'}
+      size="lg"
+      footer={
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => setViewingSummary(null)}
+            className="saho-modal-btn-secondary"
+          >
+            Đóng
+          </button>
+        </div>
+      }
+    >
+      {viewingSummary && (
+        <div className="space-y-4 text-[13px]">
+          <div className="text-[11.5px] text-[#838899] flex items-center gap-2 flex-wrap">
+            <span>{formatFullDateTime(viewingSummary.createdAt)}</span>
+            <span>·</span>
+            <span>Tạo bởi {viewingSummary.createdByName}</span>
+          </div>
+          <div className="space-y-1.5">
+            <div className="text-[11.5px] font-bold uppercase tracking-wider text-[#838899]">
+              Tóm tắt cuộc họp
+            </div>
+            <p className="text-[#1D202A] dark:text-slate-200 leading-relaxed whitespace-pre-line">
+              {viewingSummary.summary}
+            </p>
+          </div>
+
+          {viewingSummary.dialogueHighlights && viewingSummary.dialogueHighlights.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-[11.5px] font-bold uppercase tracking-wider text-[#838899]">
+                Diễn biến trao đổi theo người nói ({viewingSummary.dialogueHighlights.length} lượt)
+              </div>
+              <div className="space-y-2 max-h-[320px] overflow-y-auto pr-1">
+                {(() => {
+                  const speakerColorMap = new Map<string, string>();
+                  const palette = [
+                    'bg-[rgba(24,144,255,0.12)] text-[#1890FF] border-[#1890FF]/25',
+                    'bg-[rgba(10,177,133,0.12)] text-[#0AB185] border-[#0AB185]/25',
+                    'bg-[rgba(250,140,22,0.12)] text-[#D46B08] dark:text-[#FFA940] border-[#FFA940]/25',
+                    'bg-[rgba(146,84,222,0.12)] text-[#9254DE] dark:text-purple-300 border-[#9254DE]/25',
+                    'bg-[rgba(235,47,150,0.12)] text-[#EB2F96] dark:text-pink-300 border-[#EB2F96]/25',
+                  ];
+                  return viewingSummary.dialogueHighlights.map((turn, idx) => {
+                    const key = (turn.speaker || '').trim().toLowerCase();
+                    if (!speakerColorMap.has(key)) {
+                      speakerColorMap.set(key, palette[speakerColorMap.size % palette.length]);
+                    }
+                    const badgeCls = speakerColorMap.get(key) || palette[0];
+                    return (
+                      <div
+                        key={idx}
+                        className="p-2.5 rounded-[10px] bg-[#F8FAFB] dark:bg-slate-800/70 border border-[#E8E9EF] dark:border-slate-700/80 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-[6px] border text-[11px] font-semibold ${badgeCls}`}
+                          >
+                            {turn.speaker}
+                          </span>
+                          {turn.timestamp && (
+                            <span className="text-[10.5px] font-mono text-[#838899] tabular-nums">
+                              {turn.timestamp}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[12.5px] text-[#1D202A] dark:text-slate-200 leading-relaxed">
+                          {turn.content}
+                        </p>
+                      </div>
+                    );
+                  });
+                })()}
+              </div>
+            </div>
+          )}
+
+          {viewingSummary.decisions.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11.5px] font-bold uppercase tracking-wider text-[#0AB185]">
+                Quyết định đã chốt ({viewingSummary.decisions.length})
+              </div>
+              <ul className="list-disc pl-5 space-y-1 text-[#1D202A] dark:text-slate-200">
+                {viewingSummary.decisions.map((d, idx) => (
+                  <li key={idx}>{d}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {viewingSummary.actionItems.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-[11.5px] font-bold uppercase tracking-wider text-[#1890FF]">
+                Đầu việc cần làm ({viewingSummary.actionItems.length})
+              </div>
+              <div className="space-y-1.5">
+                {viewingSummary.actionItems.map((act, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-start justify-between gap-2.5 p-2.5 rounded-[10px] bg-[#F8FAFB] dark:bg-slate-800/80 border border-[#E8E9EF] dark:border-slate-700"
+                  >
+                    <div className="min-w-0 flex-1 text-[#1D202A] dark:text-slate-200">
+                      <span>{act.title}</span>
+                      {act.assigneeAccount && (
+                        <span className="ml-1.5 text-[11.5px] font-mono text-[#1890FF]">
+                          @{act.assigneeAccount}
+                        </span>
+                      )}
+                    </div>
+                    {onCreateTaskFromActionItem && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const roleArg = (act.role || viewingSummary.roleCode || undefined) as
+                            | Specialization
+                            | undefined;
+                          setViewingSummary(null);
+                          onCreateTaskFromActionItem(act.title, roleArg);
+                        }}
+                        className="px-2.5 py-1 rounded-[6px] bg-[rgba(24,144,255,0.12)] hover:bg-[rgba(24,144,255,0.22)] text-[#1890FF] font-semibold text-[11.5px] shrink-0 cursor-pointer transition"
+                      >
+                        Tạo Task
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {viewingSummary.rawNotes && (
+            <div className="pt-2 border-t border-[#E8E9EF] dark:border-slate-800 text-[11.5px] text-[#838899]">
+              {viewingSummary.rawNotes}
+            </div>
+          )}
+        </div>
+      )}
+    </Modal>
+  );
+
   // =========================================================================
   // ACTIVE ROOM VIEW — Matching reference layout 100% with Saho Figma tokens
   // =========================================================================
@@ -616,7 +832,10 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     ];
 
     return (
-      <div className="flex flex-col gap-3.5 h-[calc(100vh-108px)] min-h-[580px]">
+      <div
+        style={{ height: 'calc(100dvh - 80px)' }}
+        className="flex flex-col gap-3 min-h-[540px] w-full"
+      >
         {/* TOP MEETING INFO BAR (matches screenshot: "Invited to the call [N]" left, "Recording 00:00:00" right) */}
         <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap shadow-[0_1px_2px_rgba(29,32,42,0.03)] shrink-0">
           <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
@@ -1310,9 +1529,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             </div>
           </div>
 
-          {/* RIGHT SIDE PANEL: Chat | Thành viên | Ghi chú AI (smooth entrance matching Saho tabs) */}
+          {/* RIGHT SIDE PANEL: Chat | Thành viên | Ghi chú AI (leaves clean clearance above Quick Resource FAB) */}
           {showSidePanel && (
-            <div className="w-full lg:w-[330px] xl:w-[356px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[16px] flex flex-col min-h-[340px] lg:min-h-0 overflow-hidden shrink-0 shadow-[0_2px_10px_rgba(29,32,42,0.03)] tab-content-animate">
+            <div className="w-full lg:w-[330px] xl:w-[356px] lg:mb-[70px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[16px] flex flex-col min-h-[340px] lg:min-h-0 overflow-hidden shrink-0 shadow-[0_2px_10px_rgba(29,32,42,0.03)] tab-content-animate">
               {/* Segmented Tab Header matching screenshot ("Chat [12]" | "Participants [24]" | "Ghi chú") */}
               <div className="px-3 py-2.5 border-b border-[#E8E9EF] dark:border-slate-800 flex items-center gap-1 shrink-0">
                 <button
@@ -1656,18 +1875,22 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                     />
                   </div>
 
-                  {/* AI Audio Capture + Summarize Controls */}
+                  {/* AI Audio Capture + Upload .webm + Summarize Controls */}
                   <div className="p-3 rounded-[10px] bg-[#F8FAFB] dark:bg-slate-800/70 border border-[#E8E9EF] dark:border-slate-700 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11.5px] font-semibold text-[#1D202A] dark:text-slate-200 flex items-center gap-1.5">
                         <Sparkles className="w-3.5 h-3.5 text-[#1890FF]" />
                         <span>Biên bản họp tự động AI</span>
                       </span>
-                      {hasCapturedAiAudio && !isAiAudioCapturing && (
+                      {isAiAudioCapturing ? (
                         <SahoStatusTag variant="success" size="sm">
+                          Đang thu âm
+                        </SahoStatusTag>
+                      ) : hasCapturedAiAudio ? (
+                        <SahoStatusTag variant="info" size="sm">
                           Đã có audio
                         </SahoStatusTag>
-                      )}
+                      ) : null}
                     </div>
 
                     <div className="flex items-center gap-2">
@@ -1695,9 +1918,68 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                         ) : (
                           <Sparkles className="w-3.5 h-3.5" />
                         )}
-                        <span>{isGeneratingSummary ? 'Đang tạo...' : 'Tạo biên bản'}</span>
+                        <span>{isGeneratingSummary ? 'Đang xử lý...' : 'Tạo biên bản'}</span>
                       </button>
                     </div>
+
+                    {/* Drag & Drop or Click: Upload thông tin họp (.webm, .mp4, .mp3, .wav, .txt...) */}
+                    <input
+                      ref={roomMediaFileInputRef}
+                      type="file"
+                      accept=".webm,.mp4,.mp3,.wav,.m4a,.ogg,.txt,.md,audio/*,video/*,text/plain"
+                      onChange={(e) => handleUploadMeetingFile(e, activeRoom)}
+                      className="hidden"
+                    />
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        if (isGeneratingSummary) return;
+                        clearAiSummaryError();
+                        roomMediaFileInputRef.current?.click();
+                      }}
+                      onKeyDown={(e) => {
+                        if ((e.key === 'Enter' || e.key === ' ') && !isGeneratingSummary) {
+                          e.preventDefault();
+                          clearAiSummaryError();
+                          roomMediaFileInputRef.current?.click();
+                        }
+                      }}
+                      onDragEnter={handleDragOverMeetingZone}
+                      onDragOver={handleDragOverMeetingZone}
+                      onDragLeave={handleDragLeaveMeetingZone}
+                      onDrop={(e) => handleDropMeetingFile(e, activeRoom)}
+                      className={`w-full px-2.5 py-2.5 rounded-[8px] border border-dashed text-center transition select-none ${
+                        isGeneratingSummary
+                          ? 'opacity-50 cursor-not-allowed bg-white dark:bg-slate-900 border-[#E8E9EF] dark:border-slate-700'
+                          : isDraggingMeetingFile
+                          ? 'bg-[rgba(24,144,255,0.1)] border-[#1890FF] text-[#1890FF] cursor-copy'
+                          : 'bg-white dark:bg-slate-900 border-[#C7CBD6] dark:border-slate-600 hover:border-[#1890FF] text-[#1D202A] dark:text-slate-200 hover:text-[#1890FF] cursor-pointer'
+                      }`}
+                    >
+                      <div className="inline-flex items-center justify-center gap-1.5 text-[11.5px] font-semibold">
+                        <Upload className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {isDraggingMeetingFile ? 'Thả file vào đây để AI phân tích' : 'Upload thông tin họp'}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-[#838899] mt-0.5">
+                        Kéo thả hoặc chọn file (.webm, .mp4, .mp3, .wav, .txt)
+                      </div>
+                    </div>
+
+                    {isGeneratingSummary && aiSummaryStatusText && (
+                      <div className="flex items-center gap-1.5 text-[11px] text-[#1890FF] font-medium pt-0.5">
+                        <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                        <span className="truncate">{aiSummaryStatusText}</span>
+                      </div>
+                    )}
+
+                    {aiSummaryError && !isGeneratingSummary && (
+                      <div className="p-2 rounded-[8px] bg-[rgba(255,77,79,0.08)] border border-[#FF4D4F]/30 text-[11px] text-[#FF4D4F] leading-snug">
+                        {aiSummaryError}
+                      </div>
+                    )}
                   </div>
 
                   {/* Saved AI Summaries for this room */}
@@ -1711,13 +1993,51 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                           key={sum.id}
                           className="p-3 rounded-[10px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-900 space-y-2 text-[11.5px]"
                         >
-                          <div className="flex items-center justify-between text-[10.5px] text-[#838899]">
+                          <div className="flex items-center justify-between gap-2 text-[10.5px] text-[#838899]">
                             <span>{formatFullDateTime(sum.createdAt)}</span>
-                            <span>{sum.createdByName}</span>
+                            <button
+                              type="button"
+                              onClick={() => setViewingSummary(sum)}
+                              className="text-[#1890FF] hover:underline font-semibold cursor-pointer"
+                            >
+                              Xem chi tiết
+                            </button>
                           </div>
                           <p className="text-[#1D202A] dark:text-slate-200 leading-relaxed">
                             {sum.summary}
                           </p>
+                          {sum.dialogueHighlights && sum.dialogueHighlights.length > 0 && (
+                            <div className="space-y-1 pt-0.5">
+                              <div className="font-semibold text-[#838899] text-[10.5px]">
+                                Diễn biến trao đổi ({sum.dialogueHighlights.length} lượt):
+                              </div>
+                              <div className="space-y-1">
+                                {sum.dialogueHighlights.slice(0, 3).map((turn, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="p-1.5 rounded-[6px] bg-[#F8FAFB] dark:bg-slate-800/80 text-[11px] leading-snug"
+                                  >
+                                    <span className="font-semibold text-[#1890FF] mr-1">
+                                      {turn.speaker}
+                                      {turn.timestamp ? ` (${turn.timestamp})` : ''}:
+                                    </span>
+                                    <span className="text-[#1D202A] dark:text-slate-300">
+                                      {turn.content}
+                                    </span>
+                                  </div>
+                                ))}
+                                {sum.dialogueHighlights.length > 3 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setViewingSummary(sum)}
+                                    className="text-[10.5px] text-[#1890FF] hover:underline font-medium cursor-pointer"
+                                  >
+                                    + Xem thêm {sum.dialogueHighlights.length - 3} lượt trao đổi...
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )}
                           {sum.decisions.length > 0 && (
                             <div className="space-y-1">
                               <div className="font-semibold text-[#0AB185] text-[11px]">
@@ -1773,6 +2093,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             </div>
           )}
         </div>
+        {summaryDetailModal}
       </div>
     );
   }
@@ -2363,6 +2684,68 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               </div>
             )}
 
+            {/* Drag & Drop or Click: Upload thông tin họp directly from Lobby */}
+            <div className="space-y-1.5">
+              <input
+                ref={lobbyMediaFileInputRef}
+                type="file"
+                accept=".webm,.mp4,.mp3,.wav,.m4a,.ogg,.txt,.md,audio/*,video/*,text/plain"
+                onChange={(e) => handleUploadMeetingFile(e, null)}
+                className="hidden"
+              />
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  if (isGeneratingSummary) return;
+                  clearAiSummaryError();
+                  lobbyMediaFileInputRef.current?.click();
+                }}
+                onKeyDown={(e) => {
+                  if ((e.key === 'Enter' || e.key === ' ') && !isGeneratingSummary) {
+                    e.preventDefault();
+                    clearAiSummaryError();
+                    lobbyMediaFileInputRef.current?.click();
+                  }
+                }}
+                onDragEnter={handleDragOverMeetingZone}
+                onDragOver={handleDragOverMeetingZone}
+                onDragLeave={handleDragLeaveMeetingZone}
+                onDrop={(e) => handleDropMeetingFile(e, null)}
+                className={`w-full px-3 py-3 rounded-[10px] border border-dashed text-center transition select-none ${
+                  isGeneratingSummary
+                    ? 'opacity-70 cursor-not-allowed bg-[#F8FAFB] dark:bg-slate-800/80 border-[#1890FF]/40'
+                    : isDraggingMeetingFile
+                    ? 'bg-[rgba(24,144,255,0.1)] border-[#1890FF] text-[#1890FF] cursor-copy scale-[1.01]'
+                    : 'bg-[#F8FAFB] dark:bg-slate-800/80 border-[#C7CBD6] dark:border-slate-600 hover:border-[#1890FF] text-[#1D202A] dark:text-slate-200 hover:text-[#1890FF] cursor-pointer'
+                }`}
+              >
+                {isGeneratingSummary ? (
+                  <div className="inline-flex items-center justify-center gap-2 text-[12px] font-semibold text-[#1890FF]">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span className="truncate">{aiSummaryStatusText || 'AI đang phân tích...'}</span>
+                  </div>
+                ) : (
+                  <>
+                    <div className="inline-flex items-center justify-center gap-1.5 text-[12px] font-semibold">
+                      <Upload className="w-3.5 h-3.5 text-[#1890FF] shrink-0" />
+                      <span>
+                        {isDraggingMeetingFile ? 'Thả file vào đây để phân tích' : 'Upload thông tin họp'}
+                      </span>
+                    </div>
+                    <div className="text-[10.5px] text-[#838899] mt-0.5">
+                      Kéo thả hoặc chọn file (.webm, .mp4, .mp3, .wav, .txt)
+                    </div>
+                  </>
+                )}
+              </div>
+              {aiSummaryError && !isGeneratingSummary && (
+                <div className="p-2 rounded-[8px] bg-[rgba(255,77,79,0.08)] border border-[#FF4D4F]/30 text-[11px] text-[#FF4D4F] leading-snug">
+                  {aiSummaryError}
+                </div>
+              )}
+            </div>
+
             {selectedDaySummaries.length > 0 ? (
               <div className="space-y-2 max-h-[260px] overflow-y-auto pr-0.5">
                 <div className="text-[10.5px] font-bold uppercase tracking-wider text-[#838899]">
@@ -2371,7 +2754,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                 {selectedDaySummaries.map((sum) => (
                   <div
                     key={sum.id}
-                    className="p-2.5 rounded-[10px] bg-[#F8FAFB] dark:bg-slate-800/60 border border-[#E8E9EF] dark:border-slate-700/80 space-y-1.5"
+                    onClick={() => setViewingSummary(sum)}
+                    className="p-2.5 rounded-[10px] bg-[#F8FAFB] dark:bg-slate-800/60 border border-[#E8E9EF] dark:border-slate-700/80 hover:border-[#1890FF] transition cursor-pointer space-y-1.5"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
@@ -2388,15 +2772,16 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                         currentUser?.account?.toLowerCase() === sum.createdByAccount.toLowerCase()) && (
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={(e) => {
+                            e.stopPropagation();
                             confirmDialog({
                               title: 'Xóa biên bản họp',
                               message: 'Bạn có chắc chắn muốn xóa biên bản này không?',
                               confirmText: 'Xóa',
                               type: 'danger',
                               onConfirm: () => deleteSummary(sum.id),
-                            })
-                          }
+                            });
+                          }}
                           className="w-6 h-6 rounded text-[#838899] hover:text-[#FF4D4F] flex items-center justify-center shrink-0 cursor-pointer"
                           title="Xóa biên bản"
                         >
@@ -2829,6 +3214,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
           </div>
         </form>
       </Modal>
+
+      {summaryDetailModal}
     </div>
   );
 };

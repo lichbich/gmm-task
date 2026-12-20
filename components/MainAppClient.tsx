@@ -754,8 +754,11 @@ function MainApp() {
             />
 
             <main
-              className={`flex-1 max-w-[1440px] w-full mx-auto p-3 sm:p-5 lg:p-6 space-y-4 sm:space-y-5 pb-24 md:pb-8 transition-opacity duration-500 ease-out ${workspaceRevealed ? 'opacity-100' : 'opacity-0'
-                }`}
+              className={`flex-1 w-full transition-opacity duration-500 ease-out ${
+                activeMainSection === 'meetings'
+                  ? 'max-w-none px-3 sm:px-4 lg:px-5 py-3'
+                  : 'max-w-[1440px] mx-auto p-3 sm:p-5 lg:p-6 space-y-4 sm:space-y-5 pb-24 md:pb-8'
+              } ${workspaceRevealed ? 'opacity-100' : 'opacity-0'}`}
             >
               {/* MAIN SECTION 1: TASK MANAGEMENT */}
               {activeMainSection === 'tasks' && (
