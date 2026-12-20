@@ -29,7 +29,6 @@ import {
   MeetingChatMessage,
   MeetingPublishedTrack,
   MeetingSummaryRecord,
-  canAccessMeetings,
 } from '../types/meeting';
 
 // Completely isolated RTDB root node outside `/gmm-task` so meeting signaling & chat
@@ -324,7 +323,8 @@ function sanitizeSdpExtmaps(sdp: string, idToUriMap: Map<number, string>): strin
 }
 
 export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { currentUser, roles } = useApp();
+  const { currentUser, roles, hasPermission } = useApp();
+  const canUseMeetings = hasPermission('meeting_access', currentUser);
 
   const [dbRoomsMap, setDbRoomsMap] = useState<Record<string, MeetingRoomRecord>>({});
   const [summaries, setSummaries] = useState<MeetingSummaryRecord[]>([]);
@@ -544,7 +544,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Subscribe to isolated Firebase `/saho-meetings` node (rooms + summaries)
   // Only opens listener for accounts permitted to access Meetings (zero overhead for others)
   useEffect(() => {
-    if (!currentUser || !canAccessMeetings(currentUser)) {
+    if (!currentUser || !canUseMeetings) {
       setDbRoomsMap({});
       setSummaries([]);
       return;
@@ -621,7 +621,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       unsubRooms();
       unsubSummaries();
     };
-  }, [currentUser]);
+  }, [currentUser, canUseMeetings]);
 
   // Build combined list of permanent dynamic rooms (All-Hands + every Admin-configured role) + custom rooms
   const rooms = useMemo<MeetingRoomRecord[]>(() => {
@@ -2697,7 +2697,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Join a meeting room (auto-leaves previous room if switching)
   const joinRoom = useCallback(
     async (roomId: string, roomMeta?: Partial<MeetingRoomRecord>): Promise<boolean> => {
-      if (!currentUser || !canAccessMeetings(currentUser)) {
+      if (!currentUser || !canUseMeetings) {
         return false;
       }
 
@@ -2908,6 +2908,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     },
     [
       currentUser,
+      canUseMeetings,
       connectionState,
       leaveRoom,
       dbRoomsMap,
@@ -3292,7 +3293,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Create custom meeting room (urgent / transfer)
   const createRoom = useCallback(
     async (input: CreateRoomInput): Promise<MeetingRoomRecord | null> => {
-      if (!currentUser || !canAccessMeetings(currentUser)) return null;
+      if (!currentUser || !canUseMeetings) return null;
       const cleanTitle = input.title.trim();
       if (!cleanTitle) return null;
 
@@ -3315,7 +3316,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       await set(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${id}`), room);
       return room;
     },
-    [currentUser]
+    [currentUser, canUseMeetings]
   );
 
   // Update room title & description (works for both permanent team rooms and custom rooms)
@@ -3325,7 +3326,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       updates: { title: string; description: string },
       roomMeta?: Partial<MeetingRoomRecord>
     ): Promise<boolean> => {
-      if (!currentUser || !canAccessMeetings(currentUser)) return false;
+      if (!currentUser || !canUseMeetings) return false;
       const cleanTitle = updates.title.trim();
       if (!cleanTitle) return false;
       const cleanDesc = updates.description.trim();
@@ -3351,7 +3352,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       await update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}`), payload);
       return true;
     },
-    [currentUser, dbRoomsMap]
+    [currentUser, canUseMeetings, dbRoomsMap]
   );
 
   const deleteRoom = useCallback(async (roomId: string) => {

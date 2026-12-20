@@ -1,9 +1,9 @@
 'use client';
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { useMeeting } from '../context/MeetingContext';
-import { canAccessMeetings } from '../types/meeting';
+import { MeetingRoomRecord } from '../types/meeting';
 import { GMMLogo } from './common/GMMLogo';
 import { UserAvatar } from './common/UserAvatar';
 import {
@@ -21,10 +21,25 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ChevronRight,
+  ChevronDown,
   Sparkles,
   Video,
+  MicOff,
+  Monitor,
+  Hand,
   X,
 } from 'lucide-react';
+
+const LOCAL_STORAGE_SIDEBAR_MEETINGS_EXPANDED = 'saho_sidebar_meetings_expanded_v1';
+
+function formatMiniCallDuration(sec: number): string {
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hrs > 0) return `${hrs}:${pad(mins)}:${pad(s)}`;
+  return `${mins}:${pad(s)}`;
+}
 
 export type MainSectionType = 'tasks' | 'meetings' | 'resources' | 'users';
 export type UserSubTabType = 'USERS' | 'ROLES' | 'PERMISSIONS';
@@ -65,10 +80,92 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
   onOpenProfile,
 }) => {
-  const { currentUser, tickets, isUserAllowedAI } = useApp();
-  const { activeRoomsCount, activeRoomId } = useMeeting();
+  const { currentUser, users, tickets, isUserAllowedAI, hasPermission } = useApp();
+  const {
+    rooms,
+    activeRoomsCount,
+    activeRoomId,
+    isRoomMinimized,
+    setIsRoomMinimized,
+    callStartedAt,
+    connectionState,
+    speakingPeerIds,
+    joinRoom,
+  } = useMeeting();
   const canUseAI = isUserAllowedAI(currentUser, 'assistant');
-  const canUseMeetings = canAccessMeetings(currentUser);
+  const canUseMeetings = hasPermission('meeting_access', currentUser);
+
+  // Expand/collapse state for the Discord-style child rooms tree under Phòng Họp
+  const [meetingsTreeExpanded, setMeetingsTreeExpanded] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const saved = localStorage.getItem(LOCAL_STORAGE_SIDEBAR_MEETINGS_EXPANDED);
+      if (saved === 'false') return false;
+    } catch {}
+    return true;
+  });
+
+  const handleToggleMeetingsTree = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setMeetingsTreeExpanded((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(LOCAL_STORAGE_SIDEBAR_MEETINGS_EXPANDED, String(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  // Live compact call timer (e.g. "0:03") displayed next to the room you're currently in
+  const [miniCallElapsedSec, setMiniCallElapsedSec] = useState<number>(0);
+  useEffect(() => {
+    if (!callStartedAt || !activeRoomId) {
+      setMiniCallElapsedSec(0);
+      return;
+    }
+    const tick = () =>
+      setMiniCallElapsedSec(Math.max(0, Math.floor((Date.now() - callStartedAt) / 1000)));
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [callStartedAt, activeRoomId]);
+
+  const usersByAccountMap = useMemo(() => {
+    const map = new Map<string, (typeof users)[number]>();
+    users.forEach((u) => {
+      if (u.account) map.set(u.account.toLowerCase(), u);
+    });
+    return map;
+  }, [users]);
+
+  // Stable order matching Meetings Lobby: All-Hands -> Your Team -> Custom rooms -> Other Team rooms
+  const orderedSidebarRooms = useMemo(() => {
+    const mySpecs = new Set(
+      (currentUser?.specializations || []).map((s) => s.trim().toLowerCase())
+    );
+    const getPriority = (room: MeetingRoomRecord): number => {
+      if (room.kind === 'all-hands' || room.id === 'room-all-hands') return 0;
+      if (room.roleCode && mySpecs.has(room.roleCode.trim().toLowerCase())) return 1;
+      if (!room.isPermanent) return 2;
+      return 3;
+    };
+    return [...rooms].sort((a, b) => {
+      const pa = getPriority(a);
+      const pb = getPriority(b);
+      if (pa !== pb) return pa - pb;
+      return 0;
+    });
+  }, [rooms, currentUser?.specializations]);
+
+  const handleQuickJoinMeetingRoom = (room: MeetingRoomRecord) => {
+    if (connectionState === 'connecting') return;
+    setActiveMainSection('meetings');
+    setIsRoomMinimized(false);
+    onCloseMobile();
+    if (activeRoomId !== room.id) {
+      void joinRoom(room.id, room);
+    }
+  };
 
   // Preserve open ticket notification count for the user's specialization or assigned requests
   const openTicketsCount = useMemo(() => {
@@ -307,8 +404,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <>
                 <div className="h-px bg-[#E8E9EF] dark:bg-slate-800/80 mx-1" />
 
-                {/* GROUP: PHÒNG HỌP */}
-                <div className="space-y-1.5">
+                {/* GROUP: PHÒNG HỌP + Discord-style child rooms tree */}
+                <div className="space-y-1">
                   {!isCompact && (
                     <div className="px-2">
                       <span className="text-[11px] font-bold uppercase tracking-wider text-[#A2A6B4] dark:text-slate-500">
@@ -317,48 +414,211 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    title={isCompact ? 'Phòng Họp' : undefined}
-                    onClick={() => handleSelectMainSection('meetings')}
-                    className={`w-full h-[36px] flex items-center ${
-                      isCompact ? 'justify-center px-2' : 'justify-between px-2.5'
-                    } rounded-[8px] text-[13.5px] transition-all duration-150 cursor-pointer relative group ${
-                      activeMainSection === 'meetings'
-                        ? 'saho-nav-active font-bold text-[#1890FF] dark:text-[#40A9FF]'
-                        : 'font-medium text-[#838899] dark:text-slate-400 hover:bg-[rgba(73,82,106,0.05)] dark:hover:bg-slate-800/70 hover:text-[#1D202A] dark:hover:text-slate-200'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Video
-                        className={`w-[18px] h-[18px] shrink-0 transition-colors ${
-                          activeMainSection === 'meetings'
-                            ? 'text-[#1890FF] dark:text-[#40A9FF]'
-                            : 'text-[#838899] dark:text-slate-400 group-hover:text-[#1D202A] dark:group-hover:text-slate-200'
-                        }`}
-                      />
-                      {!isCompact && (
-                        <span className="truncate leading-[20px]">Phòng Họp</span>
-                      )}
-                    </div>
-
-                    {(activeRoomsCount > 0 || activeRoomId) && (
-                      <span
-                        className={`${
-                          isCompact
-                            ? 'absolute -top-1 -right-0.5 min-w-[16px] h-[16px] px-1 text-[10px]'
-                            : 'min-w-[18px] h-[18px] px-1.5 text-[11px]'
-                        } rounded-full bg-[#0AB185] text-white font-bold flex items-center justify-center leading-none shadow-xs`}
-                        title={
-                          activeRoomsCount > 0
-                            ? `${activeRoomsCount} phòng họp đang hoạt động`
-                            : 'Bạn đang trong cuộc họp'
+                  {/* Parent tab: Phòng Họp (click opens Lobby; chevron expands/collapses rooms) */}
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      title={isCompact ? 'Phòng Họp' : 'Mở trang danh sách Phòng Họp'}
+                      onClick={() => {
+                        if (activeMainSection === 'meetings' && activeRoomId && !isRoomMinimized) {
+                          setIsRoomMinimized(true);
                         }
+                        handleSelectMainSection('meetings');
+                      }}
+                      className={`flex-1 min-w-0 h-[36px] flex items-center ${
+                        isCompact ? 'justify-center px-2' : 'justify-between px-2.5'
+                      } rounded-[8px] text-[13.5px] transition-all duration-150 cursor-pointer relative group ${
+                        activeMainSection === 'meetings'
+                          ? 'saho-nav-active font-bold text-[#1890FF] dark:text-[#40A9FF]'
+                          : 'font-medium text-[#838899] dark:text-slate-400 hover:bg-[rgba(73,82,106,0.05)] dark:hover:bg-slate-800/70 hover:text-[#1D202A] dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Video
+                          className={`w-[18px] h-[18px] shrink-0 transition-colors ${
+                            activeMainSection === 'meetings'
+                              ? 'text-[#1890FF] dark:text-[#40A9FF]'
+                              : 'text-[#838899] dark:text-slate-400 group-hover:text-[#1D202A] dark:group-hover:text-slate-200'
+                          }`}
+                        />
+                        {!isCompact && (
+                          <span className="truncate leading-[20px]">Phòng Họp</span>
+                        )}
+                      </div>
+
+                      {(activeRoomsCount > 0 || activeRoomId) && (
+                        <span
+                          className={`${
+                            isCompact
+                              ? 'absolute -top-1 -right-0.5 min-w-[16px] h-[16px] px-1 text-[10px]'
+                              : 'min-w-[18px] h-[18px] px-1.5 text-[11px]'
+                          } rounded-full bg-[#0AB185] text-white font-bold flex items-center justify-center leading-none shadow-xs`}
+                          title={
+                            activeRoomsCount > 0
+                              ? `${activeRoomsCount} phòng họp đang hoạt động`
+                              : 'Bạn đang trong cuộc họp'
+                          }
+                        >
+                          {activeRoomsCount > 0 ? activeRoomsCount : 1}
+                        </span>
+                      )}
+                    </button>
+
+                    {!isCompact && (
+                      <button
+                        type="button"
+                        onClick={handleToggleMeetingsTree}
+                        title={meetingsTreeExpanded ? 'Thu gọn danh sách phòng' : 'Mở danh sách phòng'}
+                        aria-label={meetingsTreeExpanded ? 'Thu gọn danh sách phòng' : 'Mở danh sách phòng'}
+                        className="w-7 h-7 rounded-[7px] flex items-center justify-center text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200 hover:bg-[rgba(73,82,106,0.06)] dark:hover:bg-slate-800/70 transition cursor-pointer shrink-0"
                       >
-                        {activeRoomsCount > 0 ? activeRoomsCount : 1}
-                      </span>
+                        <ChevronDown
+                          className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                            meetingsTreeExpanded ? '' : '-rotate-90'
+                          }`}
+                        />
+                      </button>
                     )}
-                  </button>
+                  </div>
+
+                  {/* Child Rooms Tree (Discord Voice Channels style, smoothly collapsible) */}
+                  {!isCompact && (
+                    <div
+                      className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
+                        meetingsTreeExpanded
+                          ? 'grid-rows-[1fr] opacity-100'
+                          : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                      }`}
+                    >
+                      <div className="overflow-hidden">
+                        <div className="ml-[17px] pl-2 border-l border-[#E8E9EF] dark:border-[#2E3033] space-y-0.5 pt-0.5 pb-1">
+                          {orderedSidebarRooms.map((room) => {
+                            const participantsList = Object.values(room.participants || {}).sort(
+                              (a, b) => (a.joinedAt || 0) - (b.joinedAt || 0)
+                            );
+                            const isCurrentRoom = activeRoomId === room.id;
+                            const isActiveRoom = participantsList.length > 0 || isCurrentRoom;
+                            const isViewingRoom =
+                              activeMainSection === 'meetings' && isCurrentRoom && !isRoomMinimized;
+
+                            return (
+                              <div key={room.id} className="space-y-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleQuickJoinMeetingRoom(room)}
+                                  title={
+                                    isCurrentRoom
+                                      ? `${room.title} (Đang tham gia — bấm để mở phòng)`
+                                      : participantsList.length > 0
+                                      ? `${room.title} (${participantsList.length} người đang họp — bấm để vào nhanh)`
+                                      : `${room.title} — bấm để vào phòng nhanh`
+                                  }
+                                  className={`w-full h-[30px] px-2 rounded-[7px] flex items-center justify-between gap-1.5 text-[12.5px] transition-all duration-150 cursor-pointer group ${
+                                    isViewingRoom
+                                      ? 'bg-[rgba(10,177,133,0.12)] dark:bg-[#0AB185]/15 text-[#088E6A] dark:text-[#34D399] font-semibold'
+                                      : isCurrentRoom
+                                      ? 'bg-[rgba(10,177,133,0.08)] dark:bg-[#0AB185]/10 text-[#088E6A] dark:text-[#34D399] font-semibold'
+                                      : isActiveRoom
+                                      ? 'text-[#1D202A] dark:text-[#E8EAED] font-medium hover:bg-[rgba(73,82,106,0.06)] dark:hover:bg-[#292A2D]'
+                                      : 'text-[#838899] dark:text-[#9AA0A6] font-normal hover:bg-[rgba(73,82,106,0.05)] dark:hover:bg-[#292A2D] hover:text-[#1D202A] dark:hover:text-[#E8EAED]'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="truncate leading-tight">{room.title}</span>
+                                  </div>
+
+                                  {isCurrentRoom && callStartedAt ? (
+                                    <span className="text-[10.5px] font-mono font-semibold text-[#0AB185] tabular-nums shrink-0">
+                                      {formatMiniCallDuration(miniCallElapsedSec)}
+                                    </span>
+                                  ) : participantsList.length > 0 ? (
+                                    <span className="min-w-[16px] h-[16px] px-1 rounded-full bg-[#0AB185]/15 text-[#088E6A] dark:text-[#34D399] text-[10px] font-bold inline-flex items-center justify-center tabular-nums shrink-0">
+                                      {participantsList.length}
+                                    </span>
+                                  ) : null}
+                                </button>
+
+                                {/* Live Participants nested right beneath this room (Discord style) */}
+                                {participantsList.length > 0 && (
+                                  <div className="pl-4 pr-1 space-y-0.5 pb-1">
+                                    {participantsList.map((p) => {
+                                      const userObj = usersByAccountMap.get(
+                                        (p.account || '').toLowerCase()
+                                      );
+                                      const isSpeaking = speakingPeerIds.has(p.peerId);
+                                      const isMe =
+                                        currentUser?.account &&
+                                        p.account?.toLowerCase() ===
+                                          currentUser.account.toLowerCase();
+
+                                      return (
+                                        <button
+                                          key={p.peerId}
+                                          type="button"
+                                          onClick={() => handleQuickJoinMeetingRoom(room)}
+                                          title={`${p.name || p.account} (@${p.account})${
+                                            p.isScreenSharing ? ' · Đang chia sẻ màn hình' : ''
+                                          }${p.isMuted ? ' · Đang tắt mic' : ''}`}
+                                          className="w-full h-[26px] px-1.5 rounded-[6px] flex items-center justify-between gap-1.5 hover:bg-[rgba(73,82,106,0.05)] dark:hover:bg-[#292A2D] transition cursor-pointer text-left"
+                                        >
+                                          <div className="flex items-center gap-2 min-w-0">
+                                            <div
+                                              className={`rounded-full shrink-0 transition-shadow ${
+                                                isSpeaking
+                                                  ? 'ring-[1.5px] ring-[#0AB185]'
+                                                  : ''
+                                              }`}
+                                            >
+                                              <UserAvatar
+                                                user={userObj}
+                                                account={p.account}
+                                                name={p.name}
+                                                avatarUrl={p.avatar}
+                                                size="custom"
+                                                shape="circle"
+                                                className="w-[18px] h-[18px]"
+                                              />
+                                            </div>
+                                            <span
+                                              className={`text-[12px] truncate leading-tight ${
+                                                isSpeaking
+                                                  ? 'text-[#088E6A] dark:text-[#34D399] font-semibold'
+                                                  : isMe
+                                                  ? 'text-[#1D202A] dark:text-[#E8EAED] font-medium'
+                                                  : 'text-[#666C7E] dark:text-[#BDC1C6] font-normal'
+                                              }`}
+                                            >
+                                              {p.name || p.account}
+                                            </span>
+                                          </div>
+
+                                          {/* Live member status micro-icons */}
+                                          <div className="flex items-center gap-1 shrink-0">
+                                            {p.isHandRaised && (
+                                              <Hand className="w-3 h-3 text-[#FFA940]" />
+                                            )}
+                                            {p.isScreenSharing && (
+                                              <Monitor className="w-3 h-3 text-[#1890FF]" />
+                                            )}
+                                            {p.isCameraOn && (
+                                              <Video className="w-3 h-3 text-[#40A9FF]" />
+                                            )}
+                                            {p.isMuted && (
+                                              <MicOff className="w-3 h-3 text-[#A2A6B4] dark:text-[#787D85]" />
+                                            )}
+                                          </div>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </>
             )}

@@ -18,7 +18,6 @@ import { UserManagementView } from './UserManagementView';
 import { ResourceManagerView } from './ResourceManagerView';
 import { MeetingsView } from './MeetingsView';
 import { FloatingMeetingBar } from './FloatingMeetingBar';
-import { canAccessMeetings } from '../types/meeting';
 import { TaskModal } from './TaskModal';
 import { TaskDetailModal } from './TaskDetailModal';
 import { TaskDiscussionModal } from './TaskDiscussionModal';
@@ -106,7 +105,10 @@ function getInitialAwardsSubTab(): 'LEADERBOARD' | 'BONUS_MINUS' {
 }
 
 function MainApp() {
-  const { authSession, isAuthHandoffInProgress, tasks, weeklyArchives } = useApp();
+  const { authSession, isAuthHandoffInProgress, tasks, weeklyArchives, hasPermission } = useApp();
+  const canUseMeetingsForSession = hasPermission('meeting_access', authSession);
+  const canUseMeetingsRef = React.useRef(canUseMeetingsForSession);
+  canUseMeetingsRef.current = canUseMeetingsForSession;
   const [activeMainSection, setActiveMainSection] = useState<MainSectionType>(getInitialMainSection);
   const [activeTaskTab, setActiveTaskTab] = useState<string>(getInitialTaskTab);
   const [activeUserSubTab, setActiveUserSubTab] = useState<UserSubTabType>(getInitialUserSubTab);
@@ -480,7 +482,7 @@ function MainApp() {
       postLoginRedirectRef.current = null;
     }
 
-    const allowMeetingsForSession = canAccessMeetings(authSession);
+    const allowMeetingsForSession = canUseMeetingsForSession;
     const safeInitialSection =
       activeMainSection === 'meetings' && !allowMeetingsForSession ? 'tasks' : activeMainSection;
     if (safeInitialSection !== activeMainSection) {
@@ -530,7 +532,7 @@ function MainApp() {
         return;
       }
 
-      if (parsed.section === 'meetings' && !allowMeetingsForSession) {
+      if (parsed.section === 'meetings' && !canUseMeetingsRef.current) {
         const fallback = getPagePath('tasks', 'schedule');
         setActiveMainSection('tasks');
         setActiveTaskTab('schedule');
@@ -819,8 +821,8 @@ function MainApp() {
                 </div>
               )}
 
-              {/* MAIN SECTION 2: MEETINGS (Pilot allowlist: LichDT & QuynhNV) */}
-              {activeMainSection === 'meetings' && canAccessMeetings(authSession) && (
+              {/* MAIN SECTION 2: MEETINGS (Configurable via Admin -> Phân quyền) */}
+              {activeMainSection === 'meetings' && canUseMeetingsForSession && (
                 <div>
                   <MeetingsView
                     isActive={activeMainSection === 'meetings'}
@@ -949,7 +951,7 @@ function MainApp() {
       )}
 
       {/* Persistent Floating Meeting Bar (stays alive when switching to other tabs!) */}
-      {authSession && canAccessMeetings(authSession) && (
+      {authSession && canUseMeetingsForSession && (
         <FloatingMeetingBar
           isOnMeetingsTab={activeMainSection === 'meetings'}
           onReturnToMeeting={() => handleSetActiveMainSection('meetings')}

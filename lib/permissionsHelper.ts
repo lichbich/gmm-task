@@ -3,7 +3,7 @@ import { UserRole, User } from '../types/task';
 export interface SystemFeatureDefinition {
   id: string;
   key: string;
-  category: 'ai' | 'tasks' | 'tickets' | 'admin';
+  category: 'ai' | 'meetings' | 'tasks' | 'tickets' | 'admin';
   categoryName: string;
   name: string;
   description: string;
@@ -14,6 +14,7 @@ export interface SystemFeatureDefinition {
 
 export const SYSTEM_FEATURE_CATEGORIES = [
   { key: 'ai', name: '🤖 Trí Tuệ Nhân Tạo (AI Intelligence)', color: 'purple' },
+  { key: 'meetings', name: '🎥 Giao Tiếp & Phòng Họp', color: 'emerald' },
   { key: 'tasks', name: '📋 Quản Lý Task & Tiến Độ', color: 'blue' },
   { key: 'tickets', name: '🎫 Yêu Cầu Phối Hợp (Tickets)', color: 'amber' },
   { key: 'admin', name: '⚙️ Quản Trị Hệ Thống (Admin)', color: 'rose' },
@@ -40,6 +41,18 @@ export const SYSTEM_FEATURES: SystemFeatureDefinition[] = [
     description: 'Tự động tạo báo cáo tổng hợp tiến độ tuần, phân tích điểm nghẽn, hiệu suất và đề xuất hành động bằng AI.',
     defaultRoles: ['Admin'],
     defaultAccounts: ['admin', 'LichDT', 'QuynhNV', 'NhiHT'],
+  },
+
+  // 1.5. Meetings & Voice/Video Communication
+  {
+    id: 'feat-meeting-access',
+    key: 'meeting_access',
+    category: 'meetings',
+    categoryName: 'Giao Tiếp & Phòng Họp',
+    name: 'Truy Cập Phòng Họp',
+    description: 'Hiển thị mục Phòng Họp trên Sidebar, tham gia gọi thoại/video, chia sẻ màn hình, chat và ghi biên bản họp.',
+    defaultRoles: ['Admin'],
+    defaultAccounts: ['admin', 'LichDT', 'QuynhNV', 'KhanhTP'],
   },
 
   // 2. Task Management

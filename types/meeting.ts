@@ -1,17 +1,25 @@
+import type { User } from './task';
+import {
+  checkUserSystemPermission,
+  type SystemPermissionsMatrix,
+} from '../lib/permissionsHelper';
+
 export type MeetingRoomKind = 'team' | 'all-hands' | 'urgent' | 'transfer';
 
-// Temporary pilot allowlist for testing Meetings before opening to all members.
-// Set to `null` (or remove check) when ready to publicize to everyone.
-export const MEETING_BETA_ALLOWED_ACCOUNTS: readonly string[] | null = [
+// Default accounts with Meeting access (configurable dynamically in Admin -> Phân quyền).
+export const MEETING_BETA_ALLOWED_ACCOUNTS: readonly string[] = [
+  'admin',
   'lichdt',
   'quynhnv',
+  'khanhtp',
 ];
 
-export function canAccessMeetings(user?: { account?: string } | null): boolean {
+export function canAccessMeetings(
+  user?: Partial<User> | null,
+  systemPermissions?: SystemPermissionsMatrix | null
+): boolean {
   if (!user?.account) return false;
-  if (!MEETING_BETA_ALLOWED_ACCOUNTS) return true;
-  const acc = user.account.trim().toLowerCase();
-  return MEETING_BETA_ALLOWED_ACCOUNTS.includes(acc);
+  return checkUserSystemPermission(user as User, 'meeting_access', systemPermissions);
 }
 
 export interface MeetingPublishedTrack {
