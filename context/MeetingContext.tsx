@@ -9,7 +9,7 @@ import React, {
   useCallback,
   useMemo,
 } from 'react';
-import { loadRnnoise, RnnoiseWorkletNode } from '@sapphi-red/web-noise-suppressor';
+import type { RnnoiseWorkletNode } from '@sapphi-red/web-noise-suppressor';
 import { onDisconnect } from 'firebase/database';
 import {
   database,
@@ -254,16 +254,22 @@ const RNNOISE_SIMD_WASM_URL = '/audio/rnnoise/rnnoise_simd.wasm';
 const MIC_TEST_MAX_SEC = 5;
 
 // Module-level WASM binary cache so rejoining rooms initializes RNNoise instantaneously
+// Uses dynamic import so `@sapphi-red/web-noise-suppressor` (which extends browser-only
+// `AudioWorkletNode` at module evaluation time) is NEVER loaded during Next.js SSR/prerender.
 let cachedRnnoiseWasmPromise: Promise<ArrayBuffer> | null = null;
 function getRnnoiseWasmBinary(): Promise<ArrayBuffer> {
   if (!cachedRnnoiseWasmPromise) {
-    cachedRnnoiseWasmPromise = loadRnnoise({
-      url: RNNOISE_WASM_URL,
-      simdUrl: RNNOISE_SIMD_WASM_URL,
-    }).catch((err) => {
-      cachedRnnoiseWasmPromise = null;
-      throw err;
-    });
+    cachedRnnoiseWasmPromise = import('@sapphi-red/web-noise-suppressor')
+      .then(({ loadRnnoise }) =>
+        loadRnnoise({
+          url: RNNOISE_WASM_URL,
+          simdUrl: RNNOISE_SIMD_WASM_URL,
+        })
+      )
+      .catch((err) => {
+        cachedRnnoiseWasmPromise = null;
+        throw err;
+      });
   }
   return cachedRnnoiseWasmPromise;
 }
@@ -891,8 +897,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     try {
-      const [wasmBinary] = await Promise.all([
+      const [wasmBinary, suppressorMod] = await Promise.all([
         getRnnoiseWasmBinary(),
+        import('@sapphi-red/web-noise-suppressor'),
         rnnoiseWorkletLoadedCtxRef.current.has(ctx)
           ? Promise.resolve()
           : ctx.audioWorklet.addModule(RNNOISE_WORKLET_URL).then(() => {
@@ -908,7 +915,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return rnnoiseNodeRef.current;
       }
 
-      const node = new RnnoiseWorkletNode(ctx, {
+      const node = new suppressorMod.RnnoiseWorkletNode(ctx, {
         maxChannels: 1,
         wasmBinary: wasmBinary.slice(0),
       });
