@@ -3,9 +3,9 @@
 /**
  * Client-side meeting media processor ($0 server cost, 0 video bytes uploaded to Vercel).
  * Extracts ONLY the speech audio track from any `.webm` / `.mp4` / `.mp3` / `.wav` / `.m4a` / `.ogg`
- * recording locally in the browser, downsamples to 12kHz Mono PCM WAV (~24 KB/s),
- * skips silent segments, and splits into <= 2.2MB standalone WAV chunks that always stay
- * strictly within Vercel's 4.5MB serverless request body limit.
+ * locally in the browser, resamples to 16kHz Mono, compresses to 24kbps MP3 (~0.18 MB/min — 8x smaller
+ * than WAV!), skips silent stretches, and splits into ~19-minute chunks (~3.4 MB binary each) so even
+ * a 1-hour meeting only needs 3–4 lightweight requests on Vercel Hobby (4.5 MB body cap).
  */
 
 export interface ExtractedAudioChunk {
@@ -21,9 +21,12 @@ export interface ExtractedMeetingAudioResult {
   skippedSilentChunks: number;
 }
 
-const TARGET_SAMPLE_RATE = 12000; // 12kHz -> 6kHz audio bandwidth (crystal-clear Vietnamese speech & IT terms)
-const CHUNK_DURATION_SEC = 90; // 90s * 12000 * 2 bytes = 2.16 MB raw (~2.88 MB base64, safely < 4.5MB Vercel limit)
-const SILENCE_RMS_THRESHOLD = 0.0015;
+const TARGET_SAMPLE_RATE = 16000; // Native 16kHz speech rate (MPEG-2 Layer III compliant)
+const MP3_KBPS = 24; // 3 KB/sec = 0.18 MB/min — crisp Vietnamese voice & IT acronyms
+const MP3_CHUNK_DURATION_SEC = 19 * 60; // 19 minutes = ~3.42 MB binary (safely under 4.5MB Vercel limit)
+const WAV_FALLBACK_CHUNK_SEC = 110; // ~3.5 MB binary at 16kHz Mono 16-bit WAV if MP3 encoder fails
+const SILENCE_RMS_THRESHOLD = 0.003; // Windowed peak RMS threshold below which a segment has no audible speech
+const ENCODE_BLOCK_SIZE = 1152;
 
 function writeAsciiString(view: DataView, offset: number, str: string) {
   for (let i = 0; i < str.length; i++) {
@@ -33,26 +36,21 @@ function writeAsciiString(view: DataView, offset: number, str: string) {
 
 function encodeMonoFloat32ToWavBlob(samples: Float32Array, sampleRate: number): Blob {
   const numSamples = samples.length;
-  const dataSize = numSamples * 2; // 16-bit PCM
+  const dataSize = numSamples * 2;
   const buffer = new ArrayBuffer(44 + dataSize);
   const view = new DataView(buffer);
 
-  // RIFF header
   writeAsciiString(view, 0, 'RIFF');
   view.setUint32(4, 36 + dataSize, true);
   writeAsciiString(view, 8, 'WAVE');
-
-  // fmt chunk
   writeAsciiString(view, 12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // AudioFormat = PCM
-  view.setUint16(22, 1, true); // NumChannels = 1 (Mono)
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true); // ByteRate
-  view.setUint16(32, 2, true); // BlockAlign
-  view.setUint16(34, 16, true); // BitsPerSample
-
-  // data chunk
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
   writeAsciiString(view, 36, 'data');
   view.setUint32(40, dataSize, true);
 
@@ -66,18 +64,104 @@ function encodeMonoFloat32ToWavBlob(samples: Float32Array, sampleRate: number): 
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-function computeRms(samples: Float32Array): number {
-  if (samples.length === 0) return 0;
-  let sumSq = 0;
-  // Stride by 4 for instant speed on long buffers
-  const step = 4;
-  let count = 0;
-  for (let i = 0; i < samples.length; i += step) {
-    const v = samples[i];
-    sumSq += v * v;
-    count += 1;
+function float32ToInt16(samples: Float32Array): Int16Array {
+  const out = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
   }
-  return count > 0 ? Math.sqrt(sumSq / count) : 0;
+  return out;
+}
+
+async function encodeMonoFloat32ToMp3Blob(
+  samples: Float32Array,
+  sampleRate: number,
+  onProgressPct?: (pct: number) => void
+): Promise<Blob> {
+  const { Mp3Encoder } = await import('@breezystack/lamejs');
+  const encoder = new Mp3Encoder(1, sampleRate, MP3_KBPS);
+  const int16 = float32ToInt16(samples);
+  const mp3Parts: BlobPart[] = [];
+
+  const totalSamples = int16.length;
+  let blocksSinceYield = 0;
+
+  for (let i = 0; i < totalSamples; i += ENCODE_BLOCK_SIZE) {
+    const slice = int16.subarray(i, Math.min(i + ENCODE_BLOCK_SIZE, totalSamples));
+    const encoded = encoder.encodeBuffer(slice);
+    if (encoded.length > 0) {
+      mp3Parts.push(new Uint8Array(encoded));
+    }
+    blocksSinceYield += 1;
+    // Yield periodically so UI progress stays smooth and never freezes on 1–2 hour recordings
+    if (blocksSinceYield >= 220) {
+      blocksSinceYield = 0;
+      onProgressPct?.(Math.min(99, Math.round((i / totalSamples) * 100)));
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  const flushed = encoder.flush();
+  if (flushed.length > 0) {
+    mp3Parts.push(new Uint8Array(flushed));
+  }
+  onProgressPct?.(100);
+
+  return new Blob(mp3Parts, { type: 'audio/mpeg' });
+}
+
+/**
+ * Computes the peak 250ms-window RMS across a Float32 PCM buffer.
+ * Using windowed peak RMS (instead of whole-file average RMS) ensures a 10-second spoken sentence
+ * inside a 19-minute chunk is ALWAYS detected, while pure muted silence / faint fan hum is rejected!
+ */
+function computePeakWindowRms(samples: Float32Array, sampleRate: number): number {
+  if (samples.length === 0) return 0;
+  const winLen = Math.max(256, Math.floor(sampleRate * 0.25)); // 250ms windows
+  let maxRms = 0;
+  for (let start = 0; start < samples.length; start += winLen) {
+    const end = Math.min(start + winLen, samples.length);
+    let sumSq = 0;
+    let count = 0;
+    for (let i = start; i < end; i += 4) {
+      const v = samples[i];
+      sumSq += v * v;
+      count += 1;
+    }
+    if (count > 0) {
+      const rms = Math.sqrt(sumSq / count);
+      if (rms > maxRms) maxRms = rms;
+    }
+  }
+  return maxRms;
+}
+
+/**
+ * Fast client-side check (~20ms) verifying whether an audio/video Blob actually contains
+ * audible speech rather than muted digital silence (prevents sending silent clips to Gemini).
+ */
+export async function checkBlobHasAudibleSpeech(blob: Blob): Promise<boolean> {
+  if (typeof window === 'undefined' || !blob || blob.size === 0) return false;
+  const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+  if (!AudioCtx) return true; // Fail open if Web Audio unavailable
+  const ctx = new AudioCtx();
+  try {
+    const buf = await blob.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(buf.slice(0));
+    let peak = 0;
+    for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+      const r = computePeakWindowRms(decoded.getChannelData(ch), decoded.sampleRate);
+      if (r > peak) peak = r;
+    }
+    return peak >= SILENCE_RMS_THRESHOLD;
+  } catch {
+    // If browser cannot decode a specific container format directly, let server AI evaluate it
+    return true;
+  } finally {
+    try {
+      await ctx.close();
+    } catch {}
+  }
 }
 
 export function formatMmSs(totalSec: number): string {
@@ -87,7 +171,7 @@ export function formatMmSs(totalSec: number): string {
   return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
-export async function extractSpeechWavChunksFromFile(
+export async function extractSpeechAudioChunksFromFile(
   file: File,
   onStatus?: (status: string) => void
 ): Promise<ExtractedMeetingAudioResult> {
@@ -124,73 +208,86 @@ export async function extractSpeechWavChunksFromFile(
     throw new Error('File ghi âm quá ngắn hoặc không có dữ liệu âm thanh.');
   }
 
-  // Resample to lightweight 12kHz Mono (fallback 16kHz if browser rejects 12kHz)
-  onStatus?.('Đang nén âm thanh giọng nói ngay trên trình duyệt...');
-  let targetRate = TARGET_SAMPLE_RATE;
-  let renderedBuffer: AudioBuffer;
+  onStatus?.('Đang chuẩn hóa âm thanh giọng nói 16kHz Mono...');
+  const frameCount = Math.max(1, Math.ceil(durationSec * TARGET_SAMPLE_RATE));
+  const offline = new OfflineCtx(1, frameCount, TARGET_SAMPLE_RATE);
+  const src = offline.createBufferSource();
+  src.buffer = decoded;
+  src.connect(offline.destination);
+  src.start(0);
+  const renderedBuffer = await offline.startRendering();
+  const monoSamples = renderedBuffer.getChannelData(0);
+
+  // Try ultra-compact 24kbps MP3 encoding first (~19 min per ~3.4MB chunk!)
   try {
-    const frameCount = Math.max(1, Math.ceil(durationSec * targetRate));
-    const offline = new OfflineCtx(1, frameCount, targetRate);
-    const src = offline.createBufferSource();
-    src.buffer = decoded;
-    src.connect(offline.destination);
-    src.start(0);
-    renderedBuffer = await offline.startRendering();
-  } catch {
-    targetRate = 16000;
-    const frameCount = Math.max(1, Math.ceil(durationSec * targetRate));
-    const offline = new OfflineCtx(1, frameCount, targetRate);
-    const src = offline.createBufferSource();
-    src.buffer = decoded;
-    src.connect(offline.destination);
-    src.start(0);
-    renderedBuffer = await offline.startRendering();
+    const samplesPerChunk = MP3_CHUNK_DURATION_SEC * TARGET_SAMPLE_RATE;
+    const totalChunkCount = Math.max(1, Math.ceil(monoSamples.length / samplesPerChunk));
+    const chunks: ExtractedAudioChunk[] = [];
+    let skippedSilentChunks = 0;
+
+    for (let idx = 0; idx < totalChunkCount; idx++) {
+      const startIdx = idx * samplesPerChunk;
+      const endIdx = Math.min(startIdx + samplesPerChunk, monoSamples.length);
+      const slice = monoSamples.subarray(startIdx, endIdx);
+      const startSec = startIdx / TARGET_SAMPLE_RATE;
+      const endSec = endIdx / TARGET_SAMPLE_RATE;
+      if (endSec - startSec < 0.5) continue;
+
+      const peakRms = computePeakWindowRms(slice, TARGET_SAMPLE_RATE);
+      if (peakRms < SILENCE_RMS_THRESHOLD) {
+        skippedSilentChunks += 1;
+        continue;
+      }
+
+      const mp3Blob = await encodeMonoFloat32ToMp3Blob(slice, TARGET_SAMPLE_RATE, (pct) => {
+        const overallPct = Math.min(99, Math.round(((idx + pct / 100) / totalChunkCount) * 100));
+        onStatus?.(`Đang nén giọng nói MP3 trên máy (${overallPct}%)...`);
+      });
+
+      chunks.push({
+        blob: mp3Blob,
+        mimeType: 'audio/mpeg',
+        startSec,
+        endSec,
+      });
+    }
+
+    return {
+      chunks,
+      durationSec,
+      skippedSilentChunks,
+    };
+  } catch (mp3Err) {
+    console.warn('[MeetingAudio] MP3 encode fallback to WAV:', mp3Err);
   }
 
-  const monoSamples = renderedBuffer.getChannelData(0);
-  // Adjust chunk length so each WAV stays <= 2.2MB even at 16kHz fallback
-  const maxChunkSec = targetRate <= 12000 ? CHUNK_DURATION_SEC : 68;
-  const samplesPerChunk = maxChunkSec * targetRate;
-
-  const chunks: ExtractedAudioChunk[] = [];
+  // Fallback to 16kHz Mono WAV chunks if MP3 encoder unavailable
+  const wavSamplesPerChunk = WAV_FALLBACK_CHUNK_SEC * TARGET_SAMPLE_RATE;
+  const fallbackChunks: ExtractedAudioChunk[] = [];
   let skippedSilentChunks = 0;
 
-  for (let startIdx = 0; startIdx < monoSamples.length; startIdx += samplesPerChunk) {
-    const endIdx = Math.min(startIdx + samplesPerChunk, monoSamples.length);
+  for (let startIdx = 0; startIdx < monoSamples.length; startIdx += wavSamplesPerChunk) {
+    const endIdx = Math.min(startIdx + wavSamplesPerChunk, monoSamples.length);
     const slice = monoSamples.subarray(startIdx, endIdx);
-    const startSec = startIdx / targetRate;
-    const endSec = endIdx / targetRate;
-
+    const startSec = startIdx / TARGET_SAMPLE_RATE;
+    const endSec = endIdx / TARGET_SAMPLE_RATE;
     if (endSec - startSec < 0.5) continue;
 
-    const rms = computeRms(slice);
-    if (rms < SILENCE_RMS_THRESHOLD) {
+    if (computePeakWindowRms(slice, TARGET_SAMPLE_RATE) < SILENCE_RMS_THRESHOLD) {
       skippedSilentChunks += 1;
       continue;
     }
 
-    const wavBlob = encodeMonoFloat32ToWavBlob(slice, targetRate);
-    chunks.push({
-      blob: wavBlob,
+    fallbackChunks.push({
+      blob: encodeMonoFloat32ToWavBlob(slice, TARGET_SAMPLE_RATE),
       mimeType: 'audio/wav',
       startSec,
       endSec,
     });
   }
 
-  // If the entire audio was ultra-quiet, keep the first chunk so AI can still attempt analysis
-  if (chunks.length === 0 && monoSamples.length > 0) {
-    const firstSlice = monoSamples.subarray(0, Math.min(samplesPerChunk, monoSamples.length));
-    chunks.push({
-      blob: encodeMonoFloat32ToWavBlob(firstSlice, targetRate),
-      mimeType: 'audio/wav',
-      startSec: 0,
-      endSec: firstSlice.length / targetRate,
-    });
-  }
-
   return {
-    chunks,
+    chunks: fallbackChunks,
     durationSec,
     skippedSilentChunks,
   };

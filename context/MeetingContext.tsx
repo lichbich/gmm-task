@@ -23,7 +23,8 @@ import {
 } from '../lib/firebase';
 import { useApp } from './AppContext';
 import {
-  extractSpeechWavChunksFromFile,
+  extractSpeechAudioChunksFromFile,
+  checkBlobHasAudibleSpeech,
   formatMmSs,
   type ExtractedAudioChunk,
 } from '../lib/meetingAudioProcessor';
@@ -148,7 +149,8 @@ interface MeetingContextValue {
   updateSharedNotes: (notes: string) => void;
   startLocalRecording: () => Promise<void>;
   stopLocalRecording: () => void;
-  toggleAiAudioCapture: () => void;
+  toggleAiAudioCapture: () => Promise<'started' | 'stopped-with-audio' | 'stopped-empty'>;
+  downloadAiRecording: () => void;
   generateAiSummary: () => Promise<MeetingSummaryRecord | null>;
   generateAiSummaryFromFile: (
     file: File,
@@ -234,7 +236,8 @@ async function fetchIceServers(): Promise<RTCIceServer[]> {
   return [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
 }
 
-const GEMINI_INLINE_MAX_BYTES = 2_400_000; // <= 2.4MB raw -> <= 3.2MB base64 (strictly < 4.5MB Vercel limit)
+const BINARY_UPLOAD_MAX_BYTES = 3_800_000; // <= 3.8MB binary via FormData (safely < 4.5MB Vercel limit)
+const LIVE_AI_SEGMENT_MS = 19 * 60 * 1000; // 19-min rolling Opus segments (~2.85MB each at 20kbps)
 
 function isTextMeetingFile(file: File): boolean {
   const lower = (file.name || '').toLowerCase();
@@ -249,7 +252,7 @@ function isTextMeetingFile(file: File): boolean {
 }
 
 function isPureSmallAudioFile(file: File): boolean {
-  if (file.size > GEMINI_INLINE_MAX_BYTES) return false;
+  if (file.size > BINARY_UPLOAD_MAX_BYTES) return false;
   const type = (file.type || '').split(';')[0].trim().toLowerCase();
   const lower = (file.name || '').toLowerCase();
   return (
@@ -260,6 +263,42 @@ function isPureSmallAudioFile(file: File): boolean {
     lower.endsWith('.ogg') ||
     lower.endsWith('.opus')
   );
+}
+
+async function postSummarizeRequest(
+  payload: Record<string, any>,
+  audioBlob?: Blob | null,
+  audioMimeType?: string
+): Promise<any> {
+  let res: Response;
+  if (audioBlob && audioBlob.size > 0) {
+    const fd = new FormData();
+    const cleanMime = (audioMimeType || audioBlob.type || 'audio/mpeg').split(';')[0].trim();
+    const ext = cleanMime.includes('webm')
+      ? 'webm'
+      : cleanMime.includes('wav')
+      ? 'wav'
+      : cleanMime.includes('ogg')
+      ? 'ogg'
+      : 'mp3';
+    fd.append('payload', JSON.stringify({ ...payload, audioMimeType: cleanMime }));
+    fd.append('audio', audioBlob, `segment.${ext}`);
+    res = await fetch('/api/meetings/summarize', {
+      method: 'POST',
+      body: fd,
+    });
+  } else {
+    res = await fetch('/api/meetings/summarize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || 'Không thể tổng hợp biên bản AI.');
+  }
+  return data;
 }
 
 async function transcribeAudioChunksOnServer(
@@ -274,24 +313,17 @@ async function transcribeAudioChunksOnServer(
     const ch = chunks[i];
     const rangeLabel = `${formatMmSs(ch.startSec)} – ${formatMmSs(ch.endSec)}`;
     onStatus?.(`AI đang nghe đoạn ${i + 1}/${chunks.length} (${rangeLabel})...`);
-    const base64 = await blobToBase64(ch.blob);
-    const res = await fetch('/api/meetings/summarize', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const data = await postSummarizeRequest(
+      {
         mode: 'transcribe-chunk',
-        audioBase64: base64,
-        audioMimeType: ch.mimeType || 'audio/wav',
         chunkRangeLabel: rangeLabel,
         participants,
         knownMembers,
         speakerTimeline,
-      }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data?.error || `Lỗi khi AI phân tích đoạn ${i + 1}/${chunks.length}.`);
-    }
+      },
+      ch.blob,
+      ch.mimeType || 'audio/mpeg'
+    );
     const text = String(data?.transcript || '').trim();
     if (text) {
       transcripts.push(`[${rangeLabel}]\n${text}`);
@@ -719,6 +751,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const aiAudioRecorderRef = useRef<MediaRecorder | null>(null);
   const aiAudioChunksRef = useRef<Blob[]>([]);
+  const aiAudioSegmentsRef = useRef<ExtractedAudioChunk[]>([]);
+  const aiAudioRotateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aiSegmentStartSecRef = useRef<number>(0);
   const aiCaptureStartedAtRef = useRef<number>(0);
   const aiSpeakerTimelineRef = useRef<Array<{ speaker: string; startSec: number; endSec: number }>>([]);
   const activeParticipantsByPeerRef = useRef<Record<string, MeetingParticipant>>({});
@@ -2652,15 +2687,48 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, []);
 
-  const stopAiAudioCapture = useCallback(() => {
-    const rec = aiAudioRecorderRef.current;
-    if (rec && rec.state !== 'inactive') {
-      try {
-        rec.stop();
-      } catch {}
+  const stopAiAudioCapture = useCallback((): Promise<boolean> => {
+    if (aiAudioRotateTimerRef.current) {
+      clearTimeout(aiAudioRotateTimerRef.current);
+      aiAudioRotateTimerRef.current = null;
     }
+    const rec = aiAudioRecorderRef.current;
     aiAudioRecorderRef.current = null;
     setIsAiAudioCapturing(false);
+
+    if (!rec || rec.state === 'inactive') {
+      const hasAudio = aiAudioSegmentsRef.current.length > 0 || aiAudioChunksRef.current.length > 0;
+      if (hasAudio) setHasCapturedAiAudio(true);
+      return Promise.resolve(hasAudio);
+    }
+
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        const hasAudio = aiAudioSegmentsRef.current.length > 0;
+        setHasCapturedAiAudio(hasAudio);
+        resolve(hasAudio);
+      };
+
+      const prevOnStop = rec.onstop;
+      rec.onstop = (ev) => {
+        try {
+          if (typeof prevOnStop === 'function') {
+            prevOnStop.call(rec, ev);
+          }
+        } catch {}
+        finish();
+      };
+
+      try {
+        rec.stop();
+      } catch {
+        finish();
+      }
+      setTimeout(finish, 450);
+    });
   }, []);
 
   // Leave current room cleanly and tear down WebRTC + timers
@@ -2809,6 +2877,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     midToRemoteMetaRef.current.clear();
     remoteMediaRef.current = {};
     aiAudioChunksRef.current = [];
+    aiAudioSegmentsRef.current = [];
+    aiSpeakerTimelineRef.current = [];
+    aiCaptureStartedAtRef.current = 0;
 
     setActiveRoomId(null);
     setIsRoomMinimized(false);
@@ -3130,45 +3201,6 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         isJoiningRef.current = false;
         if (!isSpeakerMuted) {
           playMeetingJoinSound();
-        }
-
-        // Auto-start lightweight 24kbps Opus audio capture for AI Meeting Notes so the full spoken
-        // conversation is captured automatically (user can still pause/stop anytime in Ghi chú tab).
-        try {
-          const mixer = ensureAudioMixer();
-          if (
-            mixer?.dest?.stream &&
-            mixer.dest.stream.getAudioTracks().length > 0 &&
-            typeof MediaRecorder !== 'undefined' &&
-            !aiAudioRecorderRef.current
-          ) {
-            const aiMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-              ? 'audio/webm;codecs=opus'
-              : 'audio/webm';
-            aiAudioChunksRef.current = [];
-            aiCaptureStartedAtRef.current = Date.now();
-            aiSpeakerTimelineRef.current = [];
-            const aiRec = new MediaRecorder(mixer.dest.stream, {
-              mimeType: aiMime,
-              audioBitsPerSecond: 24_000,
-            });
-            aiRec.ondataavailable = (e) => {
-              if (e.data && e.data.size > 0) {
-                aiAudioChunksRef.current.push(e.data);
-              }
-            };
-            aiRec.onstop = () => {
-              if (aiAudioChunksRef.current.length > 0) {
-                setHasCapturedAiAudio(true);
-              }
-            };
-            aiRec.start(2000);
-            aiAudioRecorderRef.current = aiRec;
-            setIsAiAudioCapturing(true);
-            setHasCapturedAiAudio(false);
-          }
-        } catch (aiCapErr) {
-          console.warn('[Meeting] Auto AI audio capture skipped:', aiCapErr);
         }
 
         // 6. Start heartbeat & voice-activity detection loop
@@ -3842,61 +3874,133 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [isRecording, ensureAudioMixer, stopLocalRecording, activeRoom?.title, attachAuxiliaryAudioToMixer]);
 
-  // Toggle lightweight Opus audio capture specifically for Gemini AI Vietnamese Meeting Notes ($0)
-  const toggleAiAudioCapture = useCallback(() => {
-    if (isAiAudioCapturing) {
-      stopAiAudioCapture();
-      if (aiAudioChunksRef.current.length > 0) {
-        setHasCapturedAiAudio(true);
+  // Start one clean standalone Opus segment (auto-rotates every 19 min so every segment is <= 3MB!)
+  const startAiRecordSegment = useCallback(
+    (stream: MediaStream, segmentStartSec: number) => {
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : 'audio/webm';
+
+      aiAudioChunksRef.current = [];
+      aiSegmentStartSecRef.current = segmentStartSec;
+
+      const rec = new MediaRecorder(stream, {
+        mimeType,
+        audioBitsPerSecond: 20_000, // 0.15 MB/min -> 19 min = ~2.85 MB intact Opus .webm!
+      });
+
+      const localChunks: Blob[] = [];
+      rec.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) {
+          localChunks.push(e.data);
+          aiAudioChunksRef.current.push(e.data);
+        }
+      };
+
+      rec.onstop = () => {
+        if (localChunks.length > 0) {
+          const blob = new Blob(localChunks, { type: 'audio/webm' });
+          const endSec =
+            aiCaptureStartedAtRef.current > 0
+              ? Math.max(
+                  segmentStartSec + 1,
+                  Math.round((Date.now() - aiCaptureStartedAtRef.current) / 1000)
+                )
+              : segmentStartSec + 1;
+          aiAudioSegmentsRef.current.push({
+            blob,
+            mimeType: 'audio/webm',
+            startSec: segmentStartSec,
+            endSec,
+          });
+          setHasCapturedAiAudio(true);
+        }
+        aiAudioChunksRef.current = [];
+      };
+
+      rec.start(1500);
+      aiAudioRecorderRef.current = rec;
+
+      // Auto-rotate cleanly every 19 minutes so long 1–2 hour meetings stay under Vercel's 4.5MB cap
+      if (aiAudioRotateTimerRef.current) {
+        clearTimeout(aiAudioRotateTimerRef.current);
       }
-      return;
+      aiAudioRotateTimerRef.current = setTimeout(() => {
+        if (aiAudioRecorderRef.current !== rec) return;
+        const nextStartSec =
+          aiCaptureStartedAtRef.current > 0
+            ? Math.round((Date.now() - aiCaptureStartedAtRef.current) / 1000)
+            : segmentStartSec + Math.round(LIVE_AI_SEGMENT_MS / 1000);
+        try {
+          if (rec.state !== 'inactive') rec.stop();
+        } catch {}
+        startAiRecordSegment(stream, nextStartSec);
+      }, LIVE_AI_SEGMENT_MS);
+    },
+    []
+  );
+
+  // Manual toggle for AI Record (returns state so UI can prompt user to download a copy when stopping)
+  const toggleAiAudioCapture = useCallback(async (): Promise<
+    'started' | 'stopped-with-audio' | 'stopped-empty'
+  > => {
+    if (isAiAudioCapturing) {
+      const hasAudio = await stopAiAudioCapture();
+      return hasAudio ? 'stopped-with-audio' : 'stopped-empty';
     }
 
     const mixer = ensureAudioMixer();
     if (!mixer?.dest?.stream || mixer.dest.stream.getAudioTracks().length === 0) {
-      console.warn('[Meeting] No audio track available for AI capture.');
-      return;
+      console.warn('[Meeting] No audio track available for AI Record.');
+      return 'stopped-empty';
     }
 
     try {
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : 'audio/webm';
       aiAudioChunksRef.current = [];
+      aiAudioSegmentsRef.current = [];
       aiCaptureStartedAtRef.current = Date.now();
       aiSpeakerTimelineRef.current = [];
-      const rec = new MediaRecorder(mixer.dest.stream, {
-        mimeType,
-        audioBitsPerSecond: 24_000, // ~10.8 MB/hour ultra-light Opus speech
-      });
-      rec.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) {
-          aiAudioChunksRef.current.push(e.data);
-        }
-      };
-      rec.onstop = () => {
-        if (aiAudioChunksRef.current.length > 0) {
-          setHasCapturedAiAudio(true);
-        }
-      };
-      rec.start(1500);
-      aiAudioRecorderRef.current = rec;
-      setIsAiAudioCapturing(true);
       setHasCapturedAiAudio(false);
+      startAiRecordSegment(mixer.dest.stream, 0);
+      setIsAiAudioCapturing(true);
+      return 'started';
     } catch (err) {
-      console.warn('[Meeting] Opus audio capture unsupported:', err);
+      console.warn('[Meeting] AI Record unsupported:', err);
+      return 'stopped-empty';
     }
-  }, [isAiAudioCapturing, ensureAudioMixer, stopAiAudioCapture]);
+  }, [isAiAudioCapturing, ensureAudioMixer, stopAiAudioCapture, startAiRecordSegment]);
 
-  // Generate AI Meeting Note via Gemini and persist directly to Firebase `/saho-meetings/summaries`
+  // Download captured AI Record audio (.webm) cleanly to the user's computer
+  const downloadAiRecording = useCallback(() => {
+    const segments = aiAudioSegmentsRef.current;
+    if (segments.length === 0) return;
+
+    const safeTitle =
+      slugifyRoomId(activeRoom?.title || activeRoomIdRef.current || 'meeting') || 'meeting';
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+
+    segments.forEach((seg, idx) => {
+      const url = URL.createObjectURL(seg.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download =
+        segments.length === 1
+          ? `saho-ai-record-${safeTitle}-${stamp}.webm`
+          : `saho-ai-record-${safeTitle}-${stamp}-part${idx + 1}.webm`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    });
+  }, [activeRoom?.title]);
+
+  // Generate AI Meeting Note via Gemini (using 19-min Opus segments via binary FormData!)
   const generateAiSummary = useCallback(async (): Promise<MeetingSummaryRecord | null> => {
     if (!activeRoom || !currentUser || isGeneratingSummary) return null;
 
     setAiSummaryError(null);
     if (isAiAudioCapturing) {
-      stopAiAudioCapture();
-      // Give MediaRecorder time to flush final Opus chunk cleanly
-      await new Promise((r) => setTimeout(r, 250));
+      await stopAiAudioCapture();
     }
 
     setIsGeneratingSummary(true);
@@ -3915,35 +4019,58 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         .slice(0, 120)
         .map((item) => `[${formatMmSs(item.startSec)} – ${formatMmSs(item.endSec)}] ${item.speaker}`);
 
-      let audioBase64 = '';
-      let audioMimeType = 'audio/webm';
+      let directAudioBlob: Blob | null = null;
+      let directAudioMime = 'audio/webm';
       let transcriptSegments: string[] = [];
 
-      if (aiAudioChunksRef.current.length > 0) {
-        const audioBlob = new Blob(aiAudioChunksRef.current, { type: 'audio/webm' });
-        if (audioBlob.size > 0 && audioBlob.size <= GEMINI_INLINE_MAX_BYTES) {
-          setAiSummaryStatusText('AI đang nghe & phân tích cuộc họp...');
-          audioBase64 = await blobToBase64(audioBlob);
-        } else if (audioBlob.size > GEMINI_INLINE_MAX_BYTES) {
-          // Process long meeting audio locally in browser -> lightweight 12kHz Mono WAV chunks <= 2.2MB
-          const pseudoFile = new File([audioBlob], 'live-meeting.webm', { type: 'audio/webm' });
-          const extracted = await extractSpeechWavChunksFromFile(pseudoFile, setAiSummaryStatusText);
-          if (extracted.chunks.length === 1) {
-            audioBase64 = await blobToBase64(extracted.chunks[0].blob);
-            audioMimeType = extracted.chunks[0].mimeType;
-          } else {
-            transcriptSegments = await transcribeAudioChunksOnServer(
-              extracted.chunks,
-              participantNames,
-              knownProjectMembersList,
-              formattedSpeakerTimeline,
-              setAiSummaryStatusText
-            );
+      // Collect intact standalone Opus segments AND verify they actually contain audible speech
+      // (prevents sending muted/silent AI Record clips to Gemini where the model could hallucinate!)
+      const readySegments: ExtractedAudioChunk[] = [];
+      let skippedSilentSegments = 0;
+      for (const seg of aiAudioSegmentsRef.current) {
+        if (seg.blob.size <= BINARY_UPLOAD_MAX_BYTES) {
+          const hasSpeech = await checkBlobHasAudibleSpeech(seg.blob);
+          if (!hasSpeech) {
+            skippedSilentSegments += 1;
+            continue;
           }
+          readySegments.push(seg);
+        } else {
+          // Safety net if a segment ever exceeded 3.8MB -> re-compress to 24kbps MP3 locally
+          const f = new File([seg.blob], 'ai-record.webm', { type: 'audio/webm' });
+          const extracted = await extractSpeechAudioChunksFromFile(f, setAiSummaryStatusText);
+          readySegments.push(...extracted.chunks);
         }
       }
 
+      if (readySegments.length === 1) {
+        directAudioBlob = readySegments[0].blob;
+        directAudioMime = readySegments[0].mimeType || 'audio/webm';
+      } else if (readySegments.length > 1) {
+        transcriptSegments = await transcribeAudioChunksOnServer(
+          readySegments,
+          participantNames,
+          knownProjectMembersList,
+          formattedSpeakerTimeline,
+          setAiSummaryStatusText
+        );
+      }
+
+      // Strictly scope chat messages to the current AI Record / call session (never bleed previous days' chats!)
+      const nowDate = new Date();
+      const todayStartMs = new Date(
+        nowDate.getFullYear(),
+        nowDate.getMonth(),
+        nowDate.getDate()
+      ).getTime();
+      const hasAiAudio = readySegments.length > 0;
+      const sessionCutoffMs =
+        aiCaptureStartedAtRef.current > 0
+          ? aiCaptureStartedAtRef.current
+          : callStartedAt || todayStartMs;
+
       const chatList = Object.values(activeRoom.messages || {})
+        .filter((m) => (m.createdAt || 0) >= sessionCutoffMs)
         .sort((a, b) => a.createdAt - b.createdAt)
         .map((m) => ({
           senderName: m.senderName,
@@ -3951,28 +4078,45 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           text: m.text,
         }));
 
+      // Only include room sharedNotes if updated today/during session (or if no audio & no chat)
+      const notesFreshForSession =
+        Boolean(activeRoom.sharedNotes?.trim()) &&
+        ((activeRoom.sharedNotesUpdatedAt || 0) >= todayStartMs ||
+          (!hasAiAudio && chatList.length === 0));
+      const effectiveNotes = notesFreshForSession ? activeRoom.sharedNotes || '' : '';
+
+      // Hard client-side guard: if no audible audio, no session chat, and no notes -> show clean notice, never call Gemini!
+      if (!directAudioBlob && transcriptSegments.length === 0 && chatList.length === 0 && !effectiveNotes.trim()) {
+        setAiSummaryError(
+          skippedSilentSegments > 0
+            ? 'Bản AI Record không có giọng nói (Micro đang tắt hoặc chỉ có im lặng) và chưa có ghi chú/chat trong phiên họp này.'
+            : 'Chưa có dữ liệu cuộc họp (chưa bật AI Record có tiếng nói, chưa có ghi chú hoặc tin nhắn mới trong phiên này).'
+        );
+        return null;
+      }
+
       setAiSummaryStatusText('AI đang tổng hợp biên bản chi tiết...');
-      const res = await fetch('/api/meetings/summarize', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await postSummarizeRequest(
+        {
           mode: 'full',
           roomTitle: activeRoom.title,
           roleCode: activeRoom.roleCode || '',
-          notes: activeRoom.sharedNotes || '',
+          notes: effectiveNotes,
           chatMessages: chatList,
           participants: participantNames,
           knownMembers: knownProjectMembersList,
           speakerTimeline: formattedSpeakerTimeline.length > 0 ? formattedSpeakerTimeline : undefined,
           transcriptSegments: transcriptSegments.length > 0 ? transcriptSegments : undefined,
-          audioBase64: audioBase64 || undefined,
-          audioMimeType,
-        }),
-      });
+        },
+        directAudioBlob,
+        directAudioMime
+      );
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || 'Không thể tổng hợp biên bản AI.');
+      if (data?.noContent) {
+        setAiSummaryError(
+          data.message || 'Không phát hiện nội dung trao đổi rõ ràng trong bản ghi, nên AI không tạo biên bản.'
+        );
+        return null;
       }
 
       const summaryId = `sum-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -3996,7 +4140,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       await set(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`), record);
       aiAudioChunksRef.current = [];
+      aiAudioSegmentsRef.current = [];
       aiSpeakerTimelineRef.current = [];
+      aiCaptureStartedAtRef.current = 0;
       setHasCapturedAiAudio(false);
       return record;
     } catch (err: any) {
@@ -4007,11 +4153,19 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setIsGeneratingSummary(false);
       setAiSummaryStatusText('');
     }
-  }, [activeRoom, currentUser, isGeneratingSummary, isAiAudioCapturing, stopAiAudioCapture, callStartedAt]);
+  }, [
+    activeRoom,
+    currentUser,
+    isGeneratingSummary,
+    isAiAudioCapturing,
+    stopAiAudioCapture,
+    callStartedAt,
+    knownProjectMembersList,
+  ]);
 
   // Process any `.webm` / `.mp4` / `.mp3` / `.wav` / `.m4a` / `.ogg` / `.txt` meeting file locally on
-  // the client (stripping 100% of video frames & skipping silence so Vercel handles almost zero data),
-  // then synthesize the AI Meeting Note and save it straight to Firebase!
+  // the client (stripping 100% of video frames & compressing to 24kbps MP3 ~3.4MB/19min),
+  // sending via binary FormData (1 single request for <= 19 min!), then saving directly to Firebase!
   const generateAiSummaryFromFile = useCallback(
     async (
       file: File,
@@ -4044,29 +4198,39 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             )
           : [`${currentUser.name || currentUser.account} (@${currentUser.account})`];
 
-        let audioBase64 = '';
-        let audioMimeType = 'audio/wav';
+        let directAudioBlob: Blob | null = null;
+        let directAudioMime = 'audio/mpeg';
         let transcriptSegments: string[] = [];
         let durationSec: number | undefined = undefined;
 
         if (isTextMeetingFile(file)) {
           const textContent = (await file.text()).trim();
           if (!textContent) {
-            throw new Error('File văn bản rỗng, không có nội dung để phân tích.');
+            setAiSummaryError('File văn bản rỗng, không có nội dung để phân tích.');
+            return null;
           }
           transcriptSegments = [textContent.slice(0, 60_000)];
         } else if (isPureSmallAudioFile(file)) {
-          setAiSummaryStatusText('AI đang nghe & phân tích file âm thanh...');
-          audioBase64 = await blobToBase64(file);
-          audioMimeType = (file.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+          const hasSpeech = await checkBlobHasAudibleSpeech(file);
+          if (!hasSpeech) {
+            setAiSummaryError('File ghi âm không có giọng nói (chỉ có im lặng), không thể tạo biên bản.');
+            return null;
+          }
+          directAudioBlob = file;
+          directAudioMime = (file.type || 'audio/mpeg').split(';')[0].trim() || 'audio/mpeg';
         } else {
-          // Extract pure speech audio locally in browser (strips video frames, skips silence, <= 2.2MB WAV chunks)
-          const extracted = await extractSpeechWavChunksFromFile(file, setAiSummaryStatusText);
+          // Extract pure speech audio locally & compress to 24kbps MP3 (~19 min per ~3.4MB chunk!)
+          const extracted = await extractSpeechAudioChunksFromFile(file, setAiSummaryStatusText);
           durationSec = Math.round(extracted.durationSec);
+          if (extracted.chunks.length === 0) {
+            setAiSummaryError(
+              'Không phát hiện giọng nói trong file này (toàn bộ là im lặng hoặc micro đã tắt khi ghi).'
+            );
+            return null;
+          }
           if (extracted.chunks.length === 1) {
-            setAiSummaryStatusText('AI đang nghe & phân tích cuộc họp...');
-            audioBase64 = await blobToBase64(extracted.chunks[0].blob);
-            audioMimeType = extracted.chunks[0].mimeType;
+            directAudioBlob = extracted.chunks[0].blob;
+            directAudioMime = extracted.chunks[0].mimeType;
           } else {
             transcriptSegments = await transcribeAudioChunksOnServer(
               extracted.chunks,
@@ -4076,32 +4240,33 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               setAiSummaryStatusText
             );
             if (transcriptSegments.length === 0) {
-              throw new Error('Không nghe thấy nội dung lời nói đáng kể trong file này.');
+              setAiSummaryError('Không nghe thấy nội dung lời nói đáng kể trong file này.');
+              return null;
             }
           }
         }
 
-        setAiSummaryStatusText('AI đang tổng hợp biên bản họp...');
-        const res = await fetch('/api/meetings/summarize', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        setAiSummaryStatusText('AI đang nghe & tổng hợp biên bản họp...');
+        const data = await postSummarizeRequest(
+          {
             mode: 'full',
             roomTitle: targetRoomTitle,
             roleCode: targetRoleCode,
-            notes: activeRoom?.sharedNotes || '',
+            notes: '',
             participants: participantNames,
             knownMembers: knownProjectMembersList,
             transcriptSegments: transcriptSegments.length > 0 ? transcriptSegments : undefined,
-            audioBase64: audioBase64 || undefined,
-            audioMimeType,
             sourceFileName: file.name,
-          }),
-        });
+          },
+          directAudioBlob,
+          directAudioMime
+        );
 
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data?.error || 'Không thể phân tích file cuộc họp.');
+        if (data?.noContent) {
+          setAiSummaryError(
+            data.message || 'Không phát hiện nội dung trao đổi rõ ràng trong file này, nên AI không tạo biên bản.'
+          );
+          return null;
         }
 
         const summaryId = `sum-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -4134,7 +4299,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setAiSummaryStatusText('');
       }
     },
-    [currentUser, isGeneratingSummary, activeRoom]
+    [currentUser, isGeneratingSummary, activeRoom, knownProjectMembersList]
   );
 
   const deleteSummary = useCallback(async (summaryId: string) => {
@@ -4216,6 +4381,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         startLocalRecording,
         stopLocalRecording,
         toggleAiAudioCapture,
+        downloadAiRecording,
         generateAiSummary,
         generateAiSummaryFromFile,
         deleteSummary,

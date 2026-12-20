@@ -56,6 +56,7 @@ import {
   Pencil,
   RefreshCw,
   Upload,
+  Download,
 } from 'lucide-react';
 
 interface MeetingsViewProps {
@@ -103,6 +104,22 @@ function formatClock(sec: number): string {
 function formatMessageTime(ts: number): string {
   const d = new Date(ts);
   return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatChatDateDivider(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const targetStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((todayStart - targetStart) / 86_400_000);
+  if (diffDays === 0) return 'Hôm nay';
+  if (diffDays === 1) return 'Hôm qua';
+  const day = d.getDate();
+  const month = d.getMonth() + 1;
+  if (d.getFullYear() !== now.getFullYear()) {
+    return `${day} Tháng ${month}, ${d.getFullYear()}`;
+  }
+  return `${day} Tháng ${month}`;
 }
 
 function formatFullDateTime(ts: number): string {
@@ -253,6 +270,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     startLocalRecording,
     stopLocalRecording,
     toggleAiAudioCapture,
+    downloadAiRecording,
     generateAiSummary,
     generateAiSummaryFromFile,
     deleteSummary,
@@ -296,6 +314,23 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       if (!roomContext) {
         setViewingSummary(record);
       }
+    }
+  };
+
+  const handleToggleAiRecord = async () => {
+    const result = await toggleAiAudioCapture();
+    if (result === 'stopped-with-audio') {
+      confirmDialog({
+        title: 'Tải bản ghi âm AI Record?',
+        message:
+          'Đã dừng AI Record. Bạn có muốn tải 1 bản ghi âm (.webm) về máy không? (Dữ liệu vẫn được giữ sẵn để bạn bấm Tạo biên bản AI ngay.)',
+        confirmText: 'Tải về máy',
+        cancelText: 'Không cần',
+        type: 'info',
+        onConfirm: () => {
+          downloadAiRecording();
+        },
+      });
     }
   };
 
@@ -819,9 +854,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       },
       {
         key: 'ai-audio',
-        label: isAiAudioCapturing ? 'Dừng thu âm nền AI' : 'Bật thu âm nền cho Biên bản AI',
+        label: isAiAudioCapturing ? 'Dừng AI Record' : 'Bật AI Record',
         icon: <Radio className={`w-3.5 h-3.5 ${isAiAudioCapturing ? 'text-[#FF4D4F]' : ''}`} />,
-        onClick: toggleAiAudioCapture,
+        onClick: handleToggleAiRecord,
       },
       {
         key: 'fullscreen',
@@ -922,7 +957,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             {isAiAudioCapturing && (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] bg-[rgba(24,144,255,0.10)] text-[#1890FF] text-[11px] font-semibold">
                 <Radio className="w-3 h-3 animate-pulse" />
-                <span>Đang thu âm AI</span>
+                <span>AI Record</span>
               </span>
             )}
 
@@ -1604,51 +1639,63 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                         </p>
                       </div>
                     ) : (
-                      chatMessages.map((msg) => {
+                      chatMessages.map((msg, idx) => {
                         const isSelf =
                           currentUser?.account &&
                           msg.senderAccount.toLowerCase() === currentUser.account.toLowerCase();
                         const senderObj = usersByAccountMap.get(msg.senderAccount.toLowerCase());
+                        const curDayKey = getDateKey(new Date(msg.createdAt));
+                        const prevDayKey =
+                          idx > 0 ? getDateKey(new Date(chatMessages[idx - 1].createdAt)) : null;
+                        const showDateDivider = idx === 0 || curDayKey !== prevDayKey;
 
                         return (
-                          <div
-                            key={msg.id}
-                            className={`flex items-start gap-2 ${
-                              isSelf ? 'flex-row-reverse' : 'flex-row'
-                            }`}
-                          >
-                            <div className="mt-0.5 shrink-0">
-                              <UserAvatar
-                                user={senderObj}
-                                account={msg.senderAccount}
-                                size="xs"
-                                shape="circle"
-                              />
-                            </div>
+                          <React.Fragment key={msg.id}>
+                            {showDateDivider && (
+                              <div className="flex items-center justify-center py-1 select-none">
+                                <span className="px-3 py-0.5 rounded-full bg-[#F3F4F7] dark:bg-[#292A2D] border border-[#E8E9EF]/80 dark:border-[#323438] text-[11px] font-semibold text-[#838899] dark:text-[#9AA0A6]">
+                                  {formatChatDateDivider(msg.createdAt)}
+                                </span>
+                              </div>
+                            )}
                             <div
-                              className={`max-w-[78%] rounded-[12px] px-3 py-2 text-[12.5px] leading-relaxed ${
-                                isSelf
-                                  ? 'bg-[#1890FF] text-white rounded-tr-[4px]'
-                                  : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#1D202A] dark:text-slate-100 rounded-tl-[4px]'
+                              className={`flex items-start gap-2 ${
+                                isSelf ? 'flex-row-reverse' : 'flex-row'
                               }`}
                             >
-                              {!isSelf && (
-                                <div className="text-[10.5px] font-semibold text-[#838899] dark:text-slate-400 mb-0.5">
-                                  {msg.senderName}
-                                </div>
-                              )}
-                              <div className="whitespace-pre-wrap break-words">
-                                {renderMessageWithLinks(msg.text, Boolean(isSelf))}
+                              <div className="mt-0.5 shrink-0">
+                                <UserAvatar
+                                  user={senderObj}
+                                  account={msg.senderAccount}
+                                  size="xs"
+                                  shape="circle"
+                                />
                               </div>
                               <div
-                                className={`text-[10px] mt-1 text-right ${
-                                  isSelf ? 'text-white/75' : 'text-[#A2A6B4]'
+                                className={`max-w-[78%] rounded-[12px] px-3 py-2 text-[12.5px] leading-relaxed ${
+                                  isSelf
+                                    ? 'bg-[#1890FF] text-white rounded-tr-[4px]'
+                                    : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#1D202A] dark:text-slate-100 rounded-tl-[4px]'
                                 }`}
                               >
-                                {formatMessageTime(msg.createdAt)}
+                                {!isSelf && (
+                                  <div className="text-[10.5px] font-semibold text-[#838899] dark:text-slate-400 mb-0.5">
+                                    {msg.senderName}
+                                  </div>
+                                )}
+                                <div className="whitespace-pre-wrap break-words">
+                                  {renderMessageWithLinks(msg.text, Boolean(isSelf))}
+                                </div>
+                                <div
+                                  className={`text-[10px] mt-1 text-right ${
+                                    isSelf ? 'text-white/75' : 'text-[#A2A6B4]'
+                                  }`}
+                                >
+                                  {formatMessageTime(msg.createdAt)}
+                                </div>
                               </div>
                             </div>
-                          </div>
+                          </React.Fragment>
                         );
                       })
                     )}
@@ -1884,19 +1931,29 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                       </span>
                       {isAiAudioCapturing ? (
                         <SahoStatusTag variant="success" size="sm">
-                          Đang thu âm
+                          Đang ghi
                         </SahoStatusTag>
                       ) : hasCapturedAiAudio ? (
-                        <SahoStatusTag variant="info" size="sm">
-                          Đã có audio
-                        </SahoStatusTag>
+                        <div className="inline-flex items-center gap-1">
+                          <SahoStatusTag variant="info" size="sm">
+                            Đã có bản ghi
+                          </SahoStatusTag>
+                          <button
+                            type="button"
+                            onClick={downloadAiRecording}
+                            title="Tải bản ghi AI Record về máy"
+                            className="w-6 h-6 rounded-[6px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 text-[#838899] hover:text-[#1890FF] hover:border-[#1890FF] inline-flex items-center justify-center transition cursor-pointer"
+                          >
+                            <Download className="w-3 h-3" />
+                          </button>
+                        </div>
                       ) : null}
                     </div>
 
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={toggleAiAudioCapture}
+                        onClick={handleToggleAiRecord}
                         className={`flex-1 h-8 px-2.5 rounded-[8px] text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 border transition cursor-pointer ${
                           isAiAudioCapturing
                             ? 'bg-[rgba(255,77,79,0.12)] border-[#FF4D4F] text-[#FF4D4F]'
@@ -1904,7 +1961,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                         }`}
                       >
                         <Radio className={`w-3.5 h-3.5 ${isAiAudioCapturing ? 'animate-pulse' : ''}`} />
-                        <span>{isAiAudioCapturing ? 'Dừng thu âm' : 'Thu âm AI'}</span>
+                        <span>{isAiAudioCapturing ? 'Dừng AI Record' : 'AI Record'}</span>
                       </button>
 
                       <button

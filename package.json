@@ -9,6 +9,7 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
     "@doan-labs/peek": "^1.0.0",
     "@figma/expressive-components": "^0.2.0",
     "@google/genai": "^2.25.0",

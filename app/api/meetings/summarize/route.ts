@@ -109,7 +109,34 @@ export async function POST(request: NextRequest) {
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
 
   try {
-    const body = (await request.json().catch(() => ({}))) as SummarizeRequestBody;
+    let body: SummarizeRequestBody = {};
+    let audioBase64 = '';
+    let audioMimeType = 'audio/mpeg';
+
+    const contentType = (request.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await request.formData();
+      const rawPayload = formData.get('payload');
+      if (typeof rawPayload === 'string' && rawPayload.trim()) {
+        try {
+          body = JSON.parse(rawPayload) as SummarizeRequestBody;
+        } catch {}
+      }
+      const audioEntry = formData.get('audio');
+      if (audioEntry && typeof audioEntry !== 'string') {
+        const buf = Buffer.from(await audioEntry.arrayBuffer());
+        if (buf.byteLength > 0) {
+          audioBase64 = buf.toString('base64');
+        }
+        const entryMime = (audioEntry.type || body.audioMimeType || 'audio/mpeg').split(';')[0].trim();
+        audioMimeType = entryMime || 'audio/mpeg';
+      }
+    } else {
+      body = (await request.json().catch(() => ({}))) as SummarizeRequestBody;
+      audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+      audioMimeType = (body.audioMimeType || 'audio/webm').split(';')[0].trim();
+    }
+
     const mode = body.mode || 'full';
     const roomTitle = (body.roomTitle || 'Cuộc họp Saho Task').trim();
     const roleCode = (body.roleCode || '').trim();
@@ -124,8 +151,6 @@ export async function POST(request: NextRequest) {
     const chatMessages = Array.isArray(body.chatMessages) ? body.chatMessages.slice(-80) : [];
     const participants = Array.isArray(body.participants) ? body.participants : [];
     const knownMembers = Array.isArray(body.knownMembers) ? body.knownMembers.slice(0, 60) : [];
-    const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
-    const audioMimeType = (body.audioMimeType || 'audio/webm').split(';')[0].trim();
     const sourceFileName = typeof body.sourceFileName === 'string' ? body.sourceFileName.trim() : '';
 
     // MODE 1: Extract structured Vietnamese notes from ONE short audio chunk (<= 2.2MB)
@@ -175,6 +200,9 @@ export async function POST(request: NextRequest) {
             ],
           },
         ],
+        config: {
+          temperature: 0.1,
+        },
       });
 
       return NextResponse.json({
@@ -198,8 +226,9 @@ export async function POST(request: NextRequest) {
 
     const promptText = [
       `Bạn là thư ký dự án phần mềm chuyên nghiệp của hệ thống Saho Task.`,
-      `Nhiệm vụ: Tổng hợp biên bản cuộc họp (Meeting Note) bằng tiếng Việt tự nhiên, chi tiết, mạch lạc, sát thực tế — CÓ PHÂN TÁCH RÕ AI NÓI GÌ — và trả về ĐÚNG định dạng JSON sau (không kèm markdown fence):`,
+      `Nhiệm vụ: Tổng hợp biên bản cuộc họp (Meeting Note) bằng tiếng Việt tự nhiên, chi tiết, mạch lạc, SÁT THỰC TẾ 100% — CÓ PHÂN TÁCH RÕ AI NÓI GÌ — và trả về ĐÚNG định dạng JSON sau (không kèm markdown fence):`,
       `{`,
+      `  "hasMeaningfulContent": true,`,
       `  "summary": "Tóm tắt đầy đủ, rõ ràng 3-6 câu bao quát toàn bộ các nội dung chính đã trao đổi trong cuộc họp.",`,
       `  "dialogueHighlights": [`,
       `    { "speaker": "Tên người nói (hoặc Người nói 1 / Người nói 2)", "timestamp": "00:15", "content": "Tóm tắt ngắn gọn, rõ ý điều người này trình bày hoặc phản hồi" }`,
@@ -210,22 +239,25 @@ export async function POST(request: NextRequest) {
       `  ]`,
       `}`,
       ``,
-      `QUY TẮC QUAN TRỌNG:`,
+      `QUY TẮC CHỐNG BỊA ĐẶT (BẮT BUỘC TUYỆT ĐỐI):`,
+      `- NẾU file âm thanh chỉ có im lặng, tiếng ồn nền/quạt/gõ phím, tiếng thử mic vài chữ rời rạc, hoặc KHÔNG nghe thấy bất kỳ lời nói thảo luận có nghĩa nào (và không có ghi chú/chat thảo luận thực sự), BẮT BUỘC trả về chính xác:`,
+      `  { "hasMeaningfulContent": false, "summary": "", "dialogueHighlights": [], "decisions": [], "actionItems": [] }`,
+      `- TUYỆT ĐỐI KHÔNG ĐƯỢC dựa vào "Tên phòng", "Thành viên tham gia" hay tên "Saho Task" để tự bịa ra cuộc họp, khai mạc, điểm danh, rà soát task hay quyết định giả!`,
+      `- Nếu không có quyết định nào được chốt trong thực tế, để "decisions": []. Nếu không có đầu việc nào được giao trong thực tế, để "actionItems": [].`,
       audioBase64
-        ? `- ƯU TIÊN SỐ 1: Nghe thật kỹ toàn bộ file âm thanh cuộc họp đính kèm (tiếng Việt, có thể pha thuật ngữ IT/Design/Product). Phân biệt từng người nói và tóm tắt đúng những gì mỗi người đã trao đổi.`
+        ? `- ƯU TIÊN SỐ 1: Nghe thật kỹ toàn bộ file âm thanh cuộc họp đính kèm (tiếng Việt, có thể pha thuật ngữ IT/Design/Product). Chỉ ghi đúng những gì THỰC SỰ nghe được trong audio.`
         : transcriptSegments.length > 0
-        ? `- ƯU TIÊN SỐ 1: Tổng hợp đầy đủ từ nội dung hội thoại đã trích xuất bên dưới, giữ mạch trao đổi theo thứ tự thời gian và phân tách rõ từng người nói.`
-        : `- Chỉ tổng hợp từ ghi chú và chat bên dưới, tuyệt đối không bịa thêm nội dung.`,
-      `- Trong "dialogueHighlights": Gộp các câu nói liên tiếp của cùng 1 người trong cùng 1 lượt thành 1 mục tóm tắt súc tích (khoảng 1-2 câu/lượt), giữ đúng trình tự trao đổi qua lại giữa các thành viên. Nếu xác định được tên thật qua giọng/ngữ cảnh/timeline thì ghi tên thật, ngược lại giữ nhãn nhất quán "Người nói 1", "Người nói 2",...`,
-      `- Không bịa đặt chi tiết, không phóng đại từ 1-2 từ ngắn trong chat nếu cuộc họp không thảo luận sâu về nó.`,
+        ? `- ƯU TIÊN SỐ 1: Chỉ tổng hợp đúng những gì có trong nội dung hội thoại bên dưới, giữ mạch trao đổi theo thứ tự thời gian và phân tách rõ từng người nói.`
+        : `- Chỉ tổng hợp đúng từ ghi chú và chat bên dưới, tuyệt đối không bịa thêm nội dung.`,
+      `- Trong "dialogueHighlights": Gộp các câu nói liên tiếp của cùng 1 người trong cùng 1 lượt thành 1 mục tóm tắt súc tích (1-2 câu/lượt). Nếu xác định được tên thật qua giọng/ngữ cảnh/timeline thì ghi tên thật, ngược lại giữ nhãn nhất quán "Người nói 1", "Người nói 2",...`,
       `- Nếu xác định được người nhận việc khớp danh sách thành viên, điền đúng account (không có dấu @) vào assigneeAccount.`,
       ``,
-      `Thông tin cuộc họp:`,
+      `Thông tin ngữ cảnh (CHỈ dùng để nhận diện đúng tên phòng/người, KHÔNG dùng để bịa nội dung họp):`,
       `- Tên phòng / Cuộc họp: ${roomTitle}`,
       sourceFileName ? `- Nguồn file: ${sourceFileName}` : '',
       roleCode ? `- Team/Role: ${roleCode}` : '',
       participants.length > 0 ? `- Thành viên tham gia: ${participants.join(', ')}` : '',
-      knownMembers.length > 0 ? `- Danh sách nhân sự dự án (hỗ trợ nhận đúng tên & account): ${knownMembers.join(', ')}` : '',
+      knownMembers.length > 0 ? `- Danh sách nhân sự dự án (chỉ để viết đúng tên & account khi nghe nhắc tới): ${knownMembers.join(', ')}` : '',
       speakerTimeline.length > 0
         ? `\n--- NHẬT KÝ NGƯỜI BẬT MIC NÓI TRONG PHÒNG ---\n${speakerTimeline.join('\n')}`
         : '',
@@ -256,6 +288,7 @@ export async function POST(request: NextRequest) {
           contents: [{ role: 'user', parts }],
           config: {
             responseMimeType: 'application/json',
+            temperature: 0.1,
           },
         });
       } catch (geminiErr) {
@@ -294,8 +327,17 @@ export async function POST(request: NextRequest) {
     if (!parsed || typeof parsed !== 'object') {
       return NextResponse.json({
         summary: cleaned || 'Không trích xuất được nội dung tóm tắt.',
+        dialogueHighlights: [],
         decisions: [],
         actionItems: [],
+      });
+    }
+
+    if (parsed.hasMeaningfulContent === false || !String(parsed.summary || '').trim()) {
+      return NextResponse.json({
+        noContent: true,
+        message:
+          'Không phát hiện nội dung trao đổi hoặc giọng nói rõ ràng trong bản ghi (có thể Micro đang tắt), nên AI không tạo biên bản.',
       });
     }
 
