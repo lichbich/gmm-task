@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { AppProvider, useApp } from '../context/AppContext';
+import { MeetingProvider } from '../context/MeetingContext';
 import { Header, MainSectionType, UserSubTabType } from './Header';
 import { Sidebar } from './Sidebar';
 import { SahoToaster } from './common/SahoToast';
@@ -15,6 +16,9 @@ import { TrashView } from './TrashView';
 import { NextWeekDefineView } from './NextWeekDefineView';
 import { UserManagementView } from './UserManagementView';
 import { ResourceManagerView } from './ResourceManagerView';
+import { MeetingsView } from './MeetingsView';
+import { FloatingMeetingBar } from './FloatingMeetingBar';
+import { canAccessMeetings } from '../types/meeting';
 import { TaskModal } from './TaskModal';
 import { TaskDetailModal } from './TaskDetailModal';
 import { TaskDiscussionModal } from './TaskDiscussionModal';
@@ -43,7 +47,7 @@ import {
 } from '../lib/sahoUrl';
 
 const VALID_TASK_TABS = ['schedule', 'milestones', 'tickets', 'kanban', 'awards', 'history', 'trash', 'nextweek'];
-const VALID_MAIN_SECTIONS: MainSectionType[] = ['tasks', 'resources', 'users'];
+const VALID_MAIN_SECTIONS: MainSectionType[] = ['tasks', 'meetings', 'resources', 'users'];
 
 function getInitialMainSection(): MainSectionType {
   if (typeof window === 'undefined') return 'tasks';
@@ -148,6 +152,15 @@ function MainApp() {
   const [selectedTaskForDetail, setSelectedTaskForDetail] = useState<Task | null>(null);
   const [discussingTask, setDiscussingTask] = useState<Task | null>(null);
   const [selectedTicketIdForView, setSelectedTicketIdForView] = useState<string | null>(null);
+  const [initialMeetingRoomId, setInitialMeetingRoomId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const parsed = parseSahoRoute(window.location.pathname, window.location.search);
+      return parsed.meetingRoomId || null;
+    } catch {
+      return null;
+    }
+  });
   const [reportingTask, setReportingTask] = useState<Task | null>(null);
   const [isWhatsNewOpen, setIsWhatsNewOpen] = useState<boolean>(false);
   const [isTaskModalOpen, setIsTaskModalOpen] = useState<boolean>(false);
@@ -467,20 +480,38 @@ function MainApp() {
       postLoginRedirectRef.current = null;
     }
 
+    const allowMeetingsForSession = canAccessMeetings(authSession);
+    const safeInitialSection =
+      activeMainSection === 'meetings' && !allowMeetingsForSession ? 'tasks' : activeMainSection;
+    if (safeInitialSection !== activeMainSection) {
+      setActiveMainSection('tasks');
+      setActiveTaskTab('schedule');
+      setInitialMeetingRoomId(null);
+      try {
+        sessionStorage.setItem('saho_active_main_section', 'tasks');
+      } catch {}
+    }
+
     const initialParsed = parseSahoRoute(window.location.pathname, window.location.search);
     const defaultPath = getPagePath(
-      activeMainSection,
+      safeInitialSection,
       activeTaskTab,
-      activeMainSection === 'users' ? effectiveUserSubTab : undefined
+      safeInitialSection === 'users' ? effectiveUserSubTab : undefined
     );
 
     if (initialParsed.isRoot || initialParsed.isLogin) {
       replacePageUrl(defaultPath, getPageTitleForPath(defaultPath));
     } else if (!initialParsed.modal) {
-      const targetPath =
+      let targetPath =
         initialParsed.section === 'users' && authSession.role !== 'Admin'
           ? '/users'
           : window.location.pathname + window.location.search;
+      if (initialParsed.section === 'meetings' && !allowMeetingsForSession) {
+        setActiveMainSection('tasks');
+        setActiveTaskTab('schedule');
+        setInitialMeetingRoomId(null);
+        targetPath = getPagePath('tasks', 'schedule');
+      }
       if (targetPath !== window.location.pathname + window.location.search) {
         replacePageUrl(targetPath, getPageTitleForPath(targetPath));
       } else {
@@ -499,8 +530,20 @@ function MainApp() {
         return;
       }
 
+      if (parsed.section === 'meetings' && !allowMeetingsForSession) {
+        const fallback = getPagePath('tasks', 'schedule');
+        setActiveMainSection('tasks');
+        setActiveTaskTab('schedule');
+        setInitialMeetingRoomId(null);
+        replacePageUrl(fallback, getPageTitleForPath(fallback));
+        return;
+      }
+
       if (parsed.section && VALID_MAIN_SECTIONS.includes(parsed.section)) {
         setActiveMainSection(parsed.section);
+        if (parsed.section === 'meetings') {
+          setInitialMeetingRoomId(parsed.meetingRoomId || null);
+        }
       }
       if (parsed.taskTab && VALID_TASK_TABS.includes(parsed.taskTab)) {
         setActiveTaskTab(parsed.taskTab);
@@ -629,11 +672,11 @@ function MainApp() {
     <div
       suppressHydrationWarning
       style={{ '--saho-sidebar-width': sidebarCollapsed ? '68px' : '256px' } as React.CSSProperties}
-      className="min-h-screen bg-[#F3F4F7] dark:bg-[#080c14] text-[#1D202A] dark:text-slate-100 font-sans antialiased selection:bg-[#E6F7FF] selection:text-[#096DD9] relative"
+      className="min-h-screen bg-[#F3F4F7] dark:bg-[#141414] text-[#1D202A] dark:text-[#E8EAED] font-sans antialiased selection:bg-[#E6F7FF] selection:text-[#096DD9] relative"
     >
       {/* Seamless Domain Migration Splash (suppresses LoginModal flash during one-time handoff) */}
       {isAuthHandoffInProgress && (
-        <div className="fixed inset-0 z-50 bg-[#F3F4F7]/95 dark:bg-[#080c14]/95 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center">
+        <div className="fixed inset-0 z-50 bg-[#F3F4F7]/95 dark:bg-[#141414]/95 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center">
           <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[16px] px-6 py-5 shadow-[0_12px_32px_rgba(29,32,42,0.08)] max-w-sm w-full space-y-2.5">
             <div className="w-8 h-8 rounded-full border-2 border-[#1890FF] border-t-transparent animate-spin mx-auto" />
             <p className="text-sm font-bold text-[#1D202A] dark:text-slate-100">
@@ -776,7 +819,25 @@ function MainApp() {
                 </div>
               )}
 
-              {/* MAIN SECTION 2: RESOURCE MANAGEMENT */}
+              {/* MAIN SECTION 2: MEETINGS (Pilot allowlist: LichDT & QuynhNV) */}
+              {activeMainSection === 'meetings' && canAccessMeetings(authSession) && (
+                <div>
+                  <MeetingsView
+                    isActive={activeMainSection === 'meetings'}
+                    initialRoomId={initialMeetingRoomId}
+                    onClearInitialRoomId={() => setInitialMeetingRoomId(null)}
+                    onNavigateToWorkSchedules={() => {
+                      handleSetActiveMainSection('tasks');
+                      handleSetActiveTaskTab('schedule');
+                    }}
+                    onCreateTaskFromActionItem={(_title, role) => {
+                      handleOpenTaskModal(undefined, undefined, undefined, role);
+                    }}
+                  />
+                </div>
+              )}
+
+              {/* MAIN SECTION 3: RESOURCE MANAGEMENT */}
               {activeMainSection === 'resources' && (
                 <div>
                   <ResourceManagerView />
@@ -887,6 +948,14 @@ function MainApp() {
         </div>
       )}
 
+      {/* Persistent Floating Meeting Bar (stays alive when switching to other tabs!) */}
+      {authSession && canAccessMeetings(authSession) && (
+        <FloatingMeetingBar
+          isOnMeetingsTab={activeMainSection === 'meetings'}
+          onReturnToMeeting={() => handleSetActiveMainSection('meetings')}
+        />
+      )}
+
       {/* Floating Auto Update Banner */}
       <AutoUpdateBanner />
 
@@ -915,7 +984,9 @@ export function MainAppClient() {
 
   return (
     <AppProvider>
-      <MainApp />
+      <MeetingProvider>
+        <MainApp />
+      </MeetingProvider>
     </AppProvider>
   );
 }

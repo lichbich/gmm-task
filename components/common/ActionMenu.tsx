@@ -12,6 +12,8 @@ export interface ActionMenuItem {
   icon?: React.ReactNode;
   onClick: () => void;
   danger?: boolean;
+  active?: boolean;
+  keepOpen?: boolean;
   dividerBefore?: boolean;
   badge?: React.ReactNode;
   dataTour?: string;
@@ -28,6 +30,11 @@ export interface ActionMenuProps {
   ariaLabel?: string;
   menuWidth?: number;
   align?: 'right' | 'left';
+  preferredPlacement?: 'auto' | 'top';
+  triggerIcon?: React.ReactNode | ((isOpen: boolean) => React.ReactNode);
+  header?: React.ReactNode;
+  footer?: React.ReactNode;
+  onOpen?: () => void;
 }
 
 export const ActionMenu: React.FC<ActionMenuProps> = ({
@@ -40,6 +47,11 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
   ariaLabel = 'Mở menu thao tác',
   menuWidth = 208,
   align = 'right',
+  preferredPlacement = 'auto',
+  triggerIcon,
+  header,
+  footer,
+  onOpen,
 }) => {
   const instanceId = useId();
   const [isOpen, setIsOpen] = useState(false);
@@ -83,17 +95,25 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
       if (e.key === 'Escape') setIsOpen(false);
     };
 
-    const handleScrollOrResize = () => setIsOpen(false);
+    const handleScroll = (e: Event) => {
+      // Allow scrolling inside the floating menu itself (e.g. long room lists)
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      setIsOpen(false);
+    };
+
+    const handleResize = () => setIsOpen(false);
 
     document.addEventListener('mousedown', handleMouseDown);
     document.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('scroll', handleScrollOrResize, true);
-    window.addEventListener('resize', handleScrollOrResize);
+    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('resize', handleResize);
     return () => {
       document.removeEventListener('mousedown', handleMouseDown);
       document.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('scroll', handleScrollOrResize, true);
-      window.removeEventListener('resize', handleScrollOrResize);
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('resize', handleResize);
     };
   }, [isOpen]);
 
@@ -107,19 +127,23 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
     const margin = 12;
 
     const spaceBelow = window.innerHeight - rect.bottom;
-    const openUp = spaceBelow < actualHeight + margin && rect.top > actualHeight + margin;
+    const spaceAbove = rect.top;
+    const openUp =
+      preferredPlacement === 'top'
+        ? spaceAbove >= actualHeight + margin || spaceAbove >= spaceBelow
+        : spaceBelow < actualHeight + margin && spaceAbove > actualHeight + margin;
 
     const top = openUp
-      ? Math.max(margin, rect.top - actualHeight - 6)
+      ? Math.max(margin, rect.top - actualHeight - 8)
       : Math.min(window.innerHeight - actualHeight - margin, rect.bottom + 6);
 
     const rawLeft = align === 'left' ? rect.left : rect.right - actualWidth;
     const left = Math.max(margin, Math.min(rawLeft, window.innerWidth - actualWidth - margin));
 
     setCoords({ top: Math.round(top), left: Math.round(left), ready: true });
-  }, [isOpen, menuWidth, align, visibleItems.length]);
+  }, [isOpen, menuWidth, align, preferredPlacement, visibleItems.length, Boolean(header), Boolean(footer)]);
 
-  if (visibleItems.length === 0) return null;
+  if (visibleItems.length === 0 && !footer) return null;
 
   const handleTriggerClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
@@ -129,6 +153,7 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
     }
     setCoords({ top: -9999, left: -9999, ready: false });
     window.dispatchEvent(new CustomEvent(ACTION_MENU_OPEN_EVENT, { detail: instanceId }));
+    onOpen?.();
     setIsOpen(true);
   };
 
@@ -153,7 +178,9 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
             : buttonClassName || defaultIdleClass
         }`}
       >
-        <MoreVertical className="w-4 h-4" />
+        {typeof triggerIcon === 'function'
+          ? triggerIcon(isOpen)
+          : triggerIcon || <MoreVertical className="w-4 h-4" />}
         {hasAlertDot && (
           <span className="absolute top-0.5 right-0.5 w-2 h-2 bg-[#FF4D4F] rounded-full ring-2 ring-white dark:ring-slate-900" />
         )}
@@ -172,37 +199,55 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
               visibility: coords.ready ? 'visible' : 'hidden',
             }}
             onClick={(e) => e.stopPropagation()}
-            className="fixed z-[9999] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[10px] shadow-[0_8px_24px_rgba(29,32,42,0.12)] py-1.5 text-xs select-none"
+            className={`fixed z-[9999] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[10px] shadow-[0_8px_24px_rgba(29,32,42,0.14)] py-1.5 text-xs select-none ${
+              coords.ready ? 'tab-content-animate' : ''
+            }`}
           >
-            {visibleItems.map((item) => (
-              <React.Fragment key={item.key}>
-                {item.dividerBefore && (
-                  <div className="my-1 border-t border-[#E8E9EF] dark:border-slate-800" />
-                )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={item.disabled}
-                  data-tour={item.dataTour}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setIsOpen(false);
-                    item.onClick();
-                  }}
-                  className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                    item.danger
-                      ? 'text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.08)]'
-                      : 'text-[#1D202A] dark:text-slate-200 hover:bg-[#F8FAFB] dark:hover:bg-slate-800'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    {item.icon && <span className="shrink-0 flex items-center">{item.icon}</span>}
-                    <span className="font-medium truncate">{item.label}</span>
-                  </span>
-                  {item.badge && <span className="shrink-0 flex items-center">{item.badge}</span>}
-                </button>
-              </React.Fragment>
-            ))}
+            {header && (
+              <div className="px-3 py-1.5 mb-1 border-b border-[#E8E9EF] dark:border-slate-800">
+                {header}
+              </div>
+            )}
+            <div className="max-h-[340px] overflow-y-auto custom-scrollbar">
+              {visibleItems.map((item) => (
+                <React.Fragment key={item.key}>
+                  {item.dividerBefore && (
+                    <div className="my-1 border-t border-[#E8E9EF] dark:border-slate-800" />
+                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={item.disabled}
+                    data-tour={item.dataTour}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!item.keepOpen) {
+                        setIsOpen(false);
+                      }
+                      item.onClick();
+                    }}
+                    className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                      item.danger
+                        ? 'text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.08)]'
+                        : item.active
+                        ? 'text-[#1890FF] bg-[rgba(24,144,255,0.08)] hover:bg-[rgba(24,144,255,0.12)]'
+                        : 'text-[#1D202A] dark:text-slate-200 hover:bg-[#F8FAFB] dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      {item.icon && <span className="shrink-0 flex items-center">{item.icon}</span>}
+                      <span className="font-medium truncate">{item.label}</span>
+                    </span>
+                    {item.badge && <span className="shrink-0 flex items-center">{item.badge}</span>}
+                  </button>
+                </React.Fragment>
+              ))}
+            </div>
+            {footer && (
+              <div className="mt-1 pt-2 px-3 pb-1 border-t border-[#E8E9EF] dark:border-slate-800">
+                {footer}
+              </div>
+            )}
           </div>,
           document.body
         )}

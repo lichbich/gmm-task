@@ -18,6 +18,7 @@ export const PAGE_TITLES: Record<string, string> = {
   '/history': 'Lịch Sử Công Việc — Saho Task',
   '/trash': 'Thùng Rác — Saho Task',
   '/next-week': 'Lập Kế Hoạch Tuần Tới — Saho Task',
+  '/meetings': 'Phòng Họp — Saho Task',
   '/resources': 'Quản Lý Resource — Saho Task',
   '/resources/create': 'Tạo Resource Mới — Saho Task',
   '/users': 'Danh Sách Thành Viên — Saho Task',

@@ -59,6 +59,7 @@ interface HeaderProps {
 
 const SECTION_LABELS: Record<MainSectionType, string> = {
   tasks: 'Quản Lý Task',
+  meetings: 'Phòng Họp',
   resources: 'Quản Lý Resource',
   users: 'Hệ Thống',
 };
@@ -263,7 +264,7 @@ export const Header: React.FC<HeaderProps> = ({
   return (
     <>
       {/* Saho Page Header (Breadcrumb Left, Actions Right) */}
-      <header className="sticky top-0 z-20 bg-[#F3F4F7]/90 dark:bg-[#080c14]/90 backdrop-blur-md border-b border-[#E8E9EF] dark:border-slate-800/90">
+      <header className="sticky top-0 z-20 bg-[#F3F4F7]/90 dark:bg-[#1B1B1C]/92 backdrop-blur-md border-b border-[#E8E9EF] dark:border-[#2E3033]">
         <div className="max-w-[1440px] mx-auto px-3 sm:px-5 lg:px-6 h-[56px] flex items-center justify-between gap-3">
           {/* Left: Mobile Drawer Trigger + Saho Breadcrumb */}
           <div className="flex items-center gap-2.5 min-w-0">
@@ -611,7 +612,7 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         {/* Mobile Quick Main Section Strip (Task / Resource / Users) */}
-        <div className="md:hidden border-t border-[#E8E9EF] dark:border-slate-800 bg-[#F8FAFB] dark:bg-[#0d1424] px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+        <div className="md:hidden border-t border-[#E8E9EF] dark:border-[#2E3033] bg-[#F8FAFB] dark:bg-[#1B1B1C] px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           <button
             type="button"
             onClick={() => setActiveMainSection('tasks')}

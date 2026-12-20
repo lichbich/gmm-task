@@ -1,0 +1,200 @@
+'use client';
+
+import React, { useEffect, useState } from 'react';
+import { useMeeting } from '../context/MeetingContext';
+import { Modal } from './common/Modal';
+import {
+  Mic,
+  MicOff,
+  MonitorUp,
+  MonitorOff,
+  PhoneOff,
+  Maximize2,
+  Radio,
+  Users,
+} from 'lucide-react';
+
+interface FloatingMeetingBarProps {
+  isOnMeetingsTab: boolean;
+  onReturnToMeeting: () => void;
+}
+
+function formatElapsed(sec: number): string {
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(s)}` : `${pad(mins)}:${pad(s)}`;
+}
+
+export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
+  isOnMeetingsTab,
+  onReturnToMeeting,
+}) => {
+  const {
+    activeRoomId,
+    activeRoom,
+    isRoomMinimized,
+    setIsRoomMinimized,
+    connectionState,
+    autoClosedNotice,
+    dismissAutoClosedNotice,
+    callStartedAt,
+    isMuted,
+    isScreenSharing,
+    isRecording,
+    toggleMute,
+    toggleScreenShare,
+    leaveRoom,
+  } = useMeeting();
+
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    if (!callStartedAt) {
+      setElapsedSec(0);
+      return;
+    }
+    const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - callStartedAt) / 1000)));
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [callStartedAt]);
+
+  const showBar = Boolean(activeRoomId && activeRoom && (!isOnMeetingsTab || isRoomMinimized));
+  const participantCount = activeRoom ? Object.keys(activeRoom.participants || {}).length : 0;
+
+  const handleRestoreRoom = () => {
+    setIsRoomMinimized(false);
+    onReturnToMeeting();
+  };
+
+  if (!showBar && !autoClosedNotice) {
+    return null;
+  }
+
+  return (
+    <>
+      <Modal
+        isOpen={Boolean(autoClosedNotice)}
+        onClose={dismissAutoClosedNotice}
+        title="Phòng họp đã đóng"
+        size="sm"
+        footer={
+          <div className="flex justify-end w-full">
+            <button
+              type="button"
+              onClick={dismissAutoClosedNotice}
+              className="saho-modal-btn-primary"
+            >
+              Đã hiểu
+            </button>
+          </div>
+        }
+      >
+        <p className="text-[13px] text-[#1D202A] dark:text-slate-200 leading-relaxed">
+          {autoClosedNotice}
+        </p>
+      </Modal>
+
+      {showBar && activeRoom && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[90] max-w-[calc(100vw-24px)]">
+      <div className="flex items-center gap-2.5 sm:gap-3 px-3.5 py-2 rounded-[14px] bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-[#E8E9EF] dark:border-slate-700/90 shadow-[0_12px_32px_rgba(29,32,42,0.16)]">
+        {/* Room Live Status */}
+        <button
+          type="button"
+          onClick={handleRestoreRoom}
+          className="flex items-center gap-2.5 min-w-0 text-left group cursor-pointer"
+          title="Quay lại giao diện phòng họp"
+        >
+          <span className="relative flex h-2.5 w-2.5 shrink-0">
+            <span
+              className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
+                isRecording ? 'bg-[#FF4D4F]' : 'bg-[#0AB185]'
+              }`}
+            />
+            <span
+              className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                isRecording ? 'bg-[#FF4D4F]' : 'bg-[#0AB185]'
+              }`}
+            />
+          </span>
+
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-semibold text-[#1D202A] dark:text-slate-100 truncate max-w-[150px] sm:max-w-[220px] group-hover:text-[#1890FF] transition-colors">
+              {activeRoom.title}
+            </div>
+            <div className="flex items-center gap-2 text-[11px] text-[#838899] dark:text-slate-400">
+              <span className="inline-flex items-center gap-1">
+                <Users className="w-3 h-3" />
+                {participantCount}
+              </span>
+              <span>•</span>
+              <span className="font-mono tabular-nums">
+                {connectionState === 'connecting' ? 'Đang kết nối...' : formatElapsed(elapsedSec)}
+              </span>
+              {isRecording && (
+                <span className="inline-flex items-center gap-1 text-[#FF4D4F] font-semibold">
+                  <Radio className="w-3 h-3 animate-pulse" />
+                  REC
+                </span>
+              )}
+            </div>
+          </div>
+        </button>
+
+        <div className="h-6 w-px bg-[#E8E9EF] dark:bg-slate-700 shrink-0" />
+
+        {/* Quick Call Controls */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={toggleMute}
+            title={isMuted ? 'Bật micro' : 'Tắt micro'}
+            className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
+              isMuted
+                ? 'bg-[rgba(255,77,79,0.14)] text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.22)]'
+                : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#1D202A] dark:text-slate-200 hover:bg-[#E8E9EF] dark:hover:bg-slate-700'
+            }`}
+          >
+            {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleScreenShare}
+            title={isScreenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
+            className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
+              isScreenSharing
+                ? 'bg-[#1890FF] text-white hover:bg-[#40A9FF]'
+                : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#1D202A] dark:text-slate-200 hover:bg-[#E8E9EF] dark:hover:bg-slate-700'
+            }`}
+          >
+            {isScreenSharing ? <MonitorOff className="w-4 h-4" /> : <MonitorUp className="w-4 h-4" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleRestoreRoom}
+            title="Mở rộng về phòng họp"
+            className="h-8 px-2.5 rounded-[8px] bg-[rgba(24,144,255,0.12)] hover:bg-[rgba(24,144,255,0.2)] text-[#1890FF] text-[12px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer active:scale-95"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Mở phòng</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={leaveRoom}
+            title="Rời phòng họp"
+            className="w-8 h-8 rounded-full bg-[#FF4D4F] hover:bg-[#ff7875] text-white flex items-center justify-center shadow-xs transition cursor-pointer active:scale-95"
+          >
+            <PhoneOff className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    </div>
+      )}
+    </>
+  );
+};

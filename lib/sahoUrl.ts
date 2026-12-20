@@ -31,6 +31,7 @@ export interface ParsedSahoRoute {
   userSubTab?: 'USERS' | 'ROLES' | 'PERMISSIONS';
   milestoneSubTab?: 'MILESTONES' | 'ADHOC';
   awardsSubTab?: 'LEADERBOARD' | 'BONUS_MINUS';
+  meetingRoomId?: string;
   isRoot?: boolean;
   isLogin?: boolean;
   modal?: {
@@ -86,6 +87,7 @@ export function getPagePath(
   taskTab: string,
   subTab?: string
 ): string {
+  if (section === 'meetings') return '/meetings';
   if (section === 'resources') return '/resources';
   if (section === 'users') {
     if (subTab === 'ROLES') return '/users/roles';
@@ -276,6 +278,14 @@ export function parseSahoRoute(pathname: string, search = ''): ParsedSahoRoute {
   // /next-week
   if (lowerFirst === 'next-week' || lowerFirst === 'nextweek') {
     return { section: 'tasks', taskTab: 'nextweek' };
+  }
+
+  // /meetings, /meetings/:roomId
+  if (lowerFirst === 'meetings' || lowerFirst === 'meeting') {
+    return {
+      section: 'meetings',
+      meetingRoomId: second ? decodeURIComponent(second) : undefined,
+    };
   }
 
   // /resources, /resources/create, /resources/:id/edit
