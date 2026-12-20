@@ -281,7 +281,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 z-50 bg-[#F3F4F7] dark:bg-[#080c14] overflow-y-auto transition-all duration-500 ease-out ${
+      className={`fixed inset-0 z-50 bg-[#F3F4F7] dark:bg-[#141414] overflow-y-auto transition-all duration-500 ease-out ${
         isExiting
           ? 'opacity-0 scale-[1.03] pointer-events-none'
           : 'opacity-100 scale-100 animate-in fade-in duration-300'

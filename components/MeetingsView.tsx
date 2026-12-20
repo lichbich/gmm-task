@@ -1,0 +1,2592 @@
+'use client';
+
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { useApp } from '../context/AppContext';
+import { useMeeting } from '../context/MeetingContext';
+import { MeetingRoomKind, MeetingRoomRecord, MeetingParticipant } from '../types/meeting';
+import { isUserAdminOrPM, Specialization } from '../types/task';
+import { UserAvatar } from './common/UserAvatar';
+import { SahoStatusTag } from './common/SahoControls';
+import { Modal } from './common/Modal';
+import { Dropdown } from './common/Dropdown';
+import { ActionMenu, ActionMenuItem } from './common/ActionMenu';
+import { pushPageUrl } from '../lib/sahoUrl';
+import {
+  Video,
+  VideoOff,
+  Mic,
+  MicOff,
+  Volume2,
+  VolumeX,
+  MonitorUp,
+  MonitorOff,
+  PhoneOff,
+  MessageSquare,
+  Users,
+  FileText,
+  Hand,
+  CircleDot,
+  Square,
+  Send,
+  Copy,
+  Check,
+  Plus,
+  Maximize2,
+  Minimize2,
+  ArrowLeft,
+  Trash2,
+  Clock,
+  Flag,
+  CheckCircle2,
+  ListTodo,
+  Sparkles,
+  Loader2,
+  Radio,
+  Search,
+  Pin,
+  PinOff,
+  ExternalLink,
+  AlertTriangle,
+  ChevronUp,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Calendar,
+  Info,
+  RefreshCw,
+} from 'lucide-react';
+
+interface MeetingsViewProps {
+  isActive?: boolean;
+  initialRoomId?: string | null;
+  onClearInitialRoomId?: () => void;
+  onNavigateToWorkSchedules?: () => void;
+  onCreateTaskFromActionItem?: (title: string, role?: Specialization) => void;
+}
+
+type RoomSideTab = 'CHAT' | 'PARTICIPANTS' | 'NOTES';
+
+function getDateKey(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function isSameCalendarDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+const WEEKDAY_LABELS_VI = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+
+function formatVietnameseFullDate(d: Date): string {
+  const dayNames = ['Chủ Nhật', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  return `${dayNames[d.getDay()]}, ${dd}/${mm}/${d.getFullYear()}`;
+}
+
+function formatClock(sec: number): string {
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(hrs)}:${pad(mins)}:${pad(s)}`;
+}
+
+function formatMessageTime(ts: number): string {
+  const d = new Date(ts);
+  return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatFullDateTime(ts: number): string {
+  const d = new Date(ts);
+  return d.toLocaleString('vi-VN', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+// Reusable <video> element that safely attaches MediaStream
+const StreamVideo: React.FC<{
+  stream: MediaStream | null;
+  muted?: boolean;
+  className?: string;
+}> = ({ stream, muted = true, className = '' }) => {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (stream) {
+      el.srcObject = stream;
+      const tryPlay = () => {
+        el.play().catch(() => {});
+      };
+      tryPlay();
+      const tracks = stream.getVideoTracks();
+      tracks.forEach((t) => {
+        t.addEventListener('unmute', tryPlay);
+      });
+      return () => {
+        tracks.forEach((t) => {
+          t.removeEventListener('unmute', tryPlay);
+        });
+      };
+    } else {
+      el.srcObject = null;
+    }
+  }, [stream]);
+
+  return (
+    <video
+      ref={videoRef}
+      autoPlay
+      playsInline
+      muted={muted}
+      className={className}
+    />
+  );
+};
+
+// Render message text with clickable URLs
+function renderMessageWithLinks(text: string, isSelf: boolean) {
+  const urlRegex = /(https?:\/\/[^\s]+)/g;
+  const parts = text.split(urlRegex);
+  return parts.map((part, idx) => {
+    if (urlRegex.test(part)) {
+      return (
+        <a
+          key={idx}
+          href={part}
+          target="_blank"
+          rel="noopener noreferrer"
+          className={`underline break-all ${
+            isSelf ? 'text-white/95 hover:text-white' : 'text-[#1890FF] hover:text-[#40A9FF]'
+          }`}
+        >
+          {part}
+        </a>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+export const MeetingsView: React.FC<MeetingsViewProps> = ({
+  isActive = true,
+  initialRoomId,
+  onClearInitialRoomId,
+  onNavigateToWorkSchedules,
+  onCreateTaskFromActionItem,
+}) => {
+  const { currentUser, users, roles, milestones, tasks, confirmDialog } = useApp();
+  const {
+    rooms,
+    summaries,
+    activeRoomId,
+    activeRoom,
+    isRoomMinimized,
+    setIsRoomMinimized,
+    myPeerId,
+    connectionState,
+    callStartedAt,
+    isMuted,
+    isSpeakerMuted,
+    isScreenSharing,
+    isCameraOn,
+    isHandRaised,
+    localScreenStream,
+    localCameraStream,
+    remoteMediaMap,
+    speakingPeerIds,
+    audioDevices,
+    videoDevices,
+    selectedAudioDeviceId,
+    selectedVideoDeviceId,
+    refreshMediaDevices,
+    selectAudioDevice,
+    selectVideoDevice,
+    peerVolumes,
+    locallyMutedPeers,
+    setPeerVolume,
+    toggleLocalMutePeer,
+    muteRemoteParticipant,
+    isRecording,
+    recordingDurationSec,
+    isAiAudioCapturing,
+    hasCapturedAiAudio,
+    isGeneratingSummary,
+    createRoom,
+    deleteRoom,
+    joinRoom,
+    leaveRoom,
+    toggleMute,
+    toggleSpeakerMute,
+    toggleScreenShare,
+    toggleCamera,
+    toggleHandRaise,
+    sendChatMessage,
+    updateSharedNotes,
+    startLocalRecording,
+    stopLocalRecording,
+    toggleAiAudioCapture,
+    generateAiSummary,
+    deleteSummary,
+  } = useMeeting();
+
+  // Lobby states
+  const [searchQuery, setSearchQuery] = useState('');
+  const [calendarMonth, setCalendarMonth] = useState<Date>(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  });
+  const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
+  const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [detailRoom, setDetailRoom] = useState<MeetingRoomRecord | null>(null);
+  const [newRoomTitle, setNewRoomTitle] = useState('');
+  const [newRoomKind, setNewRoomKind] = useState<MeetingRoomKind>('urgent');
+  const [newRoomRole, setNewRoomRole] = useState('');
+  const [newRoomMilestoneId, setNewRoomMilestoneId] = useState('');
+  const [newRoomDesc, setNewRoomDesc] = useState('');
+  const [isCreatingRoom, setIsCreatingRoom] = useState(false);
+
+  // Active Room UI states
+  const [sideTab, setSideTab] = useState<RoomSideTab>('CHAT');
+  const [showSidePanel, setShowSidePanel] = useState<boolean>(true);
+  const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
+  const [chatInput, setChatInput] = useState('');
+  const [localNotesDraft, setLocalNotesDraft] = useState('');
+  const [callElapsedSec, setCallElapsedSec] = useState(0);
+  const [copiedRoomId, setCopiedRoomId] = useState<string | null>(null);
+  const [isStageFullscreen, setIsStageFullscreen] = useState(false);
+
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const lastRemoteNotesRef = useRef<string>('');
+  const autoJoinedInitialRef = useRef<string | null>(null);
+
+  const usersByAccountMap = useMemo(() => {
+    const map = new Map<string, (typeof users)[number]>();
+    users.forEach((u) => {
+      if (u.account) map.set(u.account.toLowerCase(), u);
+    });
+    return map;
+  }, [users]);
+
+  const milestonesByIdMap = useMemo(() => {
+    const map = new Map<string, (typeof milestones)[number]>();
+    milestones.forEach((m) => map.set(m.id, m));
+    return map;
+  }, [milestones]);
+
+  // Handle deep-link `/meetings/:roomId`
+  useEffect(() => {
+    if (!isActive || !initialRoomId) return;
+    if (autoJoinedInitialRef.current === initialRoomId) return;
+    autoJoinedInitialRef.current = initialRoomId;
+    const found = rooms.find((r) => r.id === initialRoomId);
+    joinRoom(initialRoomId, found);
+    onClearInitialRoomId?.();
+  }, [isActive, initialRoomId, rooms, joinRoom, onClearInitialRoomId]);
+
+  // Sync URL cleanly when entering, minimizing, or exiting a room while on Meetings tab
+  useEffect(() => {
+    if (!isActive) return;
+    if (activeRoomId && !isRoomMinimized) {
+      pushPageUrl(`/meetings/${encodeURIComponent(activeRoomId)}`, `${activeRoom?.title || 'Phòng Họp'} — Saho Task`);
+    } else {
+      pushPageUrl('/meetings', 'Phòng Họp — Saho Task');
+    }
+  }, [isActive, activeRoomId, isRoomMinimized, activeRoom?.title]);
+
+  // Sync shared notes from Firebase into local textarea when updated by someone else
+  useEffect(() => {
+    const remoteNotes = activeRoom?.sharedNotes || '';
+    if (remoteNotes !== lastRemoteNotesRef.current) {
+      lastRemoteNotesRef.current = remoteNotes;
+      setLocalNotesDraft(remoteNotes);
+    }
+  }, [activeRoom?.id, activeRoom?.sharedNotes]);
+
+  // Elapsed call timer
+  useEffect(() => {
+    if (!callStartedAt) {
+      setCallElapsedSec(0);
+      return;
+    }
+    const tick = () => setCallElapsedSec(Math.max(0, Math.floor((Date.now() - callStartedAt) / 1000)));
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [callStartedAt]);
+
+  // Auto-scroll chat to bottom on new messages
+  const chatMessages = useMemo(() => {
+    if (!activeRoom?.messages) return [];
+    return Object.values(activeRoom.messages).sort((a, b) => a.createdAt - b.createdAt);
+  }, [activeRoom?.messages]);
+
+  useEffect(() => {
+    if (sideTab === 'CHAT') {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [chatMessages.length, sideTab]);
+
+  // Listen to fullscreen exit via Esc
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsStageFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const handleToggleFullscreen = () => {
+    const el = stageContainerRef.current;
+    if (!el) return;
+    if (!document.fullscreenElement) {
+      el.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  };
+
+  const handleCopyRoomLink = (roomId: string) => {
+    const url = `${window.location.origin}/meetings/${encodeURIComponent(roomId)}`;
+    navigator.clipboard.writeText(url);
+    setCopiedRoomId(roomId);
+    setTimeout(() => setCopiedRoomId((prev) => (prev === roomId ? null : prev)), 2000);
+  };
+
+  const handleCreateRoomSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRoomTitle.trim() || isCreatingRoom) return;
+    setIsCreatingRoom(true);
+    try {
+      const created = await createRoom({
+        title: newRoomTitle.trim(),
+        kind: newRoomKind,
+        roleCode: newRoomRole || undefined,
+        relatedMilestoneId: newRoomMilestoneId || undefined,
+        description: newRoomDesc.trim() || undefined,
+      });
+      if (created) {
+        setIsCreateModalOpen(false);
+        setNewRoomTitle('');
+        setNewRoomDesc('');
+        setNewRoomRole('');
+        setNewRoomMilestoneId('');
+        await joinRoom(created.id, created);
+      }
+    } finally {
+      setIsCreatingRoom(false);
+    }
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chatInput.trim()) return;
+    const text = chatInput;
+    setChatInput('');
+    await sendChatMessage(text);
+  };
+
+  // =========================================================================
+  // ACTIVE ROOM VIEW — Matching reference layout 100% with Saho Figma tokens
+  // =========================================================================
+  if (activeRoomId && activeRoom && !isRoomMinimized) {
+    const participantsList: MeetingParticipant[] = Object.values(activeRoom.participants || {})
+      .filter((p): p is MeetingParticipant => Boolean(p && p.peerId && p.account))
+      .sort((a, b) => {
+        // Screen sharer first, then self, then speaking, then joined time
+        if (Boolean(a.isScreenSharing) !== Boolean(b.isScreenSharing)) {
+          return a.isScreenSharing ? -1 : 1;
+        }
+        if (a.peerId === myPeerId) return -1;
+        if (b.peerId === myPeerId) return 1;
+        return (a.joinedAt || 0) - (b.joinedAt || 0);
+      });
+
+    const anyRecording =
+      isRecording || participantsList.some((p) => Boolean(p.isRecording));
+
+    const canMuteOthers = Boolean(
+      isUserAdminOrPM(currentUser) ||
+        currentUser?.role === 'Leader' ||
+        (currentUser?.account &&
+          activeRoom.createdByAccount &&
+          activeRoom.createdByAccount.toLowerCase() === currentUser.account.toLowerCase())
+    );
+
+    // Resolve Main Stage target: active screen share > pinned peer > active speaker > first participant
+    const getScreenStreamForPeer = (p: MeetingParticipant): MediaStream | null => {
+      if (p.peerId === myPeerId) return localScreenStream;
+      return remoteMediaMap[p.peerId]?.screenStream || null;
+    };
+
+    const getCameraStreamForPeer = (p: MeetingParticipant): MediaStream | null => {
+      if (p.peerId === myPeerId) return localCameraStream;
+      return remoteMediaMap[p.peerId]?.cameraStream || null;
+    };
+
+    const activeSharer = participantsList.find((p) => Boolean(getScreenStreamForPeer(p)));
+    const pinnedPeer = pinnedPeerId
+      ? participantsList.find((p) => p.peerId === pinnedPeerId) || null
+      : null;
+    const activeSpeaker = participantsList.find(
+      (p) => speakingPeerIds.has(p.peerId) && p.peerId !== myPeerId
+    );
+    const stagePeer: MeetingParticipant | null =
+      pinnedPeer || activeSharer || activeSpeaker || participantsList[0] || null;
+
+    const stageScreenStream = stagePeer ? getScreenStreamForPeer(stagePeer) : null;
+    const stageCameraStream = stagePeer ? getCameraStreamForPeer(stagePeer) : null;
+    const stageUserObj = stagePeer?.account
+      ? usersByAccountMap.get(stagePeer.account.toLowerCase())
+      : undefined;
+    const isStagePeerSpeaking = Boolean(stagePeer && speakingPeerIds.has(stagePeer.peerId));
+    const raisedHandPeers = participantsList.filter((p) => p.isHandRaised);
+
+    const linkedMilestone = activeRoom.relatedMilestoneId
+      ? milestonesByIdMap.get(activeRoom.relatedMilestoneId)
+      : undefined;
+
+    const roomSummaries = summaries.filter((s) => s.roomId === activeRoom.id);
+
+    const micDeviceItems: ActionMenuItem[] = [
+      {
+        key: '__default_mic__',
+        label: 'Mặc định hệ thống',
+        icon: <Mic className="w-3.5 h-3.5" />,
+        active: !selectedAudioDeviceId,
+        badge: !selectedAudioDeviceId ? <Check className="w-3.5 h-3.5 text-[#1890FF]" /> : undefined,
+        onClick: () => selectAudioDevice(''),
+      },
+      ...audioDevices
+        .filter((d) => Boolean(d.deviceId && d.deviceId.trim()))
+        .map((d, idx) => ({
+          key: d.deviceId,
+          label: d.label || `Micro ${idx + 1}`,
+          icon: <Mic className="w-3.5 h-3.5" />,
+          active: selectedAudioDeviceId === d.deviceId,
+          badge:
+            selectedAudioDeviceId === d.deviceId ? (
+              <Check className="w-3.5 h-3.5 text-[#1890FF]" />
+            ) : undefined,
+          onClick: () => selectAudioDevice(d.deviceId),
+        })),
+    ];
+
+    const camDeviceItems: ActionMenuItem[] = [
+      {
+        key: '__default_cam__',
+        label: 'Mặc định hệ thống',
+        icon: <Video className="w-3.5 h-3.5" />,
+        active: !selectedVideoDeviceId,
+        badge: !selectedVideoDeviceId ? <Check className="w-3.5 h-3.5 text-[#1890FF]" /> : undefined,
+        onClick: () => selectVideoDevice(''),
+      },
+      ...videoDevices
+        .filter((d) => Boolean(d.deviceId && d.deviceId.trim()))
+        .map((d, idx) => ({
+          key: d.deviceId,
+          label: d.label || `Camera ${idx + 1}`,
+          icon: <Video className="w-3.5 h-3.5" />,
+          active: selectedVideoDeviceId === d.deviceId,
+          badge:
+            selectedVideoDeviceId === d.deviceId ? (
+              <Check className="w-3.5 h-3.5 text-[#1890FF]" />
+            ) : undefined,
+          onClick: () => selectVideoDevice(d.deviceId),
+        })),
+    ];
+
+    const roomSwitcherItems: ActionMenuItem[] = rooms.map((r) => {
+      const pCount = Object.values(r.participants || {}).filter(
+        (p) => Boolean(p && p.peerId && p.account)
+      ).length;
+      const isCurrent = r.id === activeRoom.id;
+      return {
+        key: r.id,
+        label: r.title,
+        active: isCurrent,
+        icon:
+          r.kind === 'all-hands' ? (
+            <Users className="w-3.5 h-3.5" />
+          ) : r.kind === 'urgent' ? (
+            <AlertTriangle className="w-3.5 h-3.5 text-[#FF4D4F]" />
+          ) : r.kind === 'transfer' ? (
+            <FileText className="w-3.5 h-3.5 text-[#D46B08]" />
+          ) : (
+            <Video className="w-3.5 h-3.5" />
+          ),
+        badge: isCurrent ? (
+          <Check className="w-3.5 h-3.5 text-[#1890FF]" />
+        ) : pCount > 0 ? (
+          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[rgba(10,177,133,0.14)] text-[#0AB185] text-[10px] font-bold tabular-nums">
+            <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185]" />
+            {pCount}
+          </span>
+        ) : undefined,
+        onClick: () => {
+          if (!isCurrent) {
+            joinRoom(r.id, r);
+          }
+        },
+      };
+    });
+
+    const moreMenuItems: ActionMenuItem[] = [
+      {
+        key: 'minimize',
+        label: 'Thu nhỏ về danh sách phòng họp',
+        icon: <Minimize2 className="w-3.5 h-3.5" />,
+        onClick: () => {
+          setIsRoomMinimized(true);
+        },
+      },
+      {
+        key: 'copy-link',
+        label: copiedRoomId === activeRoom.id ? 'Đã sao chép link phòng' : 'Sao chép link mời họp',
+        icon: copiedRoomId === activeRoom.id ? <Check className="w-3.5 h-3.5 text-[#0AB185]" /> : <Copy className="w-3.5 h-3.5" />,
+        onClick: () => handleCopyRoomLink(activeRoom.id),
+      },
+      {
+        key: 'ai-audio',
+        label: isAiAudioCapturing ? 'Dừng thu âm nền AI' : 'Bật thu âm nền cho Biên bản AI',
+        icon: <Radio className={`w-3.5 h-3.5 ${isAiAudioCapturing ? 'text-[#FF4D4F]' : ''}`} />,
+        onClick: toggleAiAudioCapture,
+      },
+      {
+        key: 'fullscreen',
+        label: isStageFullscreen ? 'Thoát toàn màn hình' : 'Phóng to màn hình chính',
+        icon: <Maximize2 className="w-3.5 h-3.5" />,
+        onClick: handleToggleFullscreen,
+      },
+    ];
+
+    return (
+      <div className="flex flex-col gap-3.5 h-[calc(100vh-108px)] min-h-[580px]">
+        {/* TOP MEETING INFO BAR (matches screenshot: "Invited to the call [N]" left, "Recording 00:00:00" right) */}
+        <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap shadow-[0_1px_2px_rgba(29,32,42,0.03)] shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setIsRoomMinimized(true)}
+              className="h-8 px-2.5 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800 text-[#838899] hover:text-[#1890FF] hover:border-[#1890FF] text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+              title="Thu nhỏ về danh sách phòng họp (không ngắt cuộc gọi)"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Thu nhỏ</span>
+            </button>
+
+            <ActionMenu
+              items={roomSwitcherItems}
+              align="left"
+              menuWidth={296}
+              title="Chuyển nhanh sang phòng họp khác"
+              ariaLabel="Chuyển nhanh phòng họp"
+              buttonClassName="!w-auto h-8 px-2.5 rounded-[8px] text-[#1D202A] dark:text-slate-100 hover:bg-[#F3F4F7] dark:hover:bg-slate-800 border border-transparent hover:border-[#E8E9EF] dark:hover:border-slate-700"
+              activeButtonClassName="!w-auto h-8 px-2.5 rounded-[8px] bg-[#F3F4F7] dark:bg-slate-800 text-[#1890FF] border border-[#1890FF]/40"
+              triggerIcon={(open) => (
+                <span className="inline-flex items-center gap-1.5 max-w-[200px] sm:max-w-[320px]">
+                  <span className="text-[13.5px] font-semibold truncate">{activeRoom.title}</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-[#838899] shrink-0 transition-transform duration-150 ${
+                      open ? 'rotate-180 text-[#1890FF]' : ''
+                    }`}
+                  />
+                </span>
+              )}
+              header={
+                <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-[#838899]">
+                  <span>Danh sách phòng họp</span>
+                  <span className="font-mono">{rooms.length}</span>
+                </div>
+              }
+              footer={
+                <button
+                  type="button"
+                  onClick={() => setIsRoomMinimized(true)}
+                  className="w-full py-1 text-center text-[11.5px] font-semibold text-[#1890FF] hover:underline cursor-pointer"
+                >
+                  Xem danh sách phòng &amp; Lịch họp
+                </button>
+              }
+            />
+
+            {activeRoom.roleCode && (
+              <SahoStatusTag variant="info" shape="tag" size="sm">
+                {activeRoom.roleCode}
+              </SahoStatusTag>
+            )}
+
+            {linkedMilestone && (
+              <SahoStatusTag variant="purple" shape="tag" size="sm" className="hidden lg:inline-flex">
+                <Flag className="w-3 h-3" />
+                <span className="max-w-[160px] truncate">{linkedMilestone.title}</span>
+              </SahoStatusTag>
+            )}
+
+            <button
+              type="button"
+              onClick={() => handleCopyRoomLink(activeRoom.id)}
+              className="h-7 px-2.5 rounded-[6px] bg-[#F3F4F7] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.12)] text-[#838899] hover:text-[#1890FF] text-[11.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer"
+              title="Sao chép link mời họp"
+            >
+              {copiedRoomId === activeRoom.id ? (
+                <>
+                  <Check className="w-3 h-3 text-[#0AB185]" />
+                  <span className="text-[#0AB185]">Đã chép link</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3" />
+                  <span className="hidden sm:inline">Copy link</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Right Status: Recording indicator or Live Call Clock */}
+          <div className="flex items-center gap-3 shrink-0">
+            {isAiAudioCapturing && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] bg-[rgba(24,144,255,0.10)] text-[#1890FF] text-[11px] font-semibold">
+                <Radio className="w-3 h-3 animate-pulse" />
+                <span>Đang thu âm AI</span>
+              </span>
+            )}
+
+            <div className="text-right leading-tight">
+              <div className="text-[11px] text-[#838899] dark:text-slate-400 font-medium">
+                {anyRecording
+                  ? 'Recording'
+                  : connectionState === 'connecting'
+                  ? 'Đang kết nối...'
+                  : connectionState === 'reconnecting'
+                  ? 'Đang nối lại...'
+                  : 'Thời lượng'}
+              </div>
+              <div className="flex items-center justify-end gap-1.5 font-mono text-[13px] font-bold text-[#1D202A] dark:text-slate-100 tabular-nums">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    anyRecording
+                      ? 'bg-[#FF4D4F] animate-pulse'
+                      : connectionState === 'connected'
+                      ? 'bg-[#0AB185]'
+                      : 'bg-[#FFA940] animate-pulse'
+                  }`}
+                />
+                <span>{formatClock(isRecording ? recordingDurationSec : callElapsedSec)}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* MAIN WORKSPACE: Left (Stage + Vertical Participant Strip + Control Dock) | Right (Chat / Participants / Notes Panel) */}
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-4">
+          {/* LEFT COLUMN */}
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col gap-3">
+            {/* Stage + Vertical Participant Strip */}
+            <div className="flex-1 min-h-0 flex gap-3">
+              {/* MAIN STAGE */}
+              <div
+                ref={stageContainerRef}
+                className="flex-1 min-w-0 relative rounded-[16px] overflow-hidden border border-[#E8E9EF] dark:border-[#323438] bg-[#F8FAFB] dark:bg-[#1B1B1C] flex items-center justify-center shadow-[0_2px_10px_rgba(29,32,42,0.04)]"
+              >
+                {stageScreenStream ? (
+                  <StreamVideo
+                    stream={stageScreenStream}
+                    muted
+                    className="w-full h-full object-contain bg-[#121212]"
+                  />
+                ) : stageCameraStream ? (
+                  <StreamVideo
+                    stream={stageCameraStream}
+                    muted
+                    className={`w-full h-full object-cover bg-[#121212] ${
+                      stagePeer?.peerId === myPeerId ? '-scale-x-100' : ''
+                    }`}
+                  />
+                ) : stagePeer ? (
+                  /* Voice-First Clean Saho Stage */
+                  <div className="flex flex-col items-center justify-center gap-4 p-6 text-center select-none">
+                    <div className="relative">
+                      {isStagePeerSpeaking && (
+                        <>
+                          <span className="absolute -inset-4 rounded-full bg-[rgba(24,144,255,0.16)] animate-ping" />
+                          <span className="absolute -inset-2 rounded-full border-2 border-[#1890FF]/60" />
+                        </>
+                      )}
+                      <div
+                        className={`relative rounded-full p-1 transition-all duration-200 ${
+                          isStagePeerSpeaking
+                            ? 'ring-4 ring-[#1890FF]/40 scale-[1.03]'
+                            : 'ring-2 ring-[#E8E9EF] dark:ring-slate-700'
+                        }`}
+                      >
+                        <UserAvatar
+                          user={stageUserObj}
+                          account={stagePeer.account}
+                          size="xl"
+                          shape="circle"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="text-[18px] font-bold text-[#1D202A] dark:text-slate-100">
+                        {stagePeer.name}
+                      </div>
+                      <div className="flex items-center justify-center gap-2 text-[12px] text-[#838899] dark:text-slate-400">
+                        <span className="font-mono">@{stagePeer.account}</span>
+                        {stagePeer.role && (
+                          <SahoStatusTag variant="info" shape="tag" size="sm">
+                            {stagePeer.role}
+                          </SahoStatusTag>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="text-[12px] text-[#838899] dark:text-slate-400 bg-white/80 dark:bg-slate-800/80 border border-[#E8E9EF] dark:border-slate-700 px-3.5 py-1.5 rounded-full inline-flex items-center gap-2">
+                      {stagePeer.isMuted ? (
+                        <>
+                          <MicOff className="w-3.5 h-3.5 text-[#FF4D4F]" />
+                          <span>Micro đang tắt</span>
+                        </>
+                      ) : isStagePeerSpeaking ? (
+                        <>
+                          <span className="w-2 h-2 rounded-full bg-[#1890FF] animate-pulse" />
+                          <span className="text-[#1890FF] font-medium">Đang phát biểu...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Mic className="w-3.5 h-3.5 text-[#0AB185]" />
+                          <span>Chế độ họp thoại (Bấm Share màn hình bên dưới để trình chiếu)</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-sm text-[#838899]">Đang chuẩn bị phòng họp...</div>
+                )}
+
+                {/* Top-Left Speaker Name Pill (exact match to "Den Mark" pill in screenshot) */}
+                {stagePeer && (
+                  <div className="absolute top-3.5 left-3.5 flex items-center gap-2">
+                    <div className="px-3 py-1.5 rounded-[8px] bg-[#1D202A]/75 backdrop-blur-md text-white text-[12.5px] font-semibold flex items-center gap-2 shadow-xs">
+                      <span>{stagePeer.name}</span>
+                      {stagePeer.peerId === myPeerId && (
+                        <span className="text-[10.5px] text-white/70 font-normal">(Bạn)</span>
+                      )}
+                      {stageScreenStream && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#1890FF] text-[10px] font-bold">
+                          Đang share màn hình
+                        </span>
+                      )}
+                    </div>
+                    {pinnedPeerId && (
+                      <button
+                        type="button"
+                        onClick={() => setPinnedPeerId(null)}
+                        className="h-8 px-2.5 rounded-[8px] bg-[#1D202A]/70 hover:bg-[#1D202A]/90 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition"
+                        title="Bỏ ghim người đang xem"
+                      >
+                        <PinOff className="w-3.5 h-3.5" />
+                        <span>Bỏ ghim</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Top-Right Mic Status & Fullscreen Pill (matches screenshot top-right mic icon) */}
+                {stagePeer && (
+                  <div className="absolute top-3.5 right-3.5 flex items-center gap-2">
+                    {stageScreenStream && (
+                      <button
+                        type="button"
+                        onClick={handleToggleFullscreen}
+                        className="w-9 h-9 rounded-[10px] bg-[#1D202A]/70 hover:bg-[#1D202A]/90 backdrop-blur-md text-white flex items-center justify-center transition cursor-pointer"
+                        title={isStageFullscreen ? 'Thu nhỏ' : 'Phóng to toàn màn hình'}
+                      >
+                        {isStageFullscreen ? (
+                          <Minimize2 className="w-4 h-4" />
+                        ) : (
+                          <Maximize2 className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
+                    <div
+                      className={`w-9 h-9 rounded-[10px] backdrop-blur-md flex items-center justify-center text-white ${
+                        stagePeer.isMuted
+                          ? 'bg-[#FF4D4F]/85'
+                          : isStagePeerSpeaking
+                          ? 'bg-[#1890FF]/90'
+                          : 'bg-[#1D202A]/65'
+                      }`}
+                      title={stagePeer.isMuted ? 'Đang tắt mic' : 'Mic đang bật'}
+                    >
+                      {stagePeer.isMuted ? (
+                        <MicOff className="w-4 h-4" />
+                      ) : (
+                        <Mic className="w-4 h-4" />
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* RAISE HAND COMPACT SIDE CARDS (smooth enter/exit beside Main Stage ONLY when someone raises hand) */}
+              {raisedHandPeers.length > 0 && (
+                <div className="w-[104px] sm:w-[114px] shrink-0 flex flex-col gap-2 overflow-y-auto no-scrollbar tab-content-animate">
+                  {raisedHandPeers.map((rp) => {
+                    const rpUser = rp.account
+                      ? usersByAccountMap.get(rp.account.toLowerCase())
+                      : undefined;
+                    const isSelfCard = rp.peerId === myPeerId;
+                    const isRpSpeaking = speakingPeerIds.has(rp.peerId);
+                    const isRpPinned = pinnedPeerId === rp.peerId;
+
+                    return (
+                      <div
+                        key={rp.peerId}
+                        onClick={() =>
+                          setPinnedPeerId((prev) => (prev === rp.peerId ? null : rp.peerId))
+                        }
+                        title={`${rp.name} đang giơ tay phát biểu (bấm để ghim)`}
+                        className={`relative rounded-[12px] px-2 py-2.5 border transition-all duration-200 cursor-pointer flex flex-col items-center text-center gap-1.5 shadow-[0_2px_8px_rgba(255,169,64,0.12)] tab-content-animate ${
+                          isRpPinned
+                            ? 'border-[#1890FF] bg-[rgba(255,169,64,0.14)] dark:bg-[#2a2114]'
+                            : 'border-[#FFA940]/70 bg-[#FFFBE6]/90 dark:bg-[#261e12] hover:border-[#FFA940]'
+                        }`}
+                      >
+                        {/* Avatar with compact Hand badge */}
+                        <div className="relative">
+                          {isRpSpeaking && (
+                            <span className="absolute -inset-1 rounded-full border-2 border-[#1890FF] animate-pulse" />
+                          )}
+                          <UserAvatar
+                            user={rpUser}
+                            account={rp.account}
+                            size="sm"
+                            shape="circle"
+                          />
+                          <span
+                            className="absolute -top-1 -right-1.5 w-5 h-5 rounded-full bg-[#FFA940] text-white flex items-center justify-center shadow-xs ring-2 ring-[#FFFBE6] dark:ring-[#261e12]"
+                            title="Đang giơ tay phát biểu"
+                          >
+                            <Hand className="w-2.5 h-2.5" />
+                          </span>
+                        </div>
+
+                        {/* Single-line compact name */}
+                        <div className="w-full min-w-0">
+                          <div className="text-[11px] font-semibold text-[#1D202A] dark:text-slate-100 truncate">
+                            {rp.name}
+                            {isSelfCard ? ' (Bạn)' : ''}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* BOTTOM CONTROL DOCK (exact centered circular button dock from reference image!) */}
+            <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[14px] px-4 py-2.5 flex items-center justify-center gap-2 sm:gap-3 flex-wrap shrink-0 shadow-[0_1px_2px_rgba(29,32,42,0.03)]">
+              {/* 1. Speaker toggle */}
+              <button
+                type="button"
+                onClick={toggleSpeakerMute}
+                title={isSpeakerMuted ? 'Bật loa' : 'Tắt loa'}
+                className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                  isSpeakerMuted
+                    ? 'bg-[rgba(255,77,79,0.12)] border-[#FF4D4F]/30 text-[#FF4D4F]'
+                    : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF] hover:text-[#1890FF]'
+                }`}
+              >
+                {isSpeakerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+
+              {/* 2. Mic split-pill (Left chevron = select Mic source, Right button = mute/unmute) */}
+              <div
+                className={`inline-flex items-center h-10 rounded-full border p-0.5 transition ${
+                  isMuted
+                    ? 'bg-[rgba(255,77,79,0.12)] dark:bg-[#3A1D22] border-[#FF4D4F]/35'
+                    : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700'
+                }`}
+              >
+                <ActionMenu
+                  items={micDeviceItems}
+                  align="left"
+                  preferredPlacement="top"
+                  menuWidth={264}
+                  onOpen={() => refreshMediaDevices()}
+                  title="Chọn nguồn Micro"
+                  ariaLabel="Chọn nguồn Micro"
+                  buttonClassName={`w-7 h-9 !rounded-l-full !rounded-r-none ${
+                    isMuted
+                      ? 'text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.14)]'
+                      : 'text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-100 hover:bg-black/5 dark:hover:bg-white/5'
+                  }`}
+                  activeButtonClassName={`w-7 h-9 !rounded-l-full !rounded-r-none ${
+                    isMuted
+                      ? 'bg-[rgba(255,77,79,0.18)] text-[#FF4D4F]'
+                      : 'bg-black/5 dark:bg-white/10 text-[#1890FF]'
+                  }`}
+                  triggerIcon={(open) => (
+                    <ChevronUp
+                      className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                        open ? 'rotate-180' : ''
+                      }`}
+                    />
+                  )}
+                  header={
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#838899]">
+                        Nguồn Micro
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => refreshMediaDevices()}
+                        title="Làm mới danh sách Micro"
+                        className="p-1 rounded hover:bg-[#F3F4F7] dark:hover:bg-slate-800 text-[#838899] hover:text-[#1890FF] transition cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                      </button>
+                    </div>
+                  }
+                />
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  title={isMuted ? 'Bật micro' : 'Tắt micro'}
+                  className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
+                    isMuted
+                      ? 'bg-[#FF4D4F] hover:bg-[#ff7875] text-white shadow-xs'
+                      : 'bg-white dark:bg-slate-700/90 text-[#1D202A] dark:text-slate-100 hover:text-[#1890FF] shadow-xs'
+                  }`}
+                >
+                  {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                </button>
+              </div>
+
+              {/* 3. Camera split-pill (Left chevron = select Camera source, Right button = toggle camera) */}
+              <div
+                className={`inline-flex items-center h-10 rounded-full border p-0.5 transition ${
+                  isCameraOn
+                    ? 'bg-[rgba(24,144,255,0.14)] dark:bg-sky-950/60 border-[#1890FF]/40'
+                    : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700'
+                }`}
+              >
+                <ActionMenu
+                  items={camDeviceItems}
+                  align="left"
+                  preferredPlacement="top"
+                  menuWidth={264}
+                  onOpen={() => refreshMediaDevices()}
+                  title="Chọn nguồn Camera"
+                  ariaLabel="Chọn nguồn Camera"
+                  buttonClassName={`w-7 h-9 !rounded-l-full !rounded-r-none ${
+                    isCameraOn
+                      ? 'text-[#1890FF] hover:bg-[rgba(24,144,255,0.14)]'
+                      : 'text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-100 hover:bg-black/5 dark:hover:bg-white/5'
+                  }`}
+                  activeButtonClassName={`w-7 h-9 !rounded-l-full !rounded-r-none ${
+                    isCameraOn
+                      ? 'bg-[rgba(24,144,255,0.2)] text-[#1890FF]'
+                      : 'bg-black/5 dark:bg-white/10 text-[#1890FF]'
+                  }`}
+                  triggerIcon={(open) => (
+                    <ChevronUp
+                      className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                        open ? 'rotate-180' : ''
+                      }`}
+                    />
+                  )}
+                  header={
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#838899]">
+                        Nguồn Camera
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => refreshMediaDevices()}
+                        title="Làm mới danh sách Camera"
+                        className="p-1 rounded hover:bg-[#F3F4F7] dark:hover:bg-slate-800 text-[#838899] hover:text-[#1890FF] transition cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                      </button>
+                    </div>
+                  }
+                  footer={
+                    videoDevices.length === 0 ? (
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#838899]">
+                        <span>Chưa có tên Camera</span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const tmp = await navigator.mediaDevices.getUserMedia({
+                                video: true,
+                                audio: false,
+                              });
+                              tmp.getTracks().forEach((t) => t.stop());
+                              await refreshMediaDevices();
+                            } catch (err) {
+                              console.warn('[Meeting] Camera permission denied:', err);
+                            }
+                          }}
+                          className="text-[#1890FF] hover:underline font-semibold shrink-0 cursor-pointer"
+                        >
+                          Cấp quyền
+                        </button>
+                      </div>
+                    ) : undefined
+                  }
+                />
+                <button
+                  type="button"
+                  onClick={toggleCamera}
+                  title={isCameraOn ? 'Tắt camera' : 'Bật camera (tùy chọn)'}
+                  className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
+                    isCameraOn
+                      ? 'bg-[#1890FF] hover:bg-[#40A9FF] text-white shadow-xs'
+                      : 'bg-white dark:bg-slate-700/90 text-[#1D202A] dark:text-slate-100 hover:text-[#1890FF] shadow-xs'
+                  }`}
+                >
+                  {isCameraOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
+                </button>
+              </div>
+
+              {/* 4. BIG RED LEAVE / END CALL BUTTON (Center anchor) */}
+              <button
+                type="button"
+                onClick={() => leaveRoom()}
+                title="Rời phòng họp"
+                className="w-12 h-12 mx-1 rounded-full bg-[#FF4D4F] hover:bg-[#ff7875] text-white flex items-center justify-center shadow-[0_4px_14px_rgba(255,77,79,0.35)] transition cursor-pointer active:scale-95"
+              >
+                <PhoneOff className="w-5 h-5" />
+              </button>
+
+              {/* 5. Share Screen toggle */}
+              <button
+                type="button"
+                onClick={toggleScreenShare}
+                title={isScreenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
+                className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                  isScreenSharing
+                    ? 'bg-[#1890FF] border-[#1890FF] text-white shadow-xs'
+                    : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF] hover:text-[#1890FF]'
+                }`}
+              >
+                {isScreenSharing ? (
+                  <MonitorOff className="w-4 h-4" />
+                ) : (
+                  <MonitorUp className="w-4 h-4" />
+                )}
+              </button>
+
+              {/* 6. Local Recording toggle */}
+              <button
+                type="button"
+                onClick={isRecording ? stopLocalRecording : startLocalRecording}
+                title={isRecording ? 'Dừng quay màn hình & tải về' : 'Quay màn hình + âm thanh phòng họp (Miễn phí)'}
+                className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                  isRecording
+                    ? 'bg-[rgba(255,77,79,0.14)] border-[#FF4D4F] text-[#FF4D4F]'
+                    : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#FF4D4F] hover:text-[#FF4D4F]'
+                }`}
+              >
+                {isRecording ? (
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                ) : (
+                  <CircleDot className="w-4 h-4" />
+                )}
+              </button>
+
+              {/* 7. Raise Hand toggle */}
+              <button
+                type="button"
+                onClick={toggleHandRaise}
+                title={isHandRaised ? 'Hạ tay xuống' : 'Giơ tay phát biểu'}
+                className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                  isHandRaised
+                    ? 'bg-[rgba(255,169,64,0.18)] border-[#FFA940] text-[#D46B08]'
+                    : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#FFA940] hover:text-[#D46B08]'
+                }`}
+              >
+                <Hand className="w-4 h-4" />
+              </button>
+
+              {/* 8. Toggle Right Side Panel */}
+              <button
+                type="button"
+                onClick={() => setShowSidePanel((prev) => !prev)}
+                title={showSidePanel ? 'Ẩn khung Chat / Thành viên / Ghi chú' : 'Mở khung Chat / Thành viên / Ghi chú'}
+                className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                  showSidePanel
+                    ? 'bg-[rgba(24,144,255,0.12)] border-[#1890FF]/40 text-[#1890FF]'
+                    : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF] hover:text-[#1890FF]'
+                }`}
+              >
+                <MessageSquare className="w-4 h-4" />
+              </button>
+
+              {/* 10. More Menu (Shared ActionMenu) */}
+              <ActionMenu
+                items={moreMenuItems}
+                size="md"
+                buttonClassName="w-10 h-10 !rounded-full border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800"
+                title="Tùy chọn thêm"
+              />
+            </div>
+          </div>
+
+          {/* RIGHT SIDE PANEL: Chat | Thành viên | Ghi chú AI (smooth entrance matching Saho tabs) */}
+          {showSidePanel && (
+            <div className="w-full lg:w-[330px] xl:w-[356px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[16px] flex flex-col min-h-[340px] lg:min-h-0 overflow-hidden shrink-0 shadow-[0_2px_10px_rgba(29,32,42,0.03)] tab-content-animate">
+              {/* Segmented Tab Header matching screenshot ("Chat [12]" | "Participants [24]" | "Ghi chú") */}
+              <div className="px-3 py-2.5 border-b border-[#E8E9EF] dark:border-slate-800 flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSideTab('CHAT')}
+                  className={`flex-1 h-9 px-2 rounded-[8px] text-[12.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                    sideTab === 'CHAT'
+                      ? 'bg-[#F3F4F7] dark:bg-slate-800 text-[#1D202A] dark:text-slate-100'
+                      : 'text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200'
+                  }`}
+                >
+                  <span>Chat</span>
+                  <span
+                    className={`min-w-[20px] h-[18px] px-1.5 rounded-[5px] text-[10.5px] font-bold inline-flex items-center justify-center tabular-nums ${
+                      sideTab === 'CHAT'
+                        ? 'bg-[#1890FF] text-white'
+                        : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#838899]'
+                    }`}
+                  >
+                    {chatMessages.length}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSideTab('PARTICIPANTS')}
+                  className={`flex-1 h-9 px-2 rounded-[8px] text-[12.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                    sideTab === 'PARTICIPANTS'
+                      ? 'bg-[#F3F4F7] dark:bg-slate-800 text-[#1D202A] dark:text-slate-100'
+                      : 'text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200'
+                  }`}
+                >
+                  <span>Thành viên</span>
+                  <span
+                    className={`min-w-[20px] h-[18px] px-1.5 rounded-[5px] text-[10.5px] font-bold inline-flex items-center justify-center tabular-nums ${
+                      sideTab === 'PARTICIPANTS'
+                        ? 'bg-[#1890FF] text-white'
+                        : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#838899]'
+                    }`}
+                  >
+                    {participantsList.length}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSideTab('NOTES')}
+                  className={`h-9 px-2.5 rounded-[8px] text-[12.5px] font-semibold inline-flex items-center justify-center gap-1 transition cursor-pointer shrink-0 ${
+                    sideTab === 'NOTES'
+                      ? 'bg-[#F3F4F7] dark:bg-slate-800 text-[#1890FF]'
+                      : 'text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200'
+                  }`}
+                  title="Ghi chú chung & Biên bản AI"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Ghi chú</span>
+                </button>
+              </div>
+
+              {/* TAB 1: CHAT */}
+              {sideTab === 'CHAT' && (
+                <>
+                  <div className="flex-1 overflow-y-auto p-3.5 space-y-3 min-h-0">
+                    {chatMessages.length === 0 ? (
+                      <div className="h-full flex flex-col items-center justify-center text-center text-[#838899] dark:text-slate-400 px-4 py-8 gap-2">
+                        <MessageSquare className="w-8 h-8 text-[#C7CBD6] dark:text-slate-600" />
+                        <p className="text-[12.5px] font-medium">Chưa có tin nhắn nào trong phòng</p>
+                        <p className="text-[11px] text-[#A2A6B4]">
+                          Gửi link Figma, tài liệu hoặc ghi nhanh nội dung trao đổi tại đây.
+                        </p>
+                      </div>
+                    ) : (
+                      chatMessages.map((msg) => {
+                        const isSelf =
+                          currentUser?.account &&
+                          msg.senderAccount.toLowerCase() === currentUser.account.toLowerCase();
+                        const senderObj = usersByAccountMap.get(msg.senderAccount.toLowerCase());
+
+                        return (
+                          <div
+                            key={msg.id}
+                            className={`flex items-start gap-2 ${
+                              isSelf ? 'flex-row-reverse' : 'flex-row'
+                            }`}
+                          >
+                            <div className="mt-0.5 shrink-0">
+                              <UserAvatar
+                                user={senderObj}
+                                account={msg.senderAccount}
+                                size="xs"
+                                shape="circle"
+                              />
+                            </div>
+                            <div
+                              className={`max-w-[78%] rounded-[12px] px-3 py-2 text-[12.5px] leading-relaxed ${
+                                isSelf
+                                  ? 'bg-[#1890FF] text-white rounded-tr-[4px]'
+                                  : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#1D202A] dark:text-slate-100 rounded-tl-[4px]'
+                              }`}
+                            >
+                              {!isSelf && (
+                                <div className="text-[10.5px] font-semibold text-[#838899] dark:text-slate-400 mb-0.5">
+                                  {msg.senderName}
+                                </div>
+                              )}
+                              <div className="whitespace-pre-wrap break-words">
+                                {renderMessageWithLinks(msg.text, Boolean(isSelf))}
+                              </div>
+                              <div
+                                className={`text-[10px] mt-1 text-right ${
+                                  isSelf ? 'text-white/75' : 'text-[#A2A6B4]'
+                                }`}
+                              >
+                                {formatMessageTime(msg.createdAt)}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                    <div ref={chatEndRef} />
+                  </div>
+
+                  {/* Chat Composer matching screenshot */}
+                  <form
+                    onSubmit={handleSendChat}
+                    className="p-3 border-t border-[#E8E9EF] dark:border-slate-800 flex items-center gap-2 shrink-0 bg-[#F8FAFB]/60 dark:bg-slate-900"
+                  >
+                    <input
+                      type="text"
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      placeholder="Nhập tin nhắn..."
+                      className="flex-1 h-9 px-3 rounded-[10px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 text-[12.5px] text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:outline-none focus:border-[#1890FF] focus:ring-2 focus:ring-[#1890FF]/15 transition"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!chatInput.trim()}
+                      className="w-9 h-9 rounded-full bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-40 text-white flex items-center justify-center shrink-0 transition cursor-pointer active:scale-95"
+                      title="Gửi tin nhắn"
+                    >
+                      <Send className="w-4 h-4" />
+                    </button>
+                  </form>
+                </>
+              )}
+
+              {/* TAB 2: PARTICIPANTS (clean rows with per-member ActionMenu popover) */}
+              {sideTab === 'PARTICIPANTS' && (
+                <div className="flex-1 overflow-y-auto p-3 space-y-2 min-h-0">
+                  {participantsList.map((p) => {
+                    const pUser = p.account ? usersByAccountMap.get(p.account.toLowerCase()) : undefined;
+                    const isSelf = p.peerId === myPeerId;
+                    const isSpeaking = speakingPeerIds.has(p.peerId);
+                    const isPinned = pinnedPeerId === p.peerId;
+                    const peerVol = peerVolumes[p.peerId] !== undefined ? peerVolumes[p.peerId] : 1;
+                    const isPeerLocallyMuted = Boolean(locallyMutedPeers[p.peerId]) || peerVol <= 0.001;
+
+                    const memberMenuItems: ActionMenuItem[] = !isSelf
+                      ? [
+                          {
+                            key: 'local-mute',
+                            label: isPeerLocallyMuted ? 'Bật lại tiếng' : 'Tắt tiếng',
+                            icon: isPeerLocallyMuted ? (
+                              <Volume2 className="w-3.5 h-3.5 text-[#0AB185]" />
+                            ) : (
+                              <VolumeX className="w-3.5 h-3.5 text-[#FF4D4F]" />
+                            ),
+                            keepOpen: true,
+                            onClick: () => toggleLocalMutePeer(p.peerId),
+                          },
+                          {
+                            key: 'pin',
+                            label: isPinned ? 'Bỏ ghim màn hình' : 'Ghim lên màn hình chính',
+                            icon: isPinned ? (
+                              <PinOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Pin className="w-3.5 h-3.5" />
+                            ),
+                            onClick: () =>
+                              setPinnedPeerId((prev) => (prev === p.peerId ? null : p.peerId)),
+                          },
+                          ...(canMuteOthers && !p.isMuted
+                            ? [
+                                {
+                                  key: 'host-mute',
+                                  label: 'Tắt mic cho cả phòng',
+                                  icon: <MicOff className="w-3.5 h-3.5" />,
+                                  danger: true,
+                                  dividerBefore: true,
+                                  onClick: () => muteRemoteParticipant(p.peerId),
+                                },
+                              ]
+                            : []),
+                        ]
+                      : [];
+
+                    return (
+                      <div
+                        key={p.peerId}
+                        onClick={() => setPinnedPeerId((prev) => (prev === p.peerId ? null : p.peerId))}
+                        className={`p-2.5 rounded-[10px] border transition cursor-pointer flex items-center justify-between gap-2 ${
+                          isSpeaking
+                            ? 'border-[#1890FF]/60 bg-[rgba(24,144,255,0.06)]'
+                            : 'border-[#E8E9EF]/80 dark:border-slate-800 bg-[#F8FAFB]/60 dark:bg-slate-800/40 hover:border-[#40A9FF]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <UserAvatar user={pUser} account={p.account} size="sm" shape="circle" />
+                          <div className="min-w-0">
+                            <div className="text-[12.5px] font-semibold text-[#1D202A] dark:text-slate-100 truncate flex items-center gap-1.5">
+                              <span className="truncate">{p.name}</span>
+                              {isSelf && (
+                                <span className="text-[10px] text-[#838899] font-normal">(Bạn)</span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[#838899] dark:text-slate-400 truncate">
+                              @{p.account}
+                              {p.specializations && p.specializations.length > 0
+                                ? ` · ${p.specializations.join(', ')}`
+                                : ''}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {p.isHandRaised && (
+                            <span
+                              className="w-6 h-6 rounded-[6px] bg-[rgba(255,169,64,0.18)] text-[#D46B08] flex items-center justify-center"
+                              title="Đang giơ tay phát biểu"
+                            >
+                              <Hand className="w-3.5 h-3.5" />
+                            </span>
+                          )}
+                          {p.isScreenSharing && (
+                            <span
+                              className="w-6 h-6 rounded-[6px] bg-[rgba(24,144,255,0.14)] text-[#1890FF] flex items-center justify-center"
+                              title="Đang chia sẻ màn hình"
+                            >
+                              <MonitorUp className="w-3.5 h-3.5" />
+                            </span>
+                          )}
+                          {isPinned && (
+                            <span
+                              className="w-6 h-6 rounded-[6px] bg-[#F3F4F7] dark:bg-slate-700 text-[#1890FF] flex items-center justify-center"
+                              title="Đang ghim lên màn hình chính"
+                            >
+                              <Pin className="w-3.5 h-3.5" />
+                            </span>
+                          )}
+                          {!isSelf && isPeerLocallyMuted && (
+                            <span
+                              className="w-6 h-6 rounded-[6px] bg-[rgba(255,77,79,0.12)] text-[#FF4D4F] flex items-center justify-center"
+                              title="Bạn đang tắt tiếng thành viên này"
+                            >
+                              <VolumeX className="w-3.5 h-3.5" />
+                            </span>
+                          )}
+                          <span
+                            className={`w-6 h-6 rounded-[6px] flex items-center justify-center ${
+                              p.isMuted
+                                ? 'bg-[rgba(255,77,79,0.12)] text-[#FF4D4F]'
+                                : isSpeaking
+                                ? 'bg-[#1890FF] text-white'
+                                : 'bg-[rgba(10,177,133,0.14)] text-[#0AB185]'
+                            }`}
+                            title={p.isMuted ? 'Micro đang tắt' : 'Micro đang bật'}
+                          >
+                            {p.isMuted ? (
+                              <MicOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Mic className="w-3.5 h-3.5" />
+                            )}
+                          </span>
+
+                          {!isSelf && (
+                            <ActionMenu
+                              items={memberMenuItems}
+                              size="sm"
+                              menuWidth={228}
+                              align="right"
+                              title={`Tùy chọn cho ${p.name}`}
+                              ariaLabel={`Tùy chọn cho ${p.name}`}
+                              footer={
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center justify-between text-[11px] font-medium text-[#838899]">
+                                    <span>Âm lượng</span>
+                                    <span className="font-mono tabular-nums text-[#1D202A] dark:text-slate-200">
+                                      {isPeerLocallyMuted ? '0%' : `${Math.round(peerVol * 100)}%`}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    <Volume2 className="w-3.5 h-3.5 text-[#838899] shrink-0" />
+                                    <input
+                                      type="range"
+                                      min={0}
+                                      max={100}
+                                      step={5}
+                                      value={isPeerLocallyMuted ? 0 : Math.round(peerVol * 100)}
+                                      onChange={(e) =>
+                                        setPeerVolume(p.peerId, Number(e.target.value) / 100)
+                                      }
+                                      aria-label={`Âm lượng của ${p.name}`}
+                                      className="flex-1 h-1.5 accent-[#1890FF] cursor-pointer"
+                                    />
+                                  </div>
+                                </div>
+                              }
+                            />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* TAB 3: SHARED NOTES & AI MEETING SUMMARY */}
+              {sideTab === 'NOTES' && (
+                <div className="flex-1 overflow-y-auto p-3.5 space-y-3 min-h-0 flex flex-col">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11.5px] font-semibold text-[#1D202A] dark:text-slate-200">
+                        Ghi chú chung trong cuộc họp
+                      </label>
+                      {activeRoom.sharedNotesUpdatedBy && (
+                        <span className="text-[10px] text-[#838899] truncate max-w-[140px]">
+                          Sửa bởi {activeRoom.sharedNotesUpdatedBy}
+                        </span>
+                      )}
+                    </div>
+                    <textarea
+                      value={localNotesDraft}
+                      onChange={(e) => {
+                        setLocalNotesDraft(e.target.value);
+                        updateSharedNotes(e.target.value);
+                      }}
+                      rows={6}
+                      placeholder="Ghi nhanh các đầu mục thảo luận, quyết định hoặc lưu ý của team... (tự động đồng bộ cho cả phòng)"
+                      className="w-full rounded-[10px] p-2.5 text-[12px] leading-relaxed bg-[#F8FAFB] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:outline-none focus:border-[#1890FF] focus:bg-white dark:focus:bg-slate-800 resize-y"
+                    />
+                  </div>
+
+                  {/* AI Audio Capture + Summarize Controls */}
+                  <div className="p-3 rounded-[10px] bg-[#F8FAFB] dark:bg-slate-800/70 border border-[#E8E9EF] dark:border-slate-700 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-semibold text-[#1D202A] dark:text-slate-200 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-[#1890FF]" />
+                        <span>Biên bản họp tự động AI</span>
+                      </span>
+                      {hasCapturedAiAudio && !isAiAudioCapturing && (
+                        <SahoStatusTag variant="success" size="sm">
+                          Đã có audio
+                        </SahoStatusTag>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={toggleAiAudioCapture}
+                        className={`flex-1 h-8 px-2.5 rounded-[8px] text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 border transition cursor-pointer ${
+                          isAiAudioCapturing
+                            ? 'bg-[rgba(255,77,79,0.12)] border-[#FF4D4F] text-[#FF4D4F]'
+                            : 'bg-white dark:bg-slate-900 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF]'
+                        }`}
+                      >
+                        <Radio className={`w-3.5 h-3.5 ${isAiAudioCapturing ? 'animate-pulse' : ''}`} />
+                        <span>{isAiAudioCapturing ? 'Dừng thu âm' : 'Thu âm AI'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isGeneratingSummary}
+                        onClick={() => generateAiSummary()}
+                        className="flex-1 h-8 px-2.5 rounded-[8px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 text-white text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95"
+                      >
+                        {isGeneratingSummary ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isGeneratingSummary ? 'Đang tạo...' : 'Tạo biên bản'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Saved AI Summaries for this room */}
+                  {roomSummaries.length > 0 && (
+                    <div className="space-y-2.5 pt-1">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-[#838899]">
+                        Biên bản gần đây ({roomSummaries.length})
+                      </div>
+                      {roomSummaries.slice(0, 3).map((sum) => (
+                        <div
+                          key={sum.id}
+                          className="p-3 rounded-[10px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-900 space-y-2 text-[11.5px]"
+                        >
+                          <div className="flex items-center justify-between text-[10.5px] text-[#838899]">
+                            <span>{formatFullDateTime(sum.createdAt)}</span>
+                            <span>{sum.createdByName}</span>
+                          </div>
+                          <p className="text-[#1D202A] dark:text-slate-200 leading-relaxed">
+                            {sum.summary}
+                          </p>
+                          {sum.decisions.length > 0 && (
+                            <div className="space-y-1">
+                              <div className="font-semibold text-[#0AB185] text-[11px]">
+                                Đã chốt:
+                              </div>
+                              <ul className="list-disc pl-4 space-y-0.5 text-[#1D202A] dark:text-slate-300">
+                                {sum.decisions.map((d, i) => (
+                                  <li key={i}>{d}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          {sum.actionItems.length > 0 && (
+                            <div className="space-y-1.5">
+                              <div className="font-semibold text-[#1890FF] text-[11px]">
+                                Action Items:
+                              </div>
+                              {sum.actionItems.map((act, i) => (
+                                <div
+                                  key={i}
+                                  className="flex items-start justify-between gap-2 p-1.5 rounded-[6px] bg-[#F8FAFB] dark:bg-slate-800"
+                                >
+                                  <span className="text-[#1D202A] dark:text-slate-200 flex-1">
+                                    {act.title}
+                                    {act.assigneeAccount ? ` (@${act.assigneeAccount})` : ''}
+                                  </span>
+                                  {onCreateTaskFromActionItem && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onCreateTaskFromActionItem(
+                                          act.title,
+                                          (act.role || activeRoom.roleCode || undefined) as
+                                            | Specialization
+                                            | undefined
+                                        )
+                                      }
+                                      className="px-2 py-0.5 rounded bg-[rgba(24,144,255,0.12)] hover:bg-[rgba(24,144,255,0.22)] text-[#1890FF] font-semibold text-[10.5px] shrink-0 cursor-pointer"
+                                    >
+                                      Tạo Task
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // LOBBY VIEW — Clean 2-Column Layout (Left: Grouped Meeting Rows | Right: Calendar Card)
+  // =========================================================================
+  const cleanSearch = searchQuery.trim().toLowerCase();
+  const isMyTeamRoom = (room: MeetingRoomRecord) =>
+    Boolean(
+      room.roleCode &&
+        currentUser?.specializations?.some(
+          (s) => s.trim().toLowerCase() === room.roleCode!.trim().toLowerCase()
+        )
+    );
+
+  const matchingRooms = rooms.filter((r) => {
+    if (!cleanSearch) return true;
+    return (
+      r.title.toLowerCase().includes(cleanSearch) ||
+      (r.description || '').toLowerCase().includes(cleanSearch) ||
+      (r.roleCode || '').toLowerCase().includes(cleanSearch)
+    );
+  });
+
+  const getValidParticipants = (room: MeetingRoomRecord) =>
+    Object.values(room.participants || {}).filter(
+      (p): p is MeetingParticipant => Boolean(p && p.peerId && p.account)
+    );
+
+  // Stable section grouping (NEVER moves rooms when people join/leave -> zero layout jump!)
+  const pinnedRooms = matchingRooms.filter(
+    (r) => r.isPermanent && (r.kind === 'all-hands' || isMyTeamRoom(r))
+  );
+  const pinnedIds = new Set(pinnedRooms.map((r) => r.id));
+
+  const customRooms = matchingRooms.filter((r) => !r.isPermanent);
+  const otherTeamRooms = matchingRooms.filter((r) => r.isPermanent && !pinnedIds.has(r.id));
+
+  // Calendar grid computation (Monday-first 7-column month view)
+  const todayDate = new Date();
+  const summariesByDateKey = new Map<string, typeof summaries>();
+  summaries.forEach((s) => {
+    const key = getDateKey(new Date(s.createdAt));
+    const list = summariesByDateKey.get(key) || [];
+    list.push(s);
+    summariesByDateKey.set(key, list);
+  });
+
+  const monthYear = calendarMonth.getFullYear();
+  const monthIdx = calendarMonth.getMonth();
+  const firstDayOfMonth = new Date(monthYear, monthIdx, 1);
+  const daysInMonth = new Date(monthYear, monthIdx + 1, 0).getDate();
+  // Convert JS Sun=0..Sat=6 -> Mon=0..Sun=6
+  const startOffset = (firstDayOfMonth.getDay() + 6) % 7;
+  const totalCells = Math.ceil((startOffset + daysInMonth) / 7) * 7;
+
+  const calendarCells: Array<{ date: Date; inCurrentMonth: boolean }> = [];
+  for (let i = 0; i < totalCells; i++) {
+    const d = new Date(monthYear, monthIdx, 1 - startOffset + i);
+    calendarCells.push({
+      date: d,
+      inCurrentMonth: d.getMonth() === monthIdx,
+    });
+  }
+
+  const selectedDateKey = getDateKey(selectedDate);
+  const selectedDaySummaries = summariesByDateKey.get(selectedDateKey) || [];
+  const isSelectedSunday = selectedDate.getDay() === 0;
+
+  const renderSectionDivider = (label: string) => (
+    <div className="flex items-center gap-3 pt-1">
+      <div className="flex-1 h-px bg-[#E8E9EF] dark:bg-slate-800" />
+      <span className="text-[11.5px] font-semibold text-[#838899] dark:text-slate-400 shrink-0">
+        {label}
+      </span>
+      <div className="flex-1 h-px bg-[#E8E9EF] dark:bg-slate-800" />
+    </div>
+  );
+
+  const renderRoomRow = (room: MeetingRoomRecord, isPinnedStyle = false) => {
+    const participants = getValidParticipants(room);
+    const isLive = participants.length > 0;
+    const isMyTeam = isMyTeamRoom(room);
+    const canDelete =
+      !room.isPermanent &&
+      Boolean(
+        isUserAdminOrPM(currentUser) ||
+          currentUser?.role === 'Leader' ||
+          (currentUser?.account &&
+            room.createdByAccount.toLowerCase() === currentUser.account.toLowerCase())
+      );
+    const linkedMs = room.relatedMilestoneId ? milestonesByIdMap.get(room.relatedMilestoneId) : undefined;
+
+    // Soft tinted icon square on the left (matching reference row cards)
+    const iconBadge =
+      room.kind === 'all-hands' ? (
+        <div className="w-10 h-10 rounded-[10px] bg-[rgba(114,46,209,0.12)] dark:bg-purple-950/60 text-[#722ED1] dark:text-purple-300 flex items-center justify-center shrink-0">
+          <Users className="w-4.5 h-4.5" />
+        </div>
+      ) : room.kind === 'urgent' ? (
+        <div className="w-10 h-10 rounded-[10px] bg-[rgba(255,77,79,0.12)] dark:bg-red-950/50 text-[#FF4D4F] flex items-center justify-center shrink-0">
+          <AlertTriangle className="w-4.5 h-4.5" />
+        </div>
+      ) : room.kind === 'transfer' ? (
+        <div className="w-10 h-10 rounded-[10px] bg-[rgba(255,169,64,0.16)] dark:bg-amber-950/50 text-[#D46B08] dark:text-[#FFC069] flex items-center justify-center shrink-0">
+          <FileText className="w-4.5 h-4.5" />
+        </div>
+      ) : (
+        <div
+          className={`w-10 h-10 rounded-[10px] flex items-center justify-center shrink-0 text-[11px] font-bold tracking-tight ${
+            isMyTeam
+              ? 'bg-[rgba(10,177,133,0.14)] text-[#088E6A] dark:text-emerald-300'
+              : 'bg-[rgba(24,144,255,0.10)] text-[#1890FF] dark:text-sky-300'
+          }`}
+        >
+          {(room.roleCode || 'TM').slice(0, 4)}
+        </div>
+      );
+
+    const roomMenuItems: ActionMenuItem[] = [
+      {
+        key: 'info',
+        label: 'Xem thông tin phòng',
+        icon: <Info className="w-3.5 h-3.5" />,
+        onClick: () => setDetailRoom(room),
+      },
+      {
+        key: 'copy',
+        label: copiedRoomId === room.id ? 'Đã sao chép link' : 'Sao chép link mời họp',
+        icon:
+          copiedRoomId === room.id ? (
+            <Check className="w-3.5 h-3.5 text-[#0AB185]" />
+          ) : (
+            <Copy className="w-3.5 h-3.5" />
+          ),
+        onClick: () => handleCopyRoomLink(room.id),
+      },
+      ...(canDelete
+        ? [
+            {
+              key: 'delete',
+              label: 'Xóa phòng họp',
+              icon: <Trash2 className="w-3.5 h-3.5" />,
+              danger: true,
+              dividerBefore: true,
+              onClick: () =>
+                confirmDialog({
+                  title: 'Xóa phòng họp',
+                  message: `Bạn có chắc muốn xóa phòng "${room.title}" không?`,
+                  confirmText: 'Xóa phòng',
+                  type: 'danger',
+                  onConfirm: () => deleteRoom(room.id),
+                }),
+            },
+          ]
+        : []),
+    ];
+
+    return (
+      <div
+        key={room.id}
+        className={`relative bg-white dark:bg-slate-900 border rounded-[12px] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-all duration-200 hover:shadow-[0_4px_14px_rgba(29,32,42,0.06)] ${
+          isLive
+            ? 'border-[#0AB185]/65 ring-1 ring-[#0AB185]/15'
+            : isPinnedStyle
+            ? 'border-[#1890FF]/40 hover:border-[#1890FF]'
+            : 'border-[#E8E9EF] dark:border-slate-800 hover:border-[#40A9FF]'
+        }`}
+      >
+        {isPinnedStyle && (
+          <span
+            className="absolute -top-1.5 -left-1.5 w-5 h-5 rounded-full bg-[#1890FF] text-white flex items-center justify-center shadow-xs ring-2 ring-[#F3F4F7] dark:ring-[#141414]"
+            title="Phòng được ghim"
+          >
+            <Pin className="w-2.5 h-2.5" />
+          </span>
+        )}
+
+        {/* Left + Center: Icon + Title + Status + Metadata strip */}
+        <div className="flex items-center gap-3.5 min-w-0 flex-1">
+          {iconBadge}
+
+          <div className="min-w-0 flex-1 space-y-1">
+            {/* Row 1: Room Name + Status Tag */}
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="text-[13.5px] font-bold text-[#1D202A] dark:text-slate-100 leading-snug truncate max-w-full">
+                {room.title}
+              </h3>
+
+              {isLive ? (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[rgba(10,177,133,0.14)] text-[#088E6A] dark:text-emerald-300 text-[11px] font-semibold shrink-0 transition-all duration-200">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185] animate-pulse" />
+                  <span>Đang mở</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#F3F4F7] dark:bg-slate-800 text-[#838899] text-[11px] font-medium shrink-0 transition-all duration-200">
+                  Đang đóng
+                </span>
+              )}
+
+              {isMyTeam && (
+                <SahoStatusTag variant="success" shape="tag" size="sm">
+                  Team của bạn
+                </SahoStatusTag>
+              )}
+            </div>
+
+            {/* Row 2: Inline Metadata (Category, Milestone, Description) */}
+            <div className="flex items-center gap-x-3 gap-y-1 flex-wrap text-[11.5px] text-[#838899] dark:text-slate-400">
+              <span className="inline-flex items-center gap-1 shrink-0">
+                <Video className="w-3 h-3 text-[#A2A6B4]" />
+                <span>
+                  {room.kind === 'all-hands'
+                    ? 'Toàn team'
+                    : room.kind === 'urgent'
+                    ? 'Khẩn cấp'
+                    : room.kind === 'transfer'
+                    ? 'Transfer'
+                    : room.roleCode
+                    ? `Team ${room.roleCode}`
+                    : 'Phòng họp'}
+                </span>
+              </span>
+
+              {linkedMs && (
+                <span className="inline-flex items-center gap-1 text-[#096DD9] dark:text-sky-300 font-medium min-w-0">
+                  <Flag className="w-3 h-3 shrink-0" />
+                  <span className="truncate max-w-[180px]">{linkedMs.title}</span>
+                </span>
+              )}
+
+              {room.description && (
+                <span className="truncate max-w-[360px] text-[#A2A6B4] dark:text-slate-500">
+                  {room.description}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Live Avatar Stack (with hover popup) + Join CTA + Room ActionMenu */}
+        <div className="flex items-center justify-end gap-2 shrink-0">
+          {participants.length > 0 && (
+            <div className="relative group/avatars flex items-center -space-x-2 pr-1 cursor-default tab-content-animate">
+              {participants.slice(0, 4).map((p) => (
+                <span
+                  key={p.peerId}
+                  className="ring-2 ring-white dark:ring-slate-900 rounded-full transition-transform duration-150 group-hover/avatars:scale-105"
+                >
+                  <UserAvatar
+                    user={usersByAccountMap.get(p.account.toLowerCase())}
+                    account={p.account}
+                    size="xs"
+                    shape="circle"
+                  />
+                </span>
+              ))}
+              {participants.length > 4 && (
+                <span className="w-6 h-6 rounded-full bg-[#F3F4F7] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 ring-2 ring-white dark:ring-slate-900 text-[10px] font-bold text-[#1D202A] dark:text-slate-200 flex items-center justify-center">
+                  +{participants.length - 4}
+                </span>
+              )}
+
+              {/* Smooth Hover Popup listing all active participants */}
+              <div className="absolute bottom-full right-0 mb-2 w-[236px] p-2.5 rounded-[12px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 shadow-[0_10px_28px_rgba(29,32,42,0.16)] z-40 opacity-0 translate-y-1.5 scale-95 pointer-events-none group-hover/avatars:opacity-100 group-hover/avatars:translate-y-0 group-hover/avatars:scale-100 group-hover/avatars:pointer-events-auto transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] origin-bottom-right">
+                <div className="text-[10.5px] font-bold uppercase tracking-wider text-[#838899] mb-2 px-1 flex items-center justify-between">
+                  <span>Đang trong phòng</span>
+                  <span className="text-[#0AB185] tabular-nums">{participants.length}</span>
+                </div>
+                <div className="space-y-1.5 max-h-[190px] overflow-y-auto pr-0.5">
+                  {participants.map((p) => (
+                    <div
+                      key={p.peerId}
+                      className="flex items-center justify-between gap-2 px-1 py-1 rounded-[7px] hover:bg-[#F8FAFB] dark:hover:bg-slate-800/70 transition-colors"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <UserAvatar
+                          user={usersByAccountMap.get(p.account.toLowerCase())}
+                          account={p.account}
+                          size="xs"
+                          shape="circle"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-[11.5px] font-semibold text-[#1D202A] dark:text-slate-100 truncate leading-tight">
+                            {p.name}
+                          </div>
+                          <div className="text-[10px] text-[#838899] truncate leading-tight">
+                            @{p.account}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`w-5 h-5 rounded-[5px] flex items-center justify-center shrink-0 ${
+                          p.isMuted
+                            ? 'bg-[rgba(255,77,79,0.12)] text-[#FF4D4F]'
+                            : 'bg-[rgba(10,177,133,0.14)] text-[#0AB185]'
+                        }`}
+                      >
+                        {p.isMuted ? <MicOff className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              if (room.id === activeRoomId) {
+                setIsRoomMinimized(false);
+              } else {
+                joinRoom(room.id, room);
+              }
+            }}
+            className={`h-8 px-3.5 rounded-[8px] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 transition-all duration-150 cursor-pointer active:scale-95 ${
+              room.id === activeRoomId
+                ? 'bg-[#1890FF] hover:bg-[#40A9FF] ring-2 ring-[#1890FF]/30 shadow-[0_2px_8px_rgba(24,144,255,0.3)]'
+                : isLive
+                ? 'bg-[#0AB185] hover:bg-[#089a74] shadow-[0_2px_6px_rgba(10,177,133,0.26)]'
+                : 'bg-[#1890FF] hover:bg-[#40A9FF] shadow-[0_2px_6px_rgba(24,144,255,0.24)]'
+            }`}
+          >
+            {room.id === activeRoomId ? (
+              <>
+                <Maximize2 className="w-3.5 h-3.5" />
+                <span>Quay lại phòng</span>
+              </>
+            ) : (
+              <>
+                <Video className="w-3.5 h-3.5" />
+                <span>{isLive ? 'Tham gia' : 'Vào phòng'}</span>
+              </>
+            )}
+          </button>
+
+          <ActionMenu
+            items={roomMenuItems}
+            size="md"
+            menuWidth={210}
+            align="right"
+            buttonClassName="w-8 h-8 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800 text-[#838899] hover:text-[#1890FF] hover:border-[#1890FF]"
+            title="Thao tác phòng họp"
+            ariaLabel={`Thao tác phòng ${room.title}`}
+          />
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="flex flex-col xl:flex-row gap-5 items-start">
+      {/* LEFT COLUMN: Header + Grouped Meeting Rows (exact clean layout from reference!) */}
+      <div className="flex-1 min-w-0 w-full space-y-4">
+        {/* Clean Header Row */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h1 className="text-[19px] font-bold text-[#1D202A] dark:text-slate-100 leading-tight">
+              Phòng Họp
+            </h1>
+            <p className="text-[12.5px] text-[#838899] dark:text-slate-400 mt-0.5">
+              Họp tuần theo từng team, họp khẩn cấp &amp; transfer tài liệu trực tiếp trên Saho Task.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="relative flex-1 sm:flex-initial sm:w-[210px]">
+              <Search className="w-3.5 h-3.5 text-[#838899] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Tìm phòng họp..."
+                className="w-full h-9 pl-8.5 pr-3 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-900 text-[12.5px] text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:outline-none focus:border-[#1890FF]"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIsCreateModalOpen(true)}
+              className="h-9 px-3.5 rounded-[8px] bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[12.5px] font-semibold inline-flex items-center gap-1.5 shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition cursor-pointer active:scale-95 shrink-0"
+            >
+              <span>Tạo phòng họp</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Meeting Rows List */}
+        {matchingRooms.length === 0 ? (
+          <div className="bg-white dark:bg-slate-900 border border-dashed border-[#D0D5DF] dark:border-slate-700 rounded-[12px] p-10 text-center space-y-2">
+            <Video className="w-8 h-8 text-[#C7CBD6] mx-auto" />
+            <p className="text-[13px] font-semibold text-[#1D202A] dark:text-slate-200">
+              Không tìm thấy phòng họp phù hợp
+            </p>
+            <p className="text-[12px] text-[#838899]">
+              Thử từ khóa khác hoặc tạo mới một phòng họp khẩn cấp / transfer.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {/* Section 1: Pinned (All-Hands + Your Team) — stable order, never jumps! */}
+            {pinnedRooms.length > 0 && (
+              <div className="space-y-2.5">
+                {renderSectionDivider('Đã ghim')}
+                {pinnedRooms.map((room) => renderRoomRow(room, true))}
+              </div>
+            )}
+
+            {/* Section 2: Urgent & Transfer Custom Rooms (deletable) */}
+            {customRooms.length > 0 && (
+              <div className="space-y-2.5">
+                {renderSectionDivider('Khẩn cấp & Transfer')}
+                {customRooms.map((room) => renderRoomRow(room, false))}
+              </div>
+            )}
+
+            {/* Section 3: Other Permanent Team Rooms */}
+            {otherTeamRooms.length > 0 && (
+              <div className="space-y-2.5">
+                {renderSectionDivider('Phòng theo Team')}
+                {otherTeamRooms.map((room) => renderRoomRow(room, false))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* RIGHT COLUMN: Calendar Card (pinned cleanly below sticky Header on desktop) */}
+      <aside className="w-full xl:w-[348px] 2xl:w-[368px] shrink-0 xl:sticky xl:top-[80px] xl:self-start">
+        <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[16px] p-4 shadow-[0_2px_12px_rgba(29,32,42,0.04)] space-y-4 xl:max-h-[calc(100vh-104px)] xl:overflow-y-auto custom-scrollbar">
+          {/* Calendar Header */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-[8px] bg-[rgba(24,144,255,0.10)] text-[#1890FF] flex items-center justify-center">
+                <Calendar className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-[14px] font-bold text-[#1D202A] dark:text-slate-100 leading-tight">
+                  Lịch họp
+                </h2>
+                <p className="text-[11px] text-[#838899]">
+                  Tháng {monthIdx + 1}, {monthYear}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const now = new Date();
+                  setCalendarMonth(new Date(now.getFullYear(), now.getMonth(), 1));
+                  setSelectedDate(now);
+                }}
+                className="h-7 px-2 rounded-[6px] border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800 text-[11px] font-semibold text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF] hover:text-[#1890FF] transition cursor-pointer"
+              >
+                Hôm nay
+              </button>
+              <button
+                type="button"
+                onClick={() => setCalendarMonth(new Date(monthYear, monthIdx - 1, 1))}
+                title="Tháng trước"
+                className="w-7 h-7 rounded-[6px] border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800 text-[#838899] hover:text-[#1890FF] hover:border-[#1890FF] flex items-center justify-center transition cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setCalendarMonth(new Date(monthYear, monthIdx + 1, 1))}
+                title="Tháng sau"
+                className="w-7 h-7 rounded-[6px] border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800 text-[#838899] hover:text-[#1890FF] hover:border-[#1890FF] flex items-center justify-center transition cursor-pointer"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Weekday Labels */}
+          <div className="space-y-1.5">
+            <div className="grid grid-cols-7 gap-1 text-center">
+              {WEEKDAY_LABELS_VI.map((wd, idx) => (
+                <div
+                  key={wd}
+                  className={`text-[11px] font-semibold py-1 ${
+                    idx === 6 ? 'text-[#1890FF]' : 'text-[#838899] dark:text-slate-400'
+                  }`}
+                >
+                  {wd}
+                </div>
+              ))}
+            </div>
+
+            {/* Monthly Date Grid */}
+            <div className="grid grid-cols-7 gap-1">
+              {calendarCells.map((cell) => {
+                const key = getDateKey(cell.date);
+                const isToday = isSameCalendarDay(cell.date, todayDate);
+                const isSelected = isSameCalendarDay(cell.date, selectedDate);
+                const isSunday = cell.date.getDay() === 0;
+                const hasSummary = (summariesByDateKey.get(key)?.length || 0) > 0;
+
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => {
+                      setSelectedDate(cell.date);
+                      if (!cell.inCurrentMonth) {
+                        setCalendarMonth(
+                          new Date(cell.date.getFullYear(), cell.date.getMonth(), 1)
+                        );
+                      }
+                    }}
+                    className={`relative h-9 rounded-[8px] text-[12px] font-medium flex flex-col items-center justify-center transition cursor-pointer ${
+                      isSelected
+                        ? 'bg-[#1890FF] text-white font-bold shadow-[0_2px_6px_rgba(24,144,255,0.3)]'
+                        : isToday
+                        ? 'bg-[rgba(24,144,255,0.12)] text-[#1890FF] font-bold ring-1 ring-[#1890FF]/40'
+                        : cell.inCurrentMonth
+                        ? 'text-[#1D202A] dark:text-slate-200 hover:bg-[#F3F4F7] dark:hover:bg-slate-800'
+                        : 'text-[#C7CBD6] dark:text-slate-600 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
+                    }`}
+                  >
+                    <span className="leading-none tabular-nums">{cell.date.getDate()}</span>
+                    {(hasSummary || (isSunday && cell.inCurrentMonth)) && (
+                      <span className="flex items-center gap-0.5 mt-1">
+                        {isSunday && cell.inCurrentMonth && (
+                          <span
+                            className={`w-1 h-1 rounded-full ${
+                              isSelected ? 'bg-white' : 'bg-[#0AB185]'
+                            }`}
+                          />
+                        )}
+                        {hasSummary && (
+                          <span
+                            className={`w-1 h-1 rounded-full ${
+                              isSelected ? 'bg-white' : 'bg-[#1890FF]'
+                            }`}
+                          />
+                        )}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Selected Day Schedule & Notes Preview */}
+          <div
+            key={selectedDateKey}
+            className="pt-3 border-t border-[#E8E9EF] dark:border-slate-800 space-y-2.5 tab-content-animate"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12.5px] font-bold text-[#1D202A] dark:text-slate-100">
+                {formatVietnameseFullDate(selectedDate)}
+              </span>
+              {isSameCalendarDay(selectedDate, todayDate) && (
+                <SahoStatusTag variant="info" shape="tag" size="sm">
+                  Hôm nay
+                </SahoStatusTag>
+              )}
+            </div>
+
+            {isSelectedSunday && (
+              <div className="p-2.5 rounded-[10px] bg-[rgba(10,177,133,0.08)] dark:bg-emerald-950/30 border border-[#0AB185]/25 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[12px] font-semibold text-[#088E6A] dark:text-emerald-300">
+                    Họp tuần định kỳ (Chủ Nhật)
+                  </div>
+                  <div className="text-[11px] text-[#838899]">
+                    Tổng kết tuần &amp; đồng bộ kế hoạch các team
+                  </div>
+                </div>
+                <span className="w-2 h-2 rounded-full bg-[#0AB185] shrink-0" />
+              </div>
+            )}
+
+            {selectedDaySummaries.length > 0 ? (
+              <div className="space-y-2 max-h-[260px] overflow-y-auto pr-0.5">
+                <div className="text-[10.5px] font-bold uppercase tracking-wider text-[#838899]">
+                  Biên bản họp AI ({selectedDaySummaries.length})
+                </div>
+                {selectedDaySummaries.map((sum) => (
+                  <div
+                    key={sum.id}
+                    className="p-2.5 rounded-[10px] bg-[#F8FAFB] dark:bg-slate-800/60 border border-[#E8E9EF] dark:border-slate-700/80 space-y-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[12px] font-semibold text-[#1D202A] dark:text-slate-100 truncate">
+                          {sum.roomTitle}
+                        </div>
+                        <div className="text-[10.5px] text-[#838899] inline-flex items-center gap-1">
+                          <Clock className="w-3 h-3" />
+                          <span>{formatMessageTime(sum.createdAt)}</span>
+                          {sum.roleCode && <span>· {sum.roleCode}</span>}
+                        </div>
+                      </div>
+                      {(isUserAdminOrPM(currentUser) ||
+                        currentUser?.account?.toLowerCase() === sum.createdByAccount.toLowerCase()) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            confirmDialog({
+                              title: 'Xóa biên bản họp',
+                              message: 'Bạn có chắc chắn muốn xóa biên bản này không?',
+                              confirmText: 'Xóa',
+                              type: 'danger',
+                              onConfirm: () => deleteSummary(sum.id),
+                            })
+                          }
+                          className="w-6 h-6 rounded text-[#838899] hover:text-[#FF4D4F] flex items-center justify-center shrink-0 cursor-pointer"
+                          title="Xóa biên bản"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[11.5px] text-[#838899] dark:text-slate-300 line-clamp-3 leading-relaxed">
+                      {sum.summary}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            ) : !isSelectedSunday ? (
+              <div className="py-5 text-center rounded-[10px] bg-[#F8FAFB] dark:bg-slate-800/40 border border-dashed border-[#E8E9EF] dark:border-slate-700/70">
+                <p className="text-[12px] text-[#838899]">
+                  Chưa có lịch họp nào trong ngày này
+                </p>
+              </div>
+            ) : null}
+
+            {/* Legend */}
+            <div className="pt-1 flex items-center gap-4 text-[10.5px] text-[#838899]">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185]" />
+                <span>Họp tuần CN</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#1890FF]" />
+                <span>Có biên bản họp</span>
+              </span>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      {/* ROOM DETAIL INFO MODAL (Shared Saho <Modal />) */}
+      {(() => {
+        const liveDetailRoom = detailRoom
+          ? rooms.find((r) => r.id === detailRoom.id) || detailRoom
+          : null;
+        const detailParticipants = liveDetailRoom ? getValidParticipants(liveDetailRoom) : [];
+        const detailMs = liveDetailRoom?.relatedMilestoneId
+          ? milestonesByIdMap.get(liveDetailRoom.relatedMilestoneId)
+          : undefined;
+        const detailCanDelete = Boolean(
+          liveDetailRoom &&
+            !liveDetailRoom.isPermanent &&
+            (isUserAdminOrPM(currentUser) ||
+              currentUser?.role === 'Leader' ||
+              (currentUser?.account &&
+                liveDetailRoom.createdByAccount.toLowerCase() ===
+                  currentUser.account.toLowerCase()))
+        );
+
+        return (
+          <Modal
+            isOpen={Boolean(liveDetailRoom)}
+            onClose={() => setDetailRoom(null)}
+            title={liveDetailRoom?.title || 'Thông tin phòng họp'}
+            description={
+              liveDetailRoom?.isPermanent
+                ? 'Phòng họp cố định của hệ thống'
+                : 'Phòng họp tạo riêng (khẩn cấp / transfer)'
+            }
+            size="sm"
+            footer={
+              liveDetailRoom ? (
+                <div className="flex items-center justify-between gap-2 w-full">
+                  <div>
+                    {detailCanDelete && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = liveDetailRoom;
+                          setDetailRoom(null);
+                          confirmDialog({
+                            title: 'Xóa phòng họp',
+                            message: `Bạn có chắc muốn xóa phòng "${target.title}" không?`,
+                            confirmText: 'Xóa phòng',
+                            type: 'danger',
+                            onConfirm: () => deleteRoom(target.id),
+                          });
+                        }}
+                        className="h-9 px-3 rounded-[8px] text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.10)] text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Xóa phòng</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyRoomLink(liveDetailRoom.id)}
+                      className="saho-modal-btn-secondary inline-flex items-center gap-1.5"
+                    >
+                      {copiedRoomId === liveDetailRoom.id ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-[#0AB185]" />
+                          <span>Đã chép link</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copy link</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = liveDetailRoom;
+                        setDetailRoom(null);
+                        joinRoom(target.id, target);
+                      }}
+                      className="saho-modal-btn-primary inline-flex items-center gap-1.5"
+                    >
+                      <Video className="w-3.5 h-3.5" />
+                      <span>Vào phòng</span>
+                    </button>
+                  </div>
+                </div>
+              ) : undefined
+            }
+          >
+            {liveDetailRoom && (
+              <div className="space-y-3.5 text-[12.5px]">
+                <div className="flex items-center gap-2 flex-wrap">
+                  {detailParticipants.length > 0 ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[rgba(10,177,133,0.14)] text-[#088E6A] dark:text-emerald-300 text-[11.5px] font-semibold">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185] animate-pulse" />
+                      <span>Đang mở · {detailParticipants.length} thành viên</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#F3F4F7] dark:bg-slate-800 text-[#838899] text-[11.5px] font-medium">
+                      Đang đóng
+                    </span>
+                  )}
+
+                  <SahoStatusTag
+                    variant={
+                      liveDetailRoom.kind === 'urgent'
+                        ? 'danger'
+                        : liveDetailRoom.kind === 'transfer'
+                        ? 'warning'
+                        : liveDetailRoom.kind === 'all-hands'
+                        ? 'purple'
+                        : 'info'
+                    }
+                    shape="tag"
+                    size="sm"
+                  >
+                    {liveDetailRoom.kind === 'all-hands'
+                      ? 'Toàn team'
+                      : liveDetailRoom.kind === 'urgent'
+                      ? 'Họp khẩn cấp'
+                      : liveDetailRoom.kind === 'transfer'
+                      ? 'Họp Transfer'
+                      : liveDetailRoom.roleCode
+                      ? `Team ${liveDetailRoom.roleCode}`
+                      : 'Phòng họp'}
+                  </SahoStatusTag>
+                </div>
+
+                {liveDetailRoom.description && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#838899]">
+                      Mô tả / Mục tiêu
+                    </div>
+                    <p className="text-[#1D202A] dark:text-slate-200 leading-relaxed bg-[#F8FAFB] dark:bg-slate-800/60 border border-[#E8E9EF] dark:border-slate-700/80 rounded-[8px] p-2.5">
+                      {liveDetailRoom.description}
+                    </p>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-3 text-[12px]">
+                  <div className="space-y-0.5">
+                    <div className="text-[11px] text-[#838899]">Người tạo</div>
+                    <div className="font-semibold text-[#1D202A] dark:text-slate-100">
+                      {liveDetailRoom.createdByName || liveDetailRoom.createdByAccount || 'Hệ thống'}
+                    </div>
+                  </div>
+                  <div className="space-y-0.5">
+                    <div className="text-[11px] text-[#838899]">Ngày tạo</div>
+                    <div className="font-semibold text-[#1D202A] dark:text-slate-100">
+                      {liveDetailRoom.createdAt
+                        ? formatFullDateTime(liveDetailRoom.createdAt)
+                        : 'Phòng mặc định'}
+                    </div>
+                  </div>
+                </div>
+
+                {detailMs && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] text-[#838899]">Milestone liên quan</div>
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[8px] bg-[rgba(24,144,255,0.08)] text-[#096DD9] dark:text-sky-300 text-[12px] font-semibold">
+                      <Flag className="w-3.5 h-3.5" />
+                      <span>{detailMs.title}</span>
+                    </div>
+                  </div>
+                )}
+
+                {detailParticipants.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#838899]">
+                      Thành viên đang trong phòng ({detailParticipants.length})
+                    </div>
+                    <div className="space-y-1.5 max-h-[160px] overflow-y-auto">
+                      {detailParticipants.map((p) => (
+                        <div
+                          key={p.peerId}
+                          className="flex items-center justify-between gap-2 p-2 rounded-[8px] bg-[#F8FAFB] dark:bg-slate-800/60 border border-[#E8E9EF]/80 dark:border-slate-700/70"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <UserAvatar
+                              user={usersByAccountMap.get(p.account.toLowerCase())}
+                              account={p.account}
+                              size="xs"
+                              shape="circle"
+                            />
+                            <span className="font-semibold text-[#1D202A] dark:text-slate-100 truncate">
+                              {p.name}
+                            </span>
+                            <span className="text-[11px] text-[#838899] truncate">
+                              @{p.account}
+                            </span>
+                          </div>
+                          <span
+                            className={`w-5 h-5 rounded flex items-center justify-center ${
+                              p.isMuted
+                                ? 'bg-[rgba(255,77,79,0.12)] text-[#FF4D4F]'
+                                : 'bg-[rgba(10,177,133,0.14)] text-[#0AB185]'
+                            }`}
+                          >
+                            {p.isMuted ? <MicOff className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </Modal>
+        );
+      })()}
+
+      {/* CREATE MEETING ROOM MODAL (Shared Saho <Modal />) */}
+      <Modal
+        isOpen={isCreateModalOpen}
+        onClose={() => setIsCreateModalOpen(false)}
+        title="Tạo phòng họp mới"
+        description="Khởi tạo phòng họp khẩn cấp hoặc transfer tài liệu cho team"
+        size="md"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <button
+              type="button"
+              onClick={() => setIsCreateModalOpen(false)}
+              className="saho-modal-btn-secondary"
+            >
+              Hủy
+            </button>
+            <button
+              type="button"
+              disabled={!newRoomTitle.trim() || isCreatingRoom}
+              onClick={handleCreateRoomSubmit}
+              className="saho-modal-btn-primary inline-flex items-center gap-1.5"
+            >
+              {isCreatingRoom && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>Tạo &amp; Vào phòng</span>
+            </button>
+          </div>
+        }
+      >
+        <form onSubmit={handleCreateRoomSubmit} className="space-y-4">
+          <div className="space-y-1.5">
+            <label className="text-[12px] font-semibold text-[#1D202A] dark:text-slate-200 block">
+              Tên phòng họp <span className="text-[#FF4D4F]">*</span>
+            </label>
+            <input
+              type="text"
+              required
+              autoFocus
+              value={newRoomTitle}
+              onChange={(e) => setNewRoomTitle(e.target.value)}
+              placeholder="VD: Transfer SRS Account Management (BA - FE - QC)"
+              className="w-full saho-modal-input"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="text-[12px] font-semibold text-[#1D202A] dark:text-slate-200 block">
+                Loại cuộc họp
+              </label>
+              <Dropdown
+                value={newRoomKind}
+                onChange={(val) => setNewRoomKind(val as MeetingRoomKind)}
+                options={[
+                  { value: 'urgent', label: 'Họp khẩn cấp' },
+                  { value: 'transfer', label: 'Họp Transfer / Bàn giao' },
+                ]}
+                className="w-full"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-[12px] font-semibold text-[#1D202A] dark:text-slate-200 block">
+                Team chính (tùy chọn)
+              </label>
+              <Dropdown
+                value={newRoomRole}
+                onChange={setNewRoomRole}
+                placeholder="Liên team / Tất cả"
+                options={[
+                  { value: '', label: 'Liên team / Tất cả' },
+                  ...roles.map((r) => ({
+                    value: r.code,
+                    label: r.name && r.name !== r.code ? `${r.code} - ${r.name}` : r.code,
+                  })),
+                ]}
+                className="w-full"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-[12px] font-semibold text-[#1D202A] dark:text-slate-200 block">
+              Gắn Milestone liên quan (tùy chọn)
+            </label>
+            <Dropdown
+              value={newRoomMilestoneId}
+              onChange={setNewRoomMilestoneId}
+              placeholder="Không gắn Milestone"
+              options={[
+                { value: '', label: 'Không gắn Milestone' },
+                ...milestones.map((m) => ({ value: m.id, label: m.title })),
+              ]}
+              className="w-full"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-[12px] font-semibold text-[#1D202A] dark:text-slate-200 block">
+              Nội dung / Mục tiêu cuộc họp
+            </label>
+            <textarea
+              rows={3}
+              value={newRoomDesc}
+              onChange={(e) => setNewRoomDesc(e.target.value)}
+              placeholder="Ghi ngắn gọn nội dung cần chốt trong buổi họp..."
+              className="w-full rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-[12px] text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:outline-none focus:border-[#1890FF]"
+            />
+          </div>
+        </form>
+      </Modal>
+    </div>
+  );
+};

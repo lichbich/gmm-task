@@ -2,6 +2,8 @@
 
 import React, { useMemo } from 'react';
 import { useApp } from '../context/AppContext';
+import { useMeeting } from '../context/MeetingContext';
+import { canAccessMeetings } from '../types/meeting';
 import { GMMLogo } from './common/GMMLogo';
 import { UserAvatar } from './common/UserAvatar';
 import {
@@ -20,10 +22,11 @@ import {
   PanelLeftOpen,
   ChevronRight,
   Sparkles,
+  Video,
   X,
 } from 'lucide-react';
 
-export type MainSectionType = 'tasks' | 'resources' | 'users';
+export type MainSectionType = 'tasks' | 'meetings' | 'resources' | 'users';
 export type UserSubTabType = 'USERS' | 'ROLES' | 'PERMISSIONS';
 export type TaskTabType =
   | 'schedule'
@@ -63,7 +66,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenProfile,
 }) => {
   const { currentUser, tickets, isUserAllowedAI } = useApp();
+  const { activeRoomsCount, activeRoomId } = useMeeting();
   const canUseAI = isUserAllowedAI(currentUser, 'assistant');
+  const canUseMeetings = canAccessMeetings(currentUser);
 
   // Preserve open ticket notification count for the user's specialization or assigned requests
   const openTicketsCount = useMemo(() => {
@@ -192,7 +197,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
     return (
       <div
-        className={`flex flex-col h-full justify-between bg-[#F8FAFB] dark:bg-[#0d1424] border-r border-[#E8E9EF] dark:border-slate-800/90 transition-all duration-200 ${
+        className={`flex flex-col h-full justify-between bg-[#F8FAFB] dark:bg-[#1B1B1C] border-r border-[#E8E9EF] dark:border-[#2E3033] transition-all duration-200 ${
           isCompact ? 'w-[68px] px-2 py-4' : 'w-[256px] p-4'
         }`}
       >
@@ -297,6 +302,66 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 })}
               </div>
             </div>
+
+            {canUseMeetings && (
+              <>
+                <div className="h-px bg-[#E8E9EF] dark:bg-slate-800/80 mx-1" />
+
+                {/* GROUP: PHÒNG HỌP */}
+                <div className="space-y-1.5">
+                  {!isCompact && (
+                    <div className="px-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#A2A6B4] dark:text-slate-500">
+                        Giao Tiếp &amp; Họp
+                      </span>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    title={isCompact ? 'Phòng Họp' : undefined}
+                    onClick={() => handleSelectMainSection('meetings')}
+                    className={`w-full h-[36px] flex items-center ${
+                      isCompact ? 'justify-center px-2' : 'justify-between px-2.5'
+                    } rounded-[8px] text-[13.5px] transition-all duration-150 cursor-pointer relative group ${
+                      activeMainSection === 'meetings'
+                        ? 'saho-nav-active font-bold text-[#1890FF] dark:text-[#40A9FF]'
+                        : 'font-medium text-[#838899] dark:text-slate-400 hover:bg-[rgba(73,82,106,0.05)] dark:hover:bg-slate-800/70 hover:text-[#1D202A] dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Video
+                        className={`w-[18px] h-[18px] shrink-0 transition-colors ${
+                          activeMainSection === 'meetings'
+                            ? 'text-[#1890FF] dark:text-[#40A9FF]'
+                            : 'text-[#838899] dark:text-slate-400 group-hover:text-[#1D202A] dark:group-hover:text-slate-200'
+                        }`}
+                      />
+                      {!isCompact && (
+                        <span className="truncate leading-[20px]">Phòng Họp</span>
+                      )}
+                    </div>
+
+                    {(activeRoomsCount > 0 || activeRoomId) && (
+                      <span
+                        className={`${
+                          isCompact
+                            ? 'absolute -top-1 -right-0.5 min-w-[16px] h-[16px] px-1 text-[10px]'
+                            : 'min-w-[18px] h-[18px] px-1.5 text-[11px]'
+                        } rounded-full bg-[#0AB185] text-white font-bold flex items-center justify-center leading-none shadow-xs`}
+                        title={
+                          activeRoomsCount > 0
+                            ? `${activeRoomsCount} phòng họp đang hoạt động`
+                            : 'Bạn đang trong cuộc họp'
+                        }
+                      >
+                        {activeRoomsCount > 0 ? activeRoomsCount : 1}
+                      </span>
+                    )}
+                  </button>
+                </div>
+              </>
+            )}
 
             <div className="h-px bg-[#E8E9EF] dark:bg-slate-800/80 mx-1" />
 
