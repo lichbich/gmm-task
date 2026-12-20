@@ -194,10 +194,11 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
     });
   }, [tasks, currentUser, roleFilter, users]);
 
-  // 1.5. Current Week Unfinished Tasks (Incomplete tasks belonging strictly to selectedWeek)
+  // 1.5. Current Week Unfinished Tasks (Incomplete tasks belonging strictly to selectedWeek and not yet planned for nextWeek)
   const currentWeekUnfinishedTasks = React.useMemo(() => {
     return tasks.filter((t) => {
       if (t.weekNumber !== selectedWeek || (t.year || selectedYear) !== selectedYear) return false;
+      if (t.plannedNextWeek === nextWeek) return false;
       if (!t.assigneeAccount || t.assigneeAccount.trim() === '') return false;
       if ((t.completionPercentage !== undefined && t.completionPercentage >= 100) || (t.status === 'Done' && (t.completionPercentage === undefined || t.completionPercentage >= 100))) return false; // Unfinished tasks only
 
@@ -254,10 +255,11 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
     });
   }, [currentWeekUnfinishedTasks, users, currentUser]);
 
-  // 2. Next Week Planned Tasks (Already assigned for next week)
+  // 2. Next Week Planned Tasks (Already assigned for next week OR planned via `plannedNextWeek` while current week is still open)
   const nextWeekAssignedTasks = React.useMemo(() => {
     return tasks.filter((t) => {
-      if (t.weekNumber !== nextWeek || t.year !== selectedYear) return false;
+      const isPlannedOrInNextWeek = t.weekNumber === nextWeek || t.plannedNextWeek === nextWeek;
+      if (!isPlannedOrInNextWeek || (t.year || selectedYear) !== selectedYear) return false;
       if (!t.assigneeAccount || t.assigneeAccount.trim() === '') return false;
 
       // Role check for Leader/Advisor/Member if not admin or PM

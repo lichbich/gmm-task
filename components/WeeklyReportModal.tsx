@@ -10,7 +10,7 @@ import { getWeekDeadline, getWeekSundayNoon } from './WorkHistoryView';
 import { UserAvatar } from './common/UserAvatar';
 import { DatePicker } from './common/DatePicker';
 import { FormattedTaskTitle } from './common/FormattedTaskTitle';
-import { calculateTaskAccumulatedEffort } from '../lib/taskEffortHelper';
+import { calculateTaskAccumulatedEffort, findWeeklyHistoryEntry, normalizeWeekNumberForYear } from '../lib/taskEffortHelper';
 import { formatUntaggedNoteLines } from '../lib/notesHelper';
 
 interface WeeklyReportModalProps {
@@ -24,13 +24,36 @@ export const WeeklyReportModal: React.FC<WeeklyReportModalProps> = ({
   isOpen,
   onClose,
 }) => {
-  const { submitTaskReport, simulatedTime, canReportTask, users, confirmDialog, tasks, weeklyArchives, authSession } = useApp();
+  const { submitTaskReport, simulatedTime, canReportTask, users, confirmDialog, tasks, weeklyArchives, selectedWeek, selectedYear, authSession } = useApp();
   const task = useMemo(() => tasks.find((t) => t.id === taskProp?.id) || taskProp, [tasks, taskProp]);
   const [actualEffort, setActualEffort] = useState<number | string>(0);
   const [completionPercentage, setCompletionPercentage] = useState<number>(0);
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
+
+  const isSelectedWeekFinalized = useMemo(
+    () =>
+      weeklyArchives.some(
+        (a) =>
+          normalizeWeekNumberForYear(a.weekNumber, a.year || 2026) ===
+            normalizeWeekNumberForYear(selectedWeek, selectedYear) &&
+          (a.year || 2026) === selectedYear
+      ),
+    [weeklyArchives, selectedWeek, selectedYear]
+  );
+
+  // If a task was prematurely pushed to a future week (e.g. Week 107) while selectedWeek (Week 106)
+  // has NOT been closed by PO yet, report it against `selectedWeek` so Sunday report works normally!
+  const isPrematureFutureWeekTask = useMemo(() => {
+    if (!task || isSelectedWeekFinalized) return false;
+    return Boolean(
+      task.weekNumber !== undefined &&
+        task.weekNumber > selectedWeek &&
+        (task.year || selectedYear) === selectedYear &&
+        Boolean(findWeeklyHistoryEntry(task, selectedWeek, selectedYear))
+    );
+  }, [task, isSelectedWeekFinalized, selectedWeek, selectedYear]);
 
   const reportingAccount = useMemo(() => {
     if (!authSession || !task) return task?.assigneeAccount || '';
@@ -51,9 +74,14 @@ export const WeeklyReportModal: React.FC<WeeklyReportModalProps> = ({
   const priorWeeksEffort = useMemo(() => {
     if (!accumulatedEffort.hasMultiWeekHistory || !task) return 0;
     return accumulatedEffort.weeklyBreakdown
-      .filter((item) => item.weekNumber !== task.weekNumber)
+      .filter((item) => {
+        if (item.weekNumber === task.weekNumber) return false;
+        // Exclude premature unfinalized selectedWeek entry since submitting heals it back into selectedWeek
+        if (isPrematureFutureWeekTask && item.weekNumber === selectedWeek) return false;
+        return true;
+      })
       .reduce((sum, item) => sum + item.effort, 0);
-  }, [accumulatedEffort, task]);
+  }, [accumulatedEffort, task, isPrematureFutureWeekTask, selectedWeek]);
 
   // Track initial state when modal opened to compare and restore accurately
   const initialFormStateRef = React.useRef<{
@@ -165,7 +193,7 @@ export const WeeklyReportModal: React.FC<WeeklyReportModalProps> = ({
     (u) => u.account.toLowerCase() === (task.assigneeAccount || '').toLowerCase()
   );
 
-  const effectiveWeek = task.weekNumber || 96;
+  const effectiveWeek = isPrematureFutureWeekTask ? selectedWeek : (task.weekNumber || selectedWeek || 96);
   const sundayNoon = getWeekSundayNoon(effectiveWeek, task.year);
   const deadline = getWeekDeadline(effectiveWeek, task.year);
   const simDate = new Date(simulatedTime);

@@ -4038,7 +4038,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
       return;
     }
-    const weekNo = targetTask?.weekNumber || selectedWeek;
+    const isSelectedWeekFinalized = weeklyArchives.some(
+      (a) =>
+        normalizeWeekNumberForYear(a.weekNumber, a.year || 2026) ===
+          normalizeWeekNumberForYear(selectedWeek, selectedYear) &&
+        (a.year || 2026) === selectedYear
+    );
+    const selectedWeekKey = getWeeklyHistoryKey(selectedWeek, selectedYear);
+    const isPrematurelyMovedToFutureWeek = Boolean(
+      targetTask &&
+        !isSelectedWeekFinalized &&
+        targetTask.weekNumber !== undefined &&
+        targetTask.weekNumber > selectedWeek &&
+        (targetTask.year || selectedYear) === selectedYear &&
+        Boolean(findWeeklyHistoryEntry(targetTask, selectedWeek, selectedYear))
+    );
+
+    const weekNo = isPrematurelyMovedToFutureWeek
+      ? selectedWeek
+      : targetTask?.weekNumber || selectedWeek;
     const year = targetTask?.year || selectedYear;
     const sundayNoon = getWeekSundayNoon(weekNo, year);
     const deadline = getWeekDeadline(weekNo, year);
@@ -4235,8 +4253,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : isLate
         : t.isSubmittedLate;
 
+      // If this task was prematurely pushed to a future week (e.g. Week 107) before PO closed `selectedWeek` (Week 106),
+      // heal it back into `selectedWeek`, preserve Leader's future plan in `plannedNextWeek`, and remove the unfinalized lock!
+      let healedWeeklyHistory = t.weeklyHistory;
+      if (isPrematurelyMovedToFutureWeek && t.weeklyHistory) {
+        const cleaned = { ...t.weeklyHistory };
+        delete cleaned[selectedWeekKey];
+        healedWeeklyHistory = Object.keys(cleaned).length > 0 ? cleaned : undefined;
+      }
+
       updatedReportTask = {
         ...t,
+        ...(isPrematurelyMovedToFutureWeek
+          ? {
+              weekNumber: selectedWeek,
+              year: selectedYear,
+              plannedNextWeek: t.weekNumber,
+              weeklyHistory: healedWeeklyHistory,
+            }
+          : {}),
         actualEffort: finalTotalActualEffort,
         memberEfforts: nextMemberEfforts,
         completionPercentage,
@@ -4548,6 +4583,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const updatedDone: Task = {
           ...t,
           parentTaskId: undefined,
+          plannedNextWeek: undefined,
           weeklyHistory:
             Object.keys(nextWeeklyHistory).length > 0 ? nextWeeklyHistory : t.weeklyHistory,
         };
@@ -4602,6 +4638,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const rolledTask: Task = {
         ...t,
         parentTaskId: undefined,
+        plannedNextWeek: undefined,
         assigneeAccount: nextAssignee,
         supporterAccounts: activeSupporters.length > 0 ? activeSupporters : undefined,
         ...(hasRemainingOwner ? { weekNumber: nextWeek, year: selectedYear } : {}),
@@ -4639,6 +4676,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Single-task transfer to next week (from NextWeekDefineView)
+  // Golden rule: NEVER freeze/lock `fromWeek` into `weeklyHistory` or move `weekNumber` away
+  // while `fromWeek` has NOT been finalized by PO/Admin (`weeklyArchives`).
+  // Instead, mark `plannedNextWeek: toWeek` so members can keep editing & reporting `fromWeek` normally!
   const transferTaskToNextWeek = (
     taskId: string,
     fromWeek: number,
@@ -4648,7 +4688,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const t = tasks.find((item) => item.id === taskId);
     if (!t) return;
     const taskYear = t.year || year;
-    if (t.weekNumber === toWeek && taskYear === year) return;
+    if ((t.weekNumber === toWeek || t.plannedNextWeek === toWeek) && taskYear === year) return;
 
     const nowIso = new Date().toISOString();
     const authorName = authSession?.name || 'Leader';
@@ -4656,6 +4696,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const authorRole = authSession?.role || 'Leader';
     const fromKey = getWeeklyHistoryKey(fromWeek, year);
 
+    const isFromWeekFinalized = weeklyArchives.some(
+      (a) =>
+        normalizeWeekNumberForYear(a.weekNumber, a.year || 2026) ===
+          normalizeWeekNumberForYear(fromWeek, year) &&
+        (a.year || 2026) === year
+    );
+
+    // Case 1 (Normal): Current week is still OPEN (PO has not closed the week yet).
+    // Only tag `plannedNextWeek = toWeek` without touching current week progress, effort, or locking history!
+    if (!isFromWeekFinalized && t.weekNumber === fromWeek) {
+      const planLog: TaskActivityLog = {
+        id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: nowIso,
+        authorName,
+        authorAccount,
+        authorRole,
+        actionType: 'GENERAL_UPDATE',
+        summary: `Đưa vào kế hoạch tiếp nối Tuần ${toWeek} (Tuần ${fromWeek} vẫn mở để chỉnh sửa & báo cáo cho đến khi PO chốt tuần)`,
+      };
+      const plannedTask: Task = {
+        ...t,
+        plannedNextWeek: toWeek,
+        updatedAt: nowIso,
+        updatedBy: `${authorName} (@${authorAccount})`,
+        activityLogs: [planLog, ...(t.activityLogs || [])],
+      };
+      const nextList = tasks.map((item) => (item.id === taskId ? plannedTask : item));
+      setTasks(nextList);
+      saveLocalTasksCache(nextList);
+      saveTaskToFirebase(plannedTask).catch(console.error);
+      return;
+    }
+
+    // Case 2: `fromWeek` is already finalized in `weeklyArchives` -> perform real rollover into `toWeek`
     const nextWeeklyHistory: Record<string, TaskWeeklyHistoryEntry> = {
       ...(t.weeklyHistory || {}),
     };
@@ -4713,6 +4787,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const updatedTask: Task = {
       ...t,
       parentTaskId: undefined,
+      plannedNextWeek: undefined,
       assigneeAccount: nextAssignee,
       supporterAccounts: activeSupporters.length > 0 ? activeSupporters : undefined,
       ...(hasRemainingOwner ? { weekNumber: toWeek, year } : {}),
@@ -4836,7 +4911,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return changedTasks.length;
   };
 
-  // Single-task undo transfer back to previous week
+  // Single-task undo transfer back to previous week (also heals tasks prematurely pushed before PO closed week)
   const undoTransferTaskToNextWeek = (
     taskId: string,
     backToWeek: number,
@@ -4849,6 +4924,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const authorName = authSession?.name || 'Leader';
     const authorAccount = authSession?.account || 'leader';
     const authorRole = authSession?.role || 'Leader';
+
+    // If task was only marked with `plannedNextWeek` and never moved out of `backToWeek`, just clear the tag!
+    if (t.weekNumber === backToWeek && t.plannedNextWeek !== undefined) {
+      const logEntry: TaskActivityLog = {
+        id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: nowIso,
+        authorName,
+        authorAccount,
+        authorRole,
+        actionType: 'GENERAL_UPDATE',
+        summary: `Gỡ khỏi kế hoạch Tuần ${t.plannedNextWeek} (tiếp tục ở Tuần ${backToWeek})`,
+      };
+      const cleanedTask: Task = {
+        ...t,
+        plannedNextWeek: undefined,
+        updatedAt: nowIso,
+        updatedBy: `${authorName} (@${authorAccount})`,
+        activityLogs: [logEntry, ...(t.activityLogs || [])],
+      };
+      const nextList = tasks.map((item) => (item.id === taskId ? cleanedTask : item));
+      setTasks(nextList);
+      saveLocalTasksCache(nextList);
+      saveTaskToFirebase(cleanedTask).catch(console.error);
+      return;
+    }
+
     const backKey = getWeeklyHistoryKey(backToWeek, year);
     const entry = t.weeklyHistory?.[backKey];
     const isFinalizedWeek = weeklyArchives.some(
@@ -4878,6 +4979,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const restoredTask: Task = {
       ...t,
       parentTaskId: undefined,
+      plannedNextWeek: undefined,
       weekNumber: backToWeek,
       year,
       actualEffort: entry ? entry.actualEffort : t.actualEffort,

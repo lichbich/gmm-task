@@ -546,13 +546,32 @@ export const calculateTaskAccumulatedEffort = (
     : undefined;
   const currentWeekKey = targetNormWeek ? getWeeklyHistoryKey(targetNormWeek, targetYear) : '';
 
-  // 1. Seed all locked entries from targetTask.weeklyHistory
+  // Build set of genuinely finalized weeks from `weeklyArchives` (only locked once PO closes the week)
+  const finalizedWeekKeys = new Set<string>();
+  let maxFinalizedSortKey = -1;
+  if (_archives && _archives.length > 0) {
+    _archives.forEach((arch) => {
+      if (!arch || !arch.weekNumber) return;
+      const ay = arch.year || 2026;
+      const aw = normalizeWeekNumberForYear(arch.weekNumber, ay);
+      finalizedWeekKeys.add(getWeeklyHistoryKey(aw, ay));
+      const sortKey = ay * 1000 + aw;
+      if (sortKey > maxFinalizedSortKey) maxFinalizedSortKey = sortKey;
+    });
+  }
+
+  // 1. Seed all entries from targetTask.weeklyHistory (only locked if week is actually finalized)
   if (targetTask.weeklyHistory) {
     Object.entries(targetTask.weeklyHistory).forEach(([rawKey, entry]) => {
       if (!entry) return;
       const yr = entry.year || 2026;
       const wk = normalizeWeekNumberForYear(entry.weekNumber, yr);
       const canonicalKey = getWeeklyHistoryKey(wk, yr);
+      const entrySortKey = yr * 1000 + wk;
+      const isTrulyFinalized =
+        finalizedWeekKeys.size === 0 ||
+        finalizedWeekKeys.has(canonicalKey) ||
+        entrySortKey <= maxFinalizedSortKey;
       byWeekKey.set(canonicalKey, {
         weekKey: entry.weekKey || rawKey || canonicalKey,
         weekNumber: wk,
@@ -561,7 +580,7 @@ export const calculateTaskAccumulatedEffort = (
         percentage: Number(entry.completionPercentage) || 0,
         status: entry.status || 'To do',
         isCurrentWeek: canonicalKey === currentWeekKey,
-        isLockedHistory: true,
+        isLockedHistory: isTrulyFinalized,
         notes: entry.notes,
         assigneeAccount: entry.assigneeAccount,
         archivedAt: entry.archivedAt,

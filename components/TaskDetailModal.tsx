@@ -175,6 +175,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
     selectedYear,
     requestTaskAssignment,
     roles,
+    undoTransferTaskToNextWeek,
     adminUpdateTaskWeeklyHistory,
     adminDeleteTaskWeeklyHistory,
   } = useApp();
@@ -294,11 +295,47 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
     return null;
   }, [liveTask, selectedNormWeek, liveNormWeek, targetViewYear, initialViewedWeek, weeklyArchives, taskProp]);
 
+  const isSelectedSystemWeekFinalized = useMemo(
+    () =>
+      weeklyArchives.some(
+        (a) =>
+          normalizeWeekNumberForYear(a.weekNumber, a.year || 2026) ===
+            normalizeWeekNumberForYear(selectedWeek, selectedYear) &&
+          (a.year || 2026) === selectedYear
+      ),
+    [weeklyArchives, selectedWeek, selectedYear]
+  );
+
+  // Detect tasks prematurely moved to a future week (e.g. Week 107) while current system week (Week 106) is NOT closed yet
+  const isPrematureFutureWeekTask = Boolean(
+    liveTask &&
+      !isSelectedSystemWeekFinalized &&
+      liveTask.weekNumber !== undefined &&
+      liveTask.weekNumber > selectedWeek &&
+      (liveTask.year || selectedYear) === selectedYear &&
+      Boolean(findWeeklyHistoryEntry(liveTask, selectedWeek, selectedYear))
+  );
+
+  // A week is ONLY treated as a locked historical week if it's genuinely finalized in `weeklyArchives`
+  // OR strictly earlier than the current active system week (`selectedWeek`).
+  const isViewedWeekActuallyFinalized = Boolean(
+    activeHistoryEntry &&
+      (weeklyArchives.some(
+        (a) =>
+          normalizeWeekNumberForYear(a.weekNumber, a.year || 2026) ===
+            normalizeWeekNumberForYear(activeHistoryEntry.weekNumber, activeHistoryEntry.year || 2026) &&
+          (a.year || 2026) === (activeHistoryEntry.year || 2026)
+      ) ||
+        normalizeWeekNumberForYear(activeHistoryEntry.weekNumber, activeHistoryEntry.year || 2026) <
+          normalizeWeekNumberForYear(selectedWeek, selectedYear))
+  );
+
   const isViewingHistoricalWeek = Boolean(
     liveTask &&
-    activeHistoryEntry &&
-    (liveNormWeek !== activeHistoryEntry.weekNumber ||
-      (initialViewedWeek !== undefined && initialViewedWeek !== null))
+      activeHistoryEntry &&
+      isViewedWeekActuallyFinalized &&
+      (liveNormWeek !== activeHistoryEntry.weekNumber ||
+        (initialViewedWeek !== undefined && initialViewedWeek !== null))
   );
 
   // Projected task for display (historical week snapshot when inspecting history, otherwise live task)
@@ -1136,6 +1173,32 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
         </>
       }
     >
+          {/* Unfinalized Current Week Recovery Banner (when Leader prematurely pushed task to next week before PO closed current week) */}
+          {isPrematureFutureWeekTask && !isViewingHistoricalWeek && (
+            <div className="p-3.5 bg-amber-50/90 dark:bg-amber-950/40 border border-amber-200/90 dark:border-amber-800/80 rounded-[12px] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200 shadow-2xs">
+              <div className="min-w-0">
+                <div className="font-bold">
+                  Tuần {selectedWeek} chưa được PO chốt — bạn vẫn có thể chỉnh sửa và nộp báo cáo bình thường
+                </div>
+                <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                  Task này vừa được đẩy trước sang Tuần {liveDisplayWeekNumber}. Khi bạn nộp báo cáo hoặc bấm nút bên cạnh, task sẽ tự động quay về Tuần {selectedWeek} để không bị khóa.
+                </div>
+              </div>
+              {(isEditable || isMyTaskToReport) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    undoTransferTaskToNextWeek(liveTask.id, selectedWeek, selectedYear);
+                    setSelectedViewWeek(null);
+                  }}
+                  className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-[8px] text-xs shadow-xs shrink-0 transition active:scale-95 cursor-pointer"
+                >
+                  Đưa về Tuần {selectedWeek}
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Historical Week Snapshot Banner (When opened from Lịch Sử Công Việc or clicking a week in Map) */}
           {isViewingHistoricalWeek && activeHistoryEntry && (
             <div className="p-3.5 bg-[rgba(24,144,255,0.06)] dark:bg-sky-950/40 border border-[rgba(24,144,255,0.28)] dark:border-sky-800/80 rounded-[12px] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#1D202A] dark:text-slate-100 shadow-2xs">

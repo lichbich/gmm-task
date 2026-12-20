@@ -422,6 +422,7 @@ export interface Task {
   lastSubmittedAt?: string;
   isSubmittedLate?: boolean;
   weekNumber?: number;
+  plannedNextWeek?: number; // Đánh dấu Leader đã lên kế hoạch tiếp tục ở tuần kế tiếp (KHÔNG khóa hay đổi weekNumber cho đến khi PO bấm Chốt tuần)
   year: number;
   startDate?: string; // Ngày bắt đầu (YYYY-MM-DD)
   endDate?: string; // Ngày hoàn thành (YYYY-MM-DD)
