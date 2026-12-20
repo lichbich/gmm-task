@@ -9,6 +9,7 @@ import React, {
   useCallback,
   useMemo,
 } from 'react';
+import { loadRnnoise, RnnoiseWorkletNode } from '@sapphi-red/web-noise-suppressor';
 import { onDisconnect } from 'firebase/database';
 import {
   database,
@@ -85,7 +86,7 @@ interface MeetingContextValue {
   remoteMediaMap: Record<string, RemoteMediaBundle>;
   speakingPeerIds: Set<string>;
 
-  // Audio/Video device selection
+  // Audio/Video device selection & local mic gain / noise gate
   audioDevices: MediaDeviceInfo[];
   videoDevices: MediaDeviceInfo[];
   selectedAudioDeviceId: string;
@@ -93,6 +94,19 @@ interface MeetingContextValue {
   refreshMediaDevices: () => Promise<void>;
   selectAudioDevice: (deviceId: string) => Promise<void>;
   selectVideoDevice: (deviceId: string) => Promise<void>;
+  micVolume: number; // 0 to 2 (0% to 200%)
+  micSensitivity: number; // Legacy kept for type compatibility
+  micInputLevel: number; // 0 to 100 live denoised output meter
+  isAiNoiseSuppression: boolean;
+  isAiNoiseSuppressionReady: boolean;
+  micTestState: 'idle' | 'recording' | 'playing';
+  micTestElapsedSec: number;
+  isTestingMic: boolean;
+  setMicVolume: (vol: number) => void;
+  setMicSensitivity: (threshold: number) => void;
+  setAiNoiseSuppression: (enabled: boolean) => Promise<void>;
+  toggleMicTest: () => Promise<void>;
+  stopMicTest: () => void;
 
   // Per-participant volume & mute controls
   peerVolumes: Record<string, number>; // 0 to 1
@@ -110,6 +124,11 @@ interface MeetingContextValue {
 
   // Room & call actions
   createRoom: (input: CreateRoomInput) => Promise<MeetingRoomRecord | null>;
+  updateRoom: (
+    roomId: string,
+    updates: { title: string; description: string },
+    roomMeta?: Partial<MeetingRoomRecord>
+  ) => Promise<boolean>;
   deleteRoom: (roomId: string) => Promise<void>;
   joinRoom: (roomId: string, roomMeta?: Partial<MeetingRoomRecord>) => Promise<boolean>;
   leaveRoom: () => Promise<void>;
@@ -225,6 +244,29 @@ function blobToBase64(blob: Blob): Promise<string> {
  */
 const LOCAL_STORAGE_AUDIO_DEVICE = 'saho_meeting_audio_device_v1';
 const LOCAL_STORAGE_VIDEO_DEVICE = 'saho_meeting_video_device_v1';
+const LOCAL_STORAGE_MIC_VOLUME = 'saho_meeting_mic_volume_v1';
+const LOCAL_STORAGE_MIC_SENSITIVITY = 'saho_meeting_mic_sensitivity_v2';
+const LOCAL_STORAGE_AI_NS = 'saho_meeting_ai_ns_v1';
+
+const RNNOISE_WORKLET_URL = '/audio/rnnoise/workletProcessor.js';
+const RNNOISE_WASM_URL = '/audio/rnnoise/rnnoise.wasm';
+const RNNOISE_SIMD_WASM_URL = '/audio/rnnoise/rnnoise_simd.wasm';
+const MIC_TEST_MAX_SEC = 5;
+
+// Module-level WASM binary cache so rejoining rooms initializes RNNoise instantaneously
+let cachedRnnoiseWasmPromise: Promise<ArrayBuffer> | null = null;
+function getRnnoiseWasmBinary(): Promise<ArrayBuffer> {
+  if (!cachedRnnoiseWasmPromise) {
+    cachedRnnoiseWasmPromise = loadRnnoise({
+      url: RNNOISE_WASM_URL,
+      simdUrl: RNNOISE_SIMD_WASM_URL,
+    }).catch((err) => {
+      cachedRnnoiseWasmPromise = null;
+      throw err;
+    });
+  }
+  return cachedRnnoiseWasmPromise;
+}
 
 let cachedQuackAudio: HTMLAudioElement | null = null;
 let lastQuackPlayedAt = 0;
@@ -324,6 +366,39 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return '';
     }
   });
+  const [micVolume, setMicVolumeState] = useState<number>(() => {
+    if (typeof window === 'undefined') return 1;
+    try {
+      const saved = Number(localStorage.getItem(LOCAL_STORAGE_MIC_VOLUME));
+      if (!Number.isNaN(saved) && saved >= 0 && saved <= 2) return saved;
+    } catch {}
+    return 1;
+  });
+  // Mic Sensitivity: 0..100 where 100 = most sensitive (no noise gate cut), 0 = strictest filter
+  const [micSensitivity, setMicSensitivityState] = useState<number>(() => {
+    if (typeof window === 'undefined') return 100;
+    try {
+      const raw = localStorage.getItem(LOCAL_STORAGE_MIC_SENSITIVITY);
+      if (raw !== null) {
+        const saved = Number(raw);
+        if (!Number.isNaN(saved) && saved >= 0 && saved <= 100) return saved;
+      }
+    } catch {}
+    return 100;
+  });
+  const [micInputLevel, setMicInputLevel] = useState<number>(0);
+  const [isAiNoiseSuppression, setIsAiNoiseSuppressionState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const saved = localStorage.getItem(LOCAL_STORAGE_AI_NS);
+      if (saved === 'false') return false;
+    } catch {}
+    return true;
+  });
+  const [isAiNoiseSuppressionReady, setIsAiNoiseSuppressionReady] = useState<boolean>(false);
+  const [micTestState, setMicTestState] = useState<'idle' | 'recording' | 'playing'>('idle');
+  const [micTestElapsedSec, setMicTestElapsedSec] = useState<number>(0);
+  const isTestingMic = micTestState !== 'idle';
 
   // Per-peer local volume (0..1) and local mute
   const [peerVolumes, setPeerVolumes] = useState<Record<string, number>>({});
@@ -381,6 +456,32 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }>
   >([]);
   const leaveRoomRef = useRef<(() => Promise<void>) | null>(null);
+  const rawMicStreamRef = useRef<MediaStream | null>(null);
+  const rawMicSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const micHighPassRef = useRef<BiquadFilterNode | null>(null);
+  const rnnoiseNodeRef = useRef<RnnoiseWorkletNode | null>(null);
+  const rnnoiseWorkletLoadedCtxRef = useRef<WeakSet<AudioContext>>(new WeakSet());
+  const micCompressorRef = useRef<DynamicsCompressorNode | null>(null);
+  const micPreGateAnalyserRef = useRef<AnalyserNode | null>(null);
+  const micGateGainRef = useRef<GainNode | null>(null);
+  const micVolumeGainRef = useRef<GainNode | null>(null);
+  const micTestGainRef = useRef<GainNode | null>(null);
+  const micProcessedDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const micTestDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const micTestRecorderRef = useRef<MediaRecorder | null>(null);
+  const micTestChunksRef = useRef<Blob[]>([]);
+  const micTestTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const micTestAutoStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const micTestAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const micTestObjectUrlRef = useRef<string | null>(null);
+  const micTestStateRef = useRef<'idle' | 'recording' | 'playing'>('idle');
+  const micGateIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const micGateLastOpenAtRef = useRef<number>(0);
+  const micVolumeRef = useRef<number>(micVolume);
+  const micSensitivityRef = useRef<number>(micSensitivity);
+  const isAiNoiseSuppressionRef = useRef<boolean>(isAiNoiseSuppression);
+  const isMutedRef = useRef<boolean>(isMuted);
+  const isTestingMicRef = useRef<boolean>(false);
   const localAudioStreamRef = useRef<MediaStream | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
   const localCameraStreamRef = useRef<MediaStream | null>(null);
@@ -530,8 +631,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       kind: 'all-hands',
       isPermanent: true,
       description:
-        existingAllHands?.description ||
-        'Họp định kỳ toàn dự án, tổng kết tuần và đồng bộ liên team',
+        existingAllHands?.description !== undefined
+          ? existingAllHands.description
+          : 'Họp định kỳ toàn dự án, tổng kết tuần và đồng bộ liên team',
       createdByAccount: existingAllHands?.createdByAccount || 'system',
       createdByName: existingAllHands?.createdByName || 'Hệ thống',
       createdAt: existingAllHands?.createdAt || 0,
@@ -552,13 +654,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       permanentList.push({
         ...(existing || {}),
         id: roomId,
-        title: displayName,
+        title: existing?.title || displayName,
         kind: 'team',
         roleCode: code,
         isPermanent: true,
         description:
-          existing?.description ||
-          `Phòng họp Chủ Nhật & trao đổi chuyên môn của team ${code}`,
+          existing?.description !== undefined
+            ? existing.description
+            : `Phòng họp Chủ Nhật & trao đổi chuyên môn của team ${code}`,
         createdByAccount: existing?.createdByAccount || 'system',
         createdByName: existing?.createdByName || 'Hệ thống',
         createdAt: existing?.createdAt || 0,
@@ -595,13 +698,19 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return rooms.filter((r) => Object.keys(r.participants || {}).length > 0).length;
   }, [rooms]);
 
-  // Ensure AudioContext + mixed destination exist for both speaking detection and local recording
+  // Ensure AudioContext (48kHz for RNNoise AI) + mixed destination exist for voice processing,
+  // speaking detection, and local recording
   const ensureAudioMixer = useCallback(() => {
     if (typeof window === 'undefined') return null;
     if (!audioContextRef.current) {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       if (!AudioCtx) return null;
-      const ctx = new AudioCtx();
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioCtx({ sampleRate: 48000 });
+      } catch {
+        ctx = new AudioCtx();
+      }
       audioContextRef.current = ctx;
       mixedAudioDestRef.current = ctx.createMediaStreamDestination();
     }
@@ -703,6 +812,323 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, []);
 
+  // Sync refs for real-time Web Audio mic gain & noise gate
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+
+  const setMicVolume = useCallback((vol: number) => {
+    const clamped = Math.max(0, Math.min(2, Number(vol) || 0));
+    micVolumeRef.current = clamped;
+    setMicVolumeState(clamped);
+    try {
+      localStorage.setItem(LOCAL_STORAGE_MIC_VOLUME, String(clamped));
+    } catch {}
+    if (micVolumeGainRef.current && audioContextRef.current) {
+      try {
+        micVolumeGainRef.current.gain.setTargetAtTime(
+          clamped,
+          audioContextRef.current.currentTime,
+          0.02
+        );
+      } catch {}
+    }
+  }, []);
+
+  const setMicSensitivity = useCallback((threshold: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(Number(threshold) || 0)));
+    micSensitivityRef.current = clamped;
+    setMicSensitivityState(clamped);
+    try {
+      localStorage.setItem(LOCAL_STORAGE_MIC_SENSITIVITY, String(clamped));
+    } catch {}
+    if (clamped >= 100 && micGateGainRef.current && audioContextRef.current) {
+      try {
+        micGateGainRef.current.gain.setTargetAtTime(1, audioContextRef.current.currentTime, 0.01);
+      } catch {}
+    }
+  }, []);
+
+  // Connect highPass -> [RNNoise AI if enabled & ready] -> compressor without breaking SFU track
+  const wireMicNoiseFilterGraph = useCallback((useRnnoise: boolean) => {
+    const highPass = micHighPassRef.current;
+    const compressor = micCompressorRef.current;
+    const rnnoise = rnnoiseNodeRef.current;
+    if (!highPass || !compressor) return;
+
+    try {
+      highPass.disconnect();
+    } catch {}
+    if (rnnoise) {
+      try {
+        rnnoise.disconnect();
+      } catch {}
+    }
+
+    if (useRnnoise && rnnoise) {
+      try {
+        highPass.connect(rnnoise);
+        rnnoise.connect(compressor);
+        return;
+      } catch (err) {
+        console.warn('[Meeting/RNNoise] Connect failed, falling back to direct voice chain:', err);
+      }
+    }
+    highPass.connect(compressor);
+  }, []);
+
+  // Lazy-load RNNoise AudioWorklet + WASM binary once per AudioContext
+  const ensureRnnoiseNode = useCallback(async (): Promise<RnnoiseWorkletNode | null> => {
+    const mixer = ensureAudioMixer();
+    if (!mixer) return null;
+    const ctx = mixer.ctx;
+    if (!ctx.audioWorklet) {
+      console.warn('[Meeting/RNNoise] AudioWorklet not supported in this browser.');
+      return null;
+    }
+    if (rnnoiseNodeRef.current) {
+      return rnnoiseNodeRef.current;
+    }
+
+    try {
+      const [wasmBinary] = await Promise.all([
+        getRnnoiseWasmBinary(),
+        rnnoiseWorkletLoadedCtxRef.current.has(ctx)
+          ? Promise.resolve()
+          : ctx.audioWorklet.addModule(RNNOISE_WORKLET_URL).then(() => {
+              rnnoiseWorkletLoadedCtxRef.current.add(ctx);
+            }),
+      ]);
+
+      // Context may have been closed while awaiting async WASM fetch
+      if (audioContextRef.current !== ctx || ctx.state === 'closed') {
+        return null;
+      }
+      if (rnnoiseNodeRef.current) {
+        return rnnoiseNodeRef.current;
+      }
+
+      const node = new RnnoiseWorkletNode(ctx, {
+        maxChannels: 1,
+        wasmBinary: wasmBinary.slice(0),
+      });
+      rnnoiseNodeRef.current = node;
+      setIsAiNoiseSuppressionReady(true);
+      return node;
+    } catch (err) {
+      console.warn('[Meeting/RNNoise] Failed to initialize RNNoise WASM:', err);
+      setIsAiNoiseSuppressionReady(false);
+      return null;
+    }
+  }, [ensureAudioMixer]);
+
+  // Toggle RNNoise AI noise suppression live without dropping call or renegotiating WebRTC
+  const setAiNoiseSuppression = useCallback(
+    async (enabled: boolean) => {
+      isAiNoiseSuppressionRef.current = enabled;
+      setIsAiNoiseSuppressionState(enabled);
+      try {
+        localStorage.setItem(LOCAL_STORAGE_AI_NS, String(enabled));
+      } catch {}
+
+      // Sync native browser noiseSuppression inversely so two filters never fight each other
+      rawMicStreamRef.current?.getAudioTracks().forEach((t) => {
+        try {
+          t.applyConstraints({
+            echoCancellation: true,
+            noiseSuppression: !enabled,
+            autoGainControl: true,
+          }).catch(() => {});
+        } catch {}
+      });
+
+      if (enabled && !rnnoiseNodeRef.current) {
+        await ensureRnnoiseNode();
+      }
+      wireMicNoiseFilterGraph(isAiNoiseSuppressionRef.current);
+    },
+    [ensureRnnoiseNode, wireMicNoiseFilterGraph]
+  );
+
+  // Stop any active Mic Test (recording OR playback) cleanly without affecting SFU broadcast
+  const stopMicTest = useCallback(() => {
+    if (micTestTimerRef.current) {
+      clearInterval(micTestTimerRef.current);
+      micTestTimerRef.current = null;
+    }
+    if (micTestAutoStopTimerRef.current) {
+      clearTimeout(micTestAutoStopTimerRef.current);
+      micTestAutoStopTimerRef.current = null;
+    }
+    if (micTestRecorderRef.current) {
+      const rec = micTestRecorderRef.current;
+      micTestRecorderRef.current = null;
+      rec.ondataavailable = null;
+      rec.onstop = null;
+      try {
+        if (rec.state !== 'inactive') rec.stop();
+      } catch {}
+    }
+    micTestChunksRef.current = [];
+    if (micTestAudioElRef.current) {
+      try {
+        micTestAudioElRef.current.pause();
+        micTestAudioElRef.current.src = '';
+      } catch {}
+      micTestAudioElRef.current = null;
+    }
+    if (micTestObjectUrlRef.current) {
+      try {
+        URL.revokeObjectURL(micTestObjectUrlRef.current);
+      } catch {}
+      micTestObjectUrlRef.current = null;
+    }
+    if (micTestGainRef.current) {
+      try {
+        micTestGainRef.current.disconnect();
+      } catch {}
+      micTestGainRef.current = null;
+    }
+
+    isTestingMicRef.current = false;
+    micTestStateRef.current = 'idle';
+    setMicTestState('idle');
+    setMicTestElapsedSec(0);
+
+    if (isMutedRef.current && rawMicStreamRef.current) {
+      rawMicStreamRef.current.getAudioTracks().forEach((t) => {
+        t.enabled = false;
+      });
+      setMicInputLevel(0);
+    }
+  }, []);
+
+  // Build real-time Web Audio Voice Studio chain:
+  // rawMicStream -> highPass (80Hz) -> [RNNoise AI] -> compressor -> micVolumeGain (0..200%)
+  //   -> (live meter analyser + micProcessedDest for SFU + micTestDest for 5s test recording)
+  const buildProcessedMicStream = useCallback(
+    (rawStream: MediaStream, muted: boolean): MediaStream => {
+      rawStream.getAudioTracks().forEach((t) => {
+        t.enabled = !muted || isTestingMicRef.current;
+      });
+      const prevRaw = rawMicStreamRef.current;
+      rawMicStreamRef.current = rawStream;
+      if (prevRaw && prevRaw !== rawStream) {
+        prevRaw.getTracks().forEach((t) => t.stop());
+      }
+
+      const mixer = ensureAudioMixer();
+      if (!mixer) {
+        return rawStream;
+      }
+
+      try {
+        stopMicTest();
+        if (rawMicSourceRef.current) {
+          try {
+            rawMicSourceRef.current.disconnect();
+          } catch {}
+        }
+
+        const ctx = mixer.ctx;
+        const source = ctx.createMediaStreamSource(rawStream);
+        rawMicSourceRef.current = source;
+
+        if (!micHighPassRef.current) {
+          const hp = ctx.createBiquadFilter();
+          hp.type = 'highpass';
+          hp.frequency.value = 80;
+          hp.Q.value = 0.7;
+          micHighPassRef.current = hp;
+        }
+        if (!micCompressorRef.current) {
+          const comp = ctx.createDynamicsCompressor();
+          comp.threshold.value = -20;
+          comp.knee.value = 18;
+          comp.ratio.value = 3;
+          comp.attack.value = 0.005;
+          comp.release.value = 0.15;
+          micCompressorRef.current = comp;
+        }
+        if (!micVolumeGainRef.current) {
+          const vol = ctx.createGain();
+          vol.gain.value = micVolumeRef.current;
+          micVolumeGainRef.current = vol;
+        }
+        if (!micPreGateAnalyserRef.current) {
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          analyser.smoothingTimeConstant = 0.55;
+          micPreGateAnalyserRef.current = analyser;
+        }
+        if (!micProcessedDestRef.current) {
+          micProcessedDestRef.current = ctx.createMediaStreamDestination();
+          micTestDestRef.current = ctx.createMediaStreamDestination();
+          micCompressorRef.current.connect(micVolumeGainRef.current);
+          micVolumeGainRef.current.connect(micPreGateAnalyserRef.current);
+          micVolumeGainRef.current.connect(micProcessedDestRef.current);
+          micVolumeGainRef.current.connect(micTestDestRef.current);
+        }
+
+        source.connect(micHighPassRef.current);
+        // Immediately wire direct chain so audio starts with 0 delay, then hot-plug RNNoise as soon as WASM loads
+        wireMicNoiseFilterGraph(isAiNoiseSuppressionRef.current);
+
+        if (isAiNoiseSuppressionRef.current && !rnnoiseNodeRef.current) {
+          ensureRnnoiseNode().then((node) => {
+            if (node && isAiNoiseSuppressionRef.current) {
+              wireMicNoiseFilterGraph(true);
+            }
+          });
+        }
+
+        // Start lightweight 50ms post-AI voice level meter loop
+        if (micGateIntervalRef.current) {
+          clearInterval(micGateIntervalRef.current);
+        }
+        const timeBuf = new Uint8Array(micPreGateAnalyserRef.current.fftSize);
+        let lastReportedLevel = -1;
+        micGateIntervalRef.current = setInterval(() => {
+          const analyser = micPreGateAnalyserRef.current;
+          if (!analyser) return;
+
+          if (isMutedRef.current && micTestStateRef.current !== 'recording') {
+            if (lastReportedLevel !== 0) {
+              lastReportedLevel = 0;
+              setMicInputLevel(0);
+            }
+            return;
+          }
+
+          analyser.getByteTimeDomainData(timeBuf);
+          let sumSq = 0;
+          for (let i = 0; i < timeBuf.length; i++) {
+            const norm = (timeBuf[i] - 128) / 128;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / timeBuf.length);
+          const db = rms > 0.00001 ? 20 * Math.log10(rms) : -100;
+          const level = Math.max(0, Math.min(100, Math.round(((db + 60) / 54) * 100)));
+
+          if (Math.abs(level - lastReportedLevel) >= 2 || (level === 0 && lastReportedLevel !== 0)) {
+            lastReportedLevel = level;
+            setMicInputLevel(level);
+          }
+        }, 50);
+
+        const processedStream = micProcessedDestRef.current.stream;
+        processedStream.getAudioTracks().forEach((t) => {
+          t.enabled = !muted;
+        });
+        return processedStream;
+      } catch (err) {
+        console.warn('[Meeting] Mic processor fallback to raw stream:', err);
+        return rawStream;
+      }
+    },
+    [ensureAudioMixer, stopMicTest, wireMicNoiseFilterGraph, ensureRnnoiseNode]
+  );
+
   // Enumerate connected microphones & cameras (deduplicated & excluding empty unpermitted stubs)
   const refreshMediaDevices = useCallback(async () => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
@@ -738,6 +1164,199 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
     } catch {}
   }, []);
+
+  // 5-second Record -> Playback Mic Test (like Google Meet / Zoom / Teams):
+  // Speakers stay completely silent while recording so browser AEC NEVER cancels your own voice,
+  // then plays back the exact post-RNNoise + post-Volume voice that other participants hear!
+  const toggleMicTest = useCallback(async () => {
+    // 1. If currently playing back, stop playback
+    if (micTestStateRef.current === 'playing') {
+      stopMicTest();
+      return;
+    }
+
+    // 2. If currently recording, stop early and immediately play back
+    if (micTestStateRef.current === 'recording') {
+      if (micTestAutoStopTimerRef.current) {
+        clearTimeout(micTestAutoStopTimerRef.current);
+        micTestAutoStopTimerRef.current = null;
+      }
+      if (micTestTimerRef.current) {
+        clearInterval(micTestTimerRef.current);
+        micTestTimerRef.current = null;
+      }
+      if (micTestRecorderRef.current && micTestRecorderRef.current.state !== 'inactive') {
+        try {
+          micTestRecorderRef.current.stop();
+        } catch {
+          stopMicTest();
+        }
+      } else {
+        stopMicTest();
+      }
+      return;
+    }
+
+    // 3. Start a new 5-second silent recording of the processed voice chain
+    const mixer = ensureAudioMixer();
+    if (!mixer) return;
+    if (mixer.ctx.state === 'suspended') {
+      await mixer.ctx.resume().catch(() => {});
+    }
+
+    // If user joined listen-only without mic stream yet, request mic now so they can test it
+    if (!rawMicStreamRef.current) {
+      try {
+        const raw = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: !isAiNoiseSuppressionRef.current,
+            autoGainControl: true,
+            ...(selectedAudioDeviceId ? { deviceId: { ideal: selectedAudioDeviceId } } : {}),
+          },
+          video: false,
+        });
+        const processed = buildProcessedMicStream(raw, isMutedRef.current);
+        localAudioStreamRef.current = processed;
+        setHasMicPermission(true);
+        const pId = myPeerIdRef.current;
+        if (pId) {
+          registerAudioStreamForMixerAndMeter(pId, processed);
+        }
+        refreshMediaDevices();
+      } catch (err) {
+        console.warn('[Meeting] Mic test permission denied:', err);
+        return;
+      }
+    }
+
+    // Ensure RNNoise is fully ready before starting the test recording if AI NS is enabled
+    if (isAiNoiseSuppressionRef.current && !rnnoiseNodeRef.current) {
+      const node = await ensureRnnoiseNode();
+      if (node && isAiNoiseSuppressionRef.current) {
+        wireMicNoiseFilterGraph(true);
+      }
+    }
+
+    const recordDest = micTestDestRef.current;
+    if (!recordDest) return;
+
+    // Enable raw mic capture privately while keeping SFU broadcast strictly synced to `isMuted`
+    rawMicStreamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = true;
+    });
+    localAudioStreamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = !isMutedRef.current;
+    });
+
+    try {
+      const mimeType =
+        typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : '';
+
+      const recorder = mimeType
+        ? new MediaRecorder(recordDest.stream, { mimeType, audioBitsPerSecond: 96_000 })
+        : new MediaRecorder(recordDest.stream);
+
+      micTestChunksRef.current = [];
+      micTestRecorderRef.current = recorder;
+      isTestingMicRef.current = true;
+      micTestStateRef.current = 'recording';
+      setMicTestState('recording');
+      setMicTestElapsedSec(0);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          micTestChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        if (micTestTimerRef.current) {
+          clearInterval(micTestTimerRef.current);
+          micTestTimerRef.current = null;
+        }
+        if (micTestAutoStopTimerRef.current) {
+          clearTimeout(micTestAutoStopTimerRef.current);
+          micTestAutoStopTimerRef.current = null;
+        }
+        micTestRecorderRef.current = null;
+
+        // Re-mute raw hardware mic immediately before playback if user is muted in the room
+        if (isMutedRef.current && rawMicStreamRef.current) {
+          rawMicStreamRef.current.getAudioTracks().forEach((t) => {
+            t.enabled = false;
+          });
+          setMicInputLevel(0);
+        }
+
+        const chunks = micTestChunksRef.current;
+        micTestChunksRef.current = [];
+        if (chunks.length === 0) {
+          stopMicTest();
+          return;
+        }
+
+        const blob = new Blob(chunks, { type: mimeType || 'audio/webm' });
+        const url = URL.createObjectURL(blob);
+        if (micTestObjectUrlRef.current) {
+          try {
+            URL.revokeObjectURL(micTestObjectUrlRef.current);
+          } catch {}
+        }
+        micTestObjectUrlRef.current = url;
+
+        const audioEl = new Audio(url);
+        audioEl.volume = 1;
+        micTestAudioElRef.current = audioEl;
+        micTestStateRef.current = 'playing';
+        setMicTestState('playing');
+
+        audioEl.onended = () => {
+          stopMicTest();
+        };
+        audioEl.onerror = () => {
+          stopMicTest();
+        };
+        audioEl.play().catch((playErr) => {
+          console.warn('[Meeting] Mic test playback failed:', playErr);
+          stopMicTest();
+        });
+      };
+
+      recorder.start(150);
+      const startedAt = Date.now();
+      micTestTimerRef.current = setInterval(() => {
+        const sec = Math.min(MIC_TEST_MAX_SEC, Math.floor((Date.now() - startedAt) / 1000));
+        setMicTestElapsedSec(sec);
+      }, 250);
+
+      micTestAutoStopTimerRef.current = setTimeout(() => {
+        if (micTestRecorderRef.current && micTestRecorderRef.current.state !== 'inactive') {
+          try {
+            micTestRecorderRef.current.stop();
+          } catch {
+            stopMicTest();
+          }
+        }
+      }, MIC_TEST_MAX_SEC * 1000);
+    } catch (err) {
+      console.warn('[Meeting] Mic test MediaRecorder failed:', err);
+      stopMicTest();
+    }
+  }, [
+    stopMicTest,
+    ensureAudioMixer,
+    selectedAudioDeviceId,
+    buildProcessedMicStream,
+    registerAudioStreamForMixerAndMeter,
+    refreshMediaDevices,
+    ensureRnnoiseNode,
+    wireMicNoiseFilterGraph,
+  ]);
 
   useEffect(() => {
     refreshMediaDevices();
@@ -812,6 +1431,11 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (!me?.muteCommandAt || me.muteCommandAt <= lastHandledMuteCmdRef.current) return;
     lastHandledMuteCmdRef.current = me.muteCommandAt;
 
+    if (rawMicStreamRef.current) {
+      rawMicStreamRef.current.getAudioTracks().forEach((t) => {
+        t.enabled = false;
+      });
+    }
     if (localAudioStreamRef.current) {
       localAudioStreamRef.current.getAudioTracks().forEach((t) => {
         t.enabled = false;
@@ -1781,6 +2405,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       clearInterval(speakingIntervalRef.current);
       speakingIntervalRef.current = null;
     }
+    if (micGateIntervalRef.current) {
+      clearInterval(micGateIntervalRef.current);
+      micGateIntervalRef.current = null;
+    }
     if (idleSuspendTimerRef.current) {
       clearTimeout(idleSuspendTimerRef.current);
       idleSuspendTimerRef.current = null;
@@ -1849,10 +2477,37 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       subPcRef.current = null;
     }
 
+    stopMicTest();
+    if (rnnoiseNodeRef.current) {
+      try {
+        rnnoiseNodeRef.current.disconnect();
+        rnnoiseNodeRef.current.destroy();
+      } catch {}
+      rnnoiseNodeRef.current = null;
+    }
+    setIsAiNoiseSuppressionReady(false);
+    if (rawMicSourceRef.current) {
+      try {
+        rawMicSourceRef.current.disconnect();
+      } catch {}
+      rawMicSourceRef.current = null;
+    }
+    micHighPassRef.current = null;
+    micCompressorRef.current = null;
+    micPreGateAnalyserRef.current = null;
+    micGateGainRef.current = null;
+    micVolumeGainRef.current = null;
+    micProcessedDestRef.current = null;
+    micTestDestRef.current = null;
+    if (rawMicStreamRef.current) {
+      rawMicStreamRef.current.getTracks().forEach((t) => t.stop());
+      rawMicStreamRef.current = null;
+    }
     if (localAudioStreamRef.current) {
       localAudioStreamRef.current.getTracks().forEach((t) => t.stop());
       localAudioStreamRef.current = null;
     }
+    setMicInputLevel(0);
     if (localScreenStreamRef.current) {
       localScreenStreamRef.current.getTracks().forEach((t) => t.stop());
       localScreenStreamRef.current = null;
@@ -1923,6 +2578,36 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         clearInterval(speakingIntervalRef.current);
         speakingIntervalRef.current = null;
       }
+      if (micGateIntervalRef.current) {
+        clearInterval(micGateIntervalRef.current);
+        micGateIntervalRef.current = null;
+      }
+      if (micTestTimerRef.current) {
+        clearInterval(micTestTimerRef.current);
+        micTestTimerRef.current = null;
+      }
+      if (micTestAutoStopTimerRef.current) {
+        clearTimeout(micTestAutoStopTimerRef.current);
+        micTestAutoStopTimerRef.current = null;
+      }
+      try {
+        micTestRecorderRef.current?.stop();
+      } catch {}
+      try {
+        micTestAudioElRef.current?.pause();
+      } catch {}
+      if (micTestObjectUrlRef.current) {
+        try {
+          URL.revokeObjectURL(micTestObjectUrlRef.current);
+        } catch {}
+        micTestObjectUrlRef.current = null;
+      }
+      if (rnnoiseNodeRef.current) {
+        try {
+          rnnoiseNodeRef.current.destroy();
+        } catch {}
+        rnnoiseNodeRef.current = null;
+      }
       if (idleSuspendTimerRef.current) {
         clearTimeout(idleSuspendTimerRef.current);
         idleSuspendTimerRef.current = null;
@@ -1953,6 +2638,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       try {
         subPcRef.current?.close();
       } catch {}
+      rawMicStreamRef.current?.getTracks().forEach((t) => t.stop());
       localAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
       localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
       localCameraStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -2103,25 +2789,23 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         try {
           const audioConstraints: MediaTrackConstraints = {
             echoCancellation: true,
-            noiseSuppression: true,
+            noiseSuppression: !isAiNoiseSuppressionRef.current,
             autoGainControl: true,
             ...(selectedAudioDeviceId ? { deviceId: { ideal: selectedAudioDeviceId } } : {}),
           };
-          micStream = await navigator.mediaDevices.getUserMedia({
+          const rawMicStream = await navigator.mediaDevices.getUserMedia({
             audio: audioConstraints,
             video: false,
           });
-          // Mute microphone tracks by default upon joining
-          micStream.getAudioTracks().forEach((t) => {
-            t.enabled = false;
-          });
-          setHasMicPermission(true);
-          setIsMuted(true);
-          localAudioStreamRef.current = micStream;
-          const activeMicId = micStream.getAudioTracks()[0]?.getSettings()?.deviceId;
+          const activeMicId = rawMicStream.getAudioTracks()[0]?.getSettings()?.deviceId;
           if (activeMicId) {
             setSelectedAudioDeviceId(activeMicId);
           }
+          // Route through real-time Web Audio gain + noise gate processor (muted by default)
+          micStream = buildProcessedMicStream(rawMicStream, true);
+          setHasMicPermission(true);
+          setIsMuted(true);
+          localAudioStreamRef.current = micStream;
           registerAudioStreamForMixerAndMeter(peerId, micStream);
           refreshMediaDevices();
         } catch (micErr) {
@@ -2236,14 +2920,16 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     // If joined listen-only, try requesting mic now
     if (!localAudioStreamRef.current) {
       try {
-        const micStream = await navigator.mediaDevices.getUserMedia({
+        const rawStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
-            noiseSuppression: true,
+            noiseSuppression: !isAiNoiseSuppressionRef.current,
             autoGainControl: true,
+            ...(selectedAudioDeviceId ? { deviceId: { ideal: selectedAudioDeviceId } } : {}),
           },
           video: false,
         });
+        const micStream = buildProcessedMicStream(rawStream, false);
         localAudioStreamRef.current = micStream;
         setHasMicPermission(true);
         setIsMuted(false);
@@ -2264,9 +2950,17 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     const nextMuted = !isMuted;
+    if (rawMicStreamRef.current) {
+      rawMicStreamRef.current.getAudioTracks().forEach((t) => {
+        t.enabled = !nextMuted || isTestingMicRef.current;
+      });
+    }
     localAudioStreamRef.current.getAudioTracks().forEach((t) => {
       t.enabled = !nextMuted;
     });
+    if (nextMuted && !isTestingMicRef.current) {
+      setMicInputLevel(0);
+    }
     setIsMuted(nextMuted);
     update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`), {
       isMuted: nextMuted,
@@ -2483,42 +3177,44 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!pId || !rId) return;
 
       try {
-        const newStream = await navigator.mediaDevices.getUserMedia({
+        const newRawStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             deviceId: deviceId ? { exact: deviceId } : undefined,
             echoCancellation: true,
-            noiseSuppression: true,
+            noiseSuppression: !isAiNoiseSuppressionRef.current,
             autoGainControl: true,
           },
           video: false,
         });
-        const newTrack = newStream.getAudioTracks()[0];
+        const processedStream = buildProcessedMicStream(newRawStream, isMuted);
+        const newTrack = processedStream.getAudioTracks()[0];
         if (!newTrack) return;
-        newTrack.enabled = !isMuted;
 
-        const oldStream = localAudioStreamRef.current;
-        localAudioStreamRef.current = newStream;
+        const prevProcessed = localAudioStreamRef.current;
+        localAudioStreamRef.current = processedStream;
         setHasMicPermission(true);
 
         const micTx = localTransceiversRef.current['mic-audio'];
         if (micTx?.sender) {
-          await micTx.sender.replaceTrack(newTrack);
+          if (micTx.sender.track !== newTrack) {
+            await micTx.sender.replaceTrack(newTrack);
+          }
         } else {
           await publishLocalTracks([
             { track: newTrack, trackName: 'mic-audio', kind: 'audio', maxBitrate: 48_000 },
           ]);
         }
 
-        if (oldStream) {
-          oldStream.getTracks().forEach((t) => t.stop());
+        if (prevProcessed && prevProcessed !== processedStream) {
+          prevProcessed.getTracks().forEach((t) => t.stop());
         }
-        registerAudioStreamForMixerAndMeter(pId, newStream);
+        registerAudioStreamForMixerAndMeter(pId, processedStream);
         await refreshMediaDevices();
       } catch (err) {
         console.warn('[Meeting] Switch microphone failed:', err);
       }
     },
-    [isMuted, publishLocalTracks, registerAudioStreamForMixerAndMeter, refreshMediaDevices]
+    [isMuted, buildProcessedMicStream, publishLocalTracks, registerAudioStreamForMixerAndMeter, refreshMediaDevices]
   );
 
   // Hot-swap Camera source seamlessly
@@ -2613,6 +3309,42 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return room;
     },
     [currentUser]
+  );
+
+  // Update room title & description (works for both permanent team rooms and custom rooms)
+  const updateRoom = useCallback(
+    async (
+      roomId: string,
+      updates: { title: string; description: string },
+      roomMeta?: Partial<MeetingRoomRecord>
+    ): Promise<boolean> => {
+      if (!currentUser || !canAccessMeetings(currentUser)) return false;
+      const cleanTitle = updates.title.trim();
+      if (!cleanTitle) return false;
+      const cleanDesc = updates.description.trim();
+
+      const existing = dbRoomsMap[roomId];
+      const payload: Record<string, any> = {
+        title: cleanTitle,
+        description: cleanDesc,
+        updatedAt: Date.now(),
+      };
+
+      // If this permanent room hasn't been persisted to Firebase yet, include base metadata
+      if (!existing) {
+        payload.id = roomId;
+        payload.kind = roomMeta?.kind || 'team';
+        payload.roleCode = roomMeta?.roleCode || null;
+        payload.isPermanent = Boolean(roomMeta?.isPermanent);
+        payload.createdByAccount = roomMeta?.createdByAccount || 'system';
+        payload.createdByName = roomMeta?.createdByName || 'Hệ thống';
+        payload.createdAt = roomMeta?.createdAt || 0;
+      }
+
+      await update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}`), payload);
+      return true;
+    },
+    [currentUser, dbRoomsMap]
   );
 
   const deleteRoom = useCallback(async (roomId: string) => {
@@ -2940,6 +3672,19 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         refreshMediaDevices,
         selectAudioDevice,
         selectVideoDevice,
+        micVolume,
+        micSensitivity,
+        micInputLevel,
+        isAiNoiseSuppression,
+        isAiNoiseSuppressionReady,
+        micTestState,
+        micTestElapsedSec,
+        isTestingMic,
+        setMicVolume,
+        setMicSensitivity,
+        setAiNoiseSuppression,
+        toggleMicTest,
+        stopMicTest,
         peerVolumes,
         locallyMutedPeers,
         setPeerVolume,
@@ -2951,6 +3696,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         hasCapturedAiAudio,
         isGeneratingSummary,
         createRoom,
+        updateRoom,
         deleteRoom,
         joinRoom,
         leaveRoom,

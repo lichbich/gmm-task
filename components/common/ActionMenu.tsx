@@ -35,6 +35,7 @@ export interface ActionMenuProps {
   header?: React.ReactNode;
   footer?: React.ReactNode;
   onOpen?: () => void;
+  onClose?: () => void;
 }
 
 export const ActionMenu: React.FC<ActionMenuProps> = ({
@@ -52,6 +53,7 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
   header,
   footer,
   onOpen,
+  onClose,
 }) => {
   const instanceId = useId();
   const [isOpen, setIsOpen] = useState(false);
@@ -65,6 +67,14 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   const visibleItems = items.filter(Boolean);
+
+  const wasOpenRef = useRef(false);
+  useEffect(() => {
+    if (wasOpenRef.current && !isOpen) {
+      onClose?.();
+    }
+    wasOpenRef.current = isOpen;
+  }, [isOpen, onClose]);
 
   // Close this menu whenever another ActionMenu instance opens
   useEffect(() => {

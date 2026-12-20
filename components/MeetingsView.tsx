@@ -53,6 +53,7 @@ import {
   ChevronRight,
   Calendar,
   Info,
+  Pencil,
   RefreshCw,
 } from 'lucide-react';
 
@@ -214,6 +215,15 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     refreshMediaDevices,
     selectAudioDevice,
     selectVideoDevice,
+    micVolume,
+    micInputLevel,
+    isAiNoiseSuppression,
+    micTestState,
+    micTestElapsedSec,
+    setMicVolume,
+    setAiNoiseSuppression,
+    toggleMicTest,
+    stopMicTest,
     peerVolumes,
     locallyMutedPeers,
     setPeerVolume,
@@ -225,6 +235,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     hasCapturedAiAudio,
     isGeneratingSummary,
     createRoom,
+    updateRoom,
     deleteRoom,
     joinRoom,
     leaveRoom,
@@ -251,6 +262,10 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [detailRoom, setDetailRoom] = useState<MeetingRoomRecord | null>(null);
+  const [editingRoom, setEditingRoom] = useState<MeetingRoomRecord | null>(null);
+  const [editRoomTitle, setEditRoomTitle] = useState('');
+  const [editRoomDesc, setEditRoomDesc] = useState('');
+  const [isSavingEditRoom, setIsSavingEditRoom] = useState(false);
   const [newRoomTitle, setNewRoomTitle] = useState('');
   const [newRoomKind, setNewRoomKind] = useState<MeetingRoomKind>('urgent');
   const [newRoomRole, setNewRoomRole] = useState('');
@@ -388,6 +403,33 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       }
     } finally {
       setIsCreatingRoom(false);
+    }
+  };
+
+  const handleOpenEditRoom = (room: MeetingRoomRecord) => {
+    setEditingRoom(room);
+    setEditRoomTitle(room.title || '');
+    setEditRoomDesc(room.description || '');
+  };
+
+  const handleEditRoomSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingRoom || !editRoomTitle.trim() || isSavingEditRoom) return;
+    setIsSavingEditRoom(true);
+    try {
+      const ok = await updateRoom(
+        editingRoom.id,
+        {
+          title: editRoomTitle.trim(),
+          description: editRoomDesc.trim(),
+        },
+        editingRoom
+      );
+      if (ok) {
+        setEditingRoom(null);
+      }
+    } finally {
+      setIsSavingEditRoom(false);
     }
   };
 
@@ -929,10 +971,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                   items={micDeviceItems}
                   align="left"
                   preferredPlacement="top"
-                  menuWidth={264}
+                  menuWidth={286}
                   onOpen={() => refreshMediaDevices()}
-                  title="Chọn nguồn Micro"
-                  ariaLabel="Chọn nguồn Micro"
+                  onClose={stopMicTest}
+                  title="Cài đặt Micro"
+                  ariaLabel="Chọn nguồn và chỉnh Micro"
                   buttonClassName={`w-7 h-9 !rounded-l-full !rounded-r-none ${
                     isMuted
                       ? 'text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.14)]'
@@ -963,6 +1006,121 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                       >
                         <RefreshCw className="w-3 h-3" />
                       </button>
+                    </div>
+                  }
+                  footer={
+                    <div className="space-y-3 py-0.5">
+                      {/* Self Mic Volume (0% - 200%) */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-[#1D202A] dark:text-slate-200">
+                            Âm lượng Micro
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setMicVolume(1)}
+                            title="Bấm để đặt lại 100%"
+                            className="font-mono text-[11px] font-semibold text-[#1890FF] hover:underline tabular-nums cursor-pointer"
+                          >
+                            {Math.round(micVolume * 100)}%
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Mic className="w-3.5 h-3.5 text-[#838899] shrink-0" />
+                          <input
+                            type="range"
+                            min={0}
+                            max={200}
+                            step={5}
+                            value={Math.round(micVolume * 100)}
+                            onChange={(e) => setMicVolume(Number(e.target.value) / 100)}
+                            aria-label="Âm lượng Micro của bạn"
+                            className="flex-1 h-1.5 accent-[#1890FF] cursor-pointer"
+                          />
+                        </div>
+                        {/* Compact live voice level meter */}
+                        <div className="h-1.5 rounded-full bg-[#E8E9EF] dark:bg-[#323438] overflow-hidden">
+                          <div
+                            style={{ width: `${micInputLevel}%` }}
+                            className="h-full rounded-full bg-[#0AB185] transition-[width] duration-75"
+                          />
+                        </div>
+                      </div>
+
+                      {/* RNNoise AI Voice Isolation Toggle */}
+                      <div className="flex items-center justify-between gap-2.5 pt-2 border-t border-[#E8E9EF] dark:border-[#323438]">
+                        <div className="min-w-0">
+                          <div className="text-[11.5px] font-semibold text-[#1D202A] dark:text-slate-200 leading-tight">
+                            Lọc tiếng ồn AI
+                          </div>
+                          <div className="text-[10px] text-[#838899] leading-snug mt-0.5">
+                            Giữ rõ giọng nói, lọc quạt & gõ phím
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isAiNoiseSuppression}
+                          onClick={() => setAiNoiseSuppression(!isAiNoiseSuppression)}
+                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                            isAiNoiseSuppression
+                              ? 'bg-[#0AB185]'
+                              : 'bg-[#D5D8E2] dark:bg-[#3C4043]'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                              isAiNoiseSuppression ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      {/* 5s Record -> Playback Mic Test (Zero AEC conflict) */}
+                      <div className="space-y-1">
+                        <button
+                          type="button"
+                          onClick={() => toggleMicTest()}
+                          className={`w-full h-8 px-3 rounded-[8px] text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 border transition cursor-pointer active:scale-95 ${
+                            micTestState === 'recording'
+                              ? 'bg-[rgba(255,77,79,0.12)] border-[#FF4D4F]/50 text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.2)]'
+                              : micTestState === 'playing'
+                              ? 'bg-[rgba(10,177,133,0.12)] border-[#0AB185]/50 text-[#0AB185] hover:bg-[rgba(10,177,133,0.2)]'
+                              : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
+                          }`}
+                        >
+                          {micTestState === 'recording' ? (
+                            <>
+                              <span className="w-2 h-2 rounded-full bg-[#FF4D4F] animate-pulse shrink-0" />
+                              <span className="tabular-nums">
+                                Đang ghi ({micTestElapsedSec}/5s) · Nghe lại
+                              </span>
+                            </>
+                          ) : micTestState === 'playing' ? (
+                            <>
+                              <Square className="w-3 h-3 fill-current shrink-0" />
+                              <span>Đang phát lại · Dừng</span>
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>Kiểm tra Mic (5s)</span>
+                            </>
+                          )}
+                        </button>
+                        {micTestState === 'recording' && (
+                          <p className="text-[10px] text-center text-[#838899] leading-snug">
+                            {isMuted
+                              ? 'Hãy nói thử 1 câu (riêng tư, người khác không nghe thấy)'
+                              : 'Hãy nói thử 1 câu để kiểm tra chất lượng mic'}
+                          </p>
+                        )}
+                        {micTestState === 'playing' && (
+                          <p className="text-[10px] text-center text-[#0AB185] font-medium leading-snug">
+                            Đang phát lại đúng giọng sau khi lọc tiếng ồn
+                          </p>
+                        )}
+                      </div>
                     </div>
                   }
                 />
@@ -1699,14 +1857,14 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     const participants = getValidParticipants(room);
     const isLive = participants.length > 0;
     const isMyTeam = isMyTeamRoom(room);
-    const canDelete =
-      !room.isPermanent &&
-      Boolean(
-        isUserAdminOrPM(currentUser) ||
-          currentUser?.role === 'Leader' ||
-          (currentUser?.account &&
-            room.createdByAccount.toLowerCase() === currentUser.account.toLowerCase())
-      );
+    const canEdit = Boolean(
+      isUserAdminOrPM(currentUser) ||
+        currentUser?.role === 'Leader' ||
+        (currentUser?.account &&
+          room.createdByAccount &&
+          room.createdByAccount.toLowerCase() === currentUser.account.toLowerCase())
+    );
+    const canDelete = !room.isPermanent && canEdit;
     const linkedMs = room.relatedMilestoneId ? milestonesByIdMap.get(room.relatedMilestoneId) : undefined;
 
     // Soft tinted icon square on the left (matching reference row cards)
@@ -1742,6 +1900,16 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         icon: <Info className="w-3.5 h-3.5" />,
         onClick: () => setDetailRoom(room),
       },
+      ...(canEdit
+        ? [
+            {
+              key: 'edit',
+              label: 'Chỉnh sửa phòng',
+              icon: <Pencil className="w-3.5 h-3.5" />,
+              onClick: () => handleOpenEditRoom(room),
+            },
+          ]
+        : []),
       {
         key: 'copy',
         label: copiedRoomId === room.id ? 'Đã sao chép link' : 'Sao chép link mời họp',
@@ -2274,15 +2442,16 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         const detailMs = liveDetailRoom?.relatedMilestoneId
           ? milestonesByIdMap.get(liveDetailRoom.relatedMilestoneId)
           : undefined;
-        const detailCanDelete = Boolean(
+        const detailCanEdit = Boolean(
           liveDetailRoom &&
-            !liveDetailRoom.isPermanent &&
             (isUserAdminOrPM(currentUser) ||
               currentUser?.role === 'Leader' ||
               (currentUser?.account &&
+                liveDetailRoom.createdByAccount &&
                 liveDetailRoom.createdByAccount.toLowerCase() ===
                   currentUser.account.toLowerCase()))
         );
+        const detailCanDelete = Boolean(liveDetailRoom && !liveDetailRoom.isPermanent && detailCanEdit);
 
         return (
           <Modal
@@ -2298,7 +2467,21 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             footer={
               liveDetailRoom ? (
                 <div className="flex items-center justify-between gap-2 w-full">
-                  <div>
+                  <div className="flex items-center gap-1">
+                    {detailCanEdit && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = liveDetailRoom;
+                          setDetailRoom(null);
+                          handleOpenEditRoom(target);
+                        }}
+                        className="h-9 px-2.5 rounded-[8px] text-[#1890FF] hover:bg-[rgba(24,144,255,0.10)] text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>Sửa</span>
+                      </button>
+                    )}
                     {detailCanDelete && (
                       <button
                         type="button"
@@ -2476,6 +2659,65 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
           </Modal>
         );
       })()}
+
+      {/* EDIT MEETING ROOM MODAL (Shared Saho <Modal />) */}
+      <Modal
+        isOpen={Boolean(editingRoom)}
+        onClose={() => setEditingRoom(null)}
+        title="Chỉnh sửa phòng họp"
+        description="Cập nhật tên và mô tả hiển thị của phòng họp"
+        size="sm"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <button
+              type="button"
+              onClick={() => setEditingRoom(null)}
+              className="saho-modal-btn-secondary"
+            >
+              Hủy
+            </button>
+            <button
+              type="button"
+              disabled={!editRoomTitle.trim() || isSavingEditRoom}
+              onClick={handleEditRoomSubmit}
+              className="saho-modal-btn-primary inline-flex items-center gap-1.5"
+            >
+              {isSavingEditRoom && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>Lưu thay đổi</span>
+            </button>
+          </div>
+        }
+      >
+        <form onSubmit={handleEditRoomSubmit} className="space-y-4">
+          <div className="space-y-1.5">
+            <label className="text-[12px] font-semibold text-[#1D202A] dark:text-slate-200 block">
+              Tên phòng họp <span className="text-[#FF4D4F]">*</span>
+            </label>
+            <input
+              type="text"
+              required
+              autoFocus
+              value={editRoomTitle}
+              onChange={(e) => setEditRoomTitle(e.target.value)}
+              placeholder="Nhập tên phòng họp..."
+              className="w-full saho-modal-input"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-[12px] font-semibold text-[#1D202A] dark:text-slate-200 block">
+              Mô tả phòng họp
+            </label>
+            <textarea
+              rows={3}
+              value={editRoomDesc}
+              onChange={(e) => setEditRoomDesc(e.target.value)}
+              placeholder="Ghi ngắn gọn mục đích hoặc nội dung cuộc họp..."
+              className="w-full rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-[12px] text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:outline-none focus:border-[#1890FF]"
+            />
+          </div>
+        </form>
+      </Modal>
 
       {/* CREATE MEETING ROOM MODAL (Shared Saho <Modal />) */}
       <Modal
