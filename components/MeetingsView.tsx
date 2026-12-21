@@ -1,9 +1,18 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { motion, AnimatePresence, LayoutGroup, MotionConfig } from 'framer-motion';
 import { useApp } from '../context/AppContext';
 import { useMeeting } from '../context/MeetingContext';
-import { MeetingRoomKind, MeetingRoomRecord, MeetingParticipant, MeetingSummaryRecord } from '../types/meeting';
+import {
+  MeetingRoomKind,
+  MeetingRoomRecord,
+  MeetingParticipant,
+  MeetingSummaryRecord,
+  MeetingScheduleRecord,
+  doesScheduleOccurOnDate,
+} from '../types/meeting';
+import { BookMeetingModal } from './BookMeetingModal';
 import { isUserAdminOrPM, Specialization } from '../types/task';
 import { UserAvatar } from './common/UserAvatar';
 import { SahoStatusTag } from './common/SahoControls';
@@ -52,6 +61,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Calendar,
+  CalendarPlus,
+  MapPin,
   Info,
   Pencil,
   RefreshCw,
@@ -85,6 +96,19 @@ function isSameCalendarDay(a: Date, b: Date): boolean {
 }
 
 const WEEKDAY_LABELS_VI = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+
+// Apple FaceTime-inspired critically-damped spring physics for smooth Bento tile morphing
+const FACETIME_SPRING = {
+  type: 'spring' as const,
+  stiffness: 240,
+  damping: 28,
+  mass: 0.9,
+};
+
+const FACETIME_TILE_TRANSITION = {
+  layout: FACETIME_SPRING,
+  opacity: { duration: 0.16, ease: [0.22, 1, 0.36, 1] as const },
+};
 
 function formatVietnameseFullDate(d: Date): string {
   const dayNames = ['Chủ Nhật', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
@@ -210,6 +234,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   const {
     rooms,
     summaries,
+    schedules,
     activeRoomId,
     activeRoom,
     isRoomMinimized,
@@ -249,6 +274,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     muteRemoteParticipant,
     isRecording,
     recordingDurationSec,
+    recordingLabel,
     isAiAudioCapturing,
     hasCapturedAiAudio,
     isGeneratingSummary,
@@ -263,6 +289,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     toggleMute,
     toggleSpeakerMute,
     toggleScreenShare,
+    switchScreenShare,
     toggleCamera,
     toggleHandRaise,
     sendChatMessage,
@@ -274,6 +301,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     generateAiSummary,
     generateAiSummaryFromFile,
     deleteSummary,
+    createSchedule,
+    updateSchedule,
+    deleteSchedule,
   } = useMeeting();
 
   // Lobby states
@@ -284,6 +314,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   });
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [isBookModalOpen, setIsBookModalOpen] = useState(false);
+  const [editingSchedule, setEditingSchedule] = useState<MeetingScheduleRecord | null>(null);
   const [detailRoom, setDetailRoom] = useState<MeetingRoomRecord | null>(null);
   const [viewingSummary, setViewingSummary] = useState<MeetingSummaryRecord | null>(null);
   const [editingRoom, setEditingRoom] = useState<MeetingRoomRecord | null>(null);
@@ -629,26 +661,26 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             </div>
           )}
 
-          {viewingSummary.decisions.length > 0 && (
+          {(viewingSummary.decisions?.length ?? 0) > 0 && (
             <div className="space-y-1.5">
               <div className="text-[11.5px] font-bold uppercase tracking-wider text-[#0AB185]">
                 Quyết định đã chốt ({viewingSummary.decisions.length})
               </div>
               <ul className="list-disc pl-5 space-y-1 text-[#1D202A] dark:text-slate-200">
-                {viewingSummary.decisions.map((d, idx) => (
+                {(viewingSummary.decisions || []).map((d, idx) => (
                   <li key={idx}>{d}</li>
                 ))}
               </ul>
             </div>
           )}
 
-          {viewingSummary.actionItems.length > 0 && (
+          {(viewingSummary.actionItems?.length ?? 0) > 0 && (
             <div className="space-y-2">
               <div className="text-[11.5px] font-bold uppercase tracking-wider text-[#1890FF]">
                 Đầu việc cần làm ({viewingSummary.actionItems.length})
               </div>
               <div className="space-y-1.5">
-                {viewingSummary.actionItems.map((act, idx) => (
+                {(viewingSummary.actionItems || []).map((act, idx) => (
                   <div
                     key={idx}
                     className="flex items-start justify-between gap-2.5 p-2.5 rounded-[10px] bg-[#F8FAFB] dark:bg-slate-800/80 border border-[#E8E9EF] dark:border-slate-700"
@@ -730,23 +762,120 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       return remoteMediaMap[p.peerId]?.cameraStream || null;
     };
 
-    const activeSharer = participantsList.find((p) => Boolean(getScreenStreamForPeer(p)));
     const pinnedPeer = pinnedPeerId
       ? participantsList.find((p) => p.peerId === pinnedPeerId) || null
       : null;
-    const activeSpeaker = participantsList.find(
-      (p) => speakingPeerIds.has(p.peerId) && p.peerId !== myPeerId
-    );
-    const stagePeer: MeetingParticipant | null =
-      pinnedPeer || activeSharer || activeSpeaker || participantsList[0] || null;
 
+    // Active screen sharers ordered stably by join time
+    const screenSharers = participantsList
+      .filter((p) => Boolean(getScreenStreamForPeer(p)))
+      .sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0));
+
+    const sortBottomStripPeers = (list: MeetingParticipant[]): MeetingParticipant[] =>
+      [...list].sort((a, b) => {
+        // 1. Raised hand ALWAYS jumps to the very front of the bottom strip
+        if (Boolean(a.isHandRaised) !== Boolean(b.isHandRaised)) {
+          return a.isHandRaised ? -1 : 1;
+        }
+        // 2. Other active screen sharers (3rd+ sharer or unpinned sharer)
+        const aScreen = Boolean(getScreenStreamForPeer(a));
+        const bScreen = Boolean(getScreenStreamForPeer(b));
+        if (aScreen !== bScreen) return aScreen ? -1 : 1;
+        // 3. Currently speaking
+        const aSpeak = speakingPeerIds.has(a.peerId);
+        const bSpeak = speakingPeerIds.has(b.peerId);
+        if (aSpeak !== bSpeak) return aSpeak ? -1 : 1;
+        // 4. Camera on
+        const aCam = Boolean(getCameraStreamForPeer(a));
+        const bCam = Boolean(getCameraStreamForPeer(b));
+        if (aCam !== bCam) return aCam ? -1 : 1;
+        // 5. Others before self, then joinedAt
+        if (a.peerId === myPeerId && b.peerId !== myPeerId) return 1;
+        if (b.peerId === myPeerId && a.peerId !== myPeerId) return -1;
+        return (a.joinedAt || 0) - (b.joinedAt || 0);
+      });
+
+    // Adaptive Bento Layout resolver:
+    // - Pinned peer -> zooms full main stage; everyone else in bottom strip (Raised Hand first)
+    // - 1 screen share -> auto-zooms main stage; everyone else in bottom strip (Raised Hand first)
+    // - 2+ screen shares -> first 2 side-by-side 50/50 split; 3rd+ sharers & others in bottom strip
+    // - 0 screen shares:
+    //     * 1 person  -> 1 big hero card
+    //     * 2 people  -> teammate big on stage, self compact card in bottom strip
+    //     * 3–6 people -> adaptive Bento grid (asymmetric 3, 2x2, 5-bento, 3x2)
+    //     * 7+ people  -> top 6 priority cards in 3x2 Bento grid + remaining in bottom strip
+    let mainStagePeers: MeetingParticipant[] = [];
+    let bottomStripPeers: MeetingParticipant[] = [];
+    let isSplitScreenMode = false;
+
+    if (pinnedPeer) {
+      mainStagePeers = [pinnedPeer];
+      bottomStripPeers = sortBottomStripPeers(
+        participantsList.filter((p) => p.peerId !== pinnedPeer.peerId)
+      );
+    } else if (screenSharers.length === 1) {
+      mainStagePeers = [screenSharers[0]];
+      bottomStripPeers = sortBottomStripPeers(
+        participantsList.filter((p) => p.peerId !== screenSharers[0].peerId)
+      );
+    } else if (screenSharers.length >= 2) {
+      isSplitScreenMode = true;
+      mainStagePeers = [screenSharers[0], screenSharers[1]];
+      const mainIds = new Set(mainStagePeers.map((p) => p.peerId));
+      bottomStripPeers = sortBottomStripPeers(
+        participantsList.filter((p) => !mainIds.has(p.peerId))
+      );
+    } else if (participantsList.length === 1) {
+      mainStagePeers = [participantsList[0]];
+      bottomStripPeers = [];
+    } else if (participantsList.length === 2) {
+      const otherPeer = participantsList.find((p) => p.peerId !== myPeerId) || participantsList[0];
+      const selfOrSecond = participantsList.find((p) => p.peerId !== otherPeer.peerId);
+      mainStagePeers = [otherPeer];
+      bottomStripPeers = selfOrSecond ? [selfOrSecond] : [];
+    } else {
+      const bentoOrdered = [...participantsList].sort((a, b) => {
+        if (Boolean(a.isHandRaised) !== Boolean(b.isHandRaised)) {
+          return a.isHandRaised ? -1 : 1;
+        }
+        const aSpeak = speakingPeerIds.has(a.peerId);
+        const bSpeak = speakingPeerIds.has(b.peerId);
+        if (aSpeak !== bSpeak) return aSpeak ? -1 : 1;
+        const aCam = Boolean(getCameraStreamForPeer(a));
+        const bCam = Boolean(getCameraStreamForPeer(b));
+        if (aCam !== bCam) return aCam ? -1 : 1;
+        if (a.peerId === myPeerId && b.peerId !== myPeerId) return 1;
+        if (b.peerId === myPeerId && a.peerId !== myPeerId) return -1;
+        return (a.joinedAt || 0) - (b.joinedAt || 0);
+      });
+      mainStagePeers = bentoOrdered.slice(0, 6);
+      const mainIds = new Set(mainStagePeers.map((p) => p.peerId));
+      bottomStripPeers = sortBottomStripPeers(
+        participantsList.filter((p) => !mainIds.has(p.peerId))
+      );
+    }
+
+    const stagePeer: MeetingParticipant | null = mainStagePeers[0] || null;
     const stageScreenStream = stagePeer ? getScreenStreamForPeer(stagePeer) : null;
-    const stageCameraStream = stagePeer ? getCameraStreamForPeer(stagePeer) : null;
-    const stageUserObj = stagePeer?.account
-      ? usersByAccountMap.get(stagePeer.account.toLowerCase())
-      : undefined;
-    const isStagePeerSpeaking = Boolean(stagePeer && speakingPeerIds.has(stagePeer.peerId));
-    const raisedHandPeers = participantsList.filter((p) => p.isHandRaised);
+
+    const getBentoGridClass = (count: number, splitScreens: boolean): string => {
+      if (count <= 1) return 'grid-cols-1 grid-rows-1';
+      if (count === 2) {
+        return splitScreens
+          ? 'grid-cols-1 md:grid-cols-2 grid-rows-2 md:grid-rows-1'
+          : 'grid-cols-1 md:grid-cols-2 grid-rows-2 md:grid-rows-1';
+      }
+      if (count === 3) return 'grid-cols-1 md:grid-cols-2 md:grid-rows-2';
+      if (count === 4) return 'grid-cols-2 grid-rows-2';
+      if (count === 5) return 'grid-cols-2 md:grid-cols-6 md:grid-rows-2';
+      return 'grid-cols-2 lg:grid-cols-3 lg:grid-rows-2';
+    };
+
+    const getBentoTileSpanClass = (count: number, idx: number): string => {
+      if (count === 3 && idx === 0) return 'md:row-span-2';
+      if (count === 5) return idx < 3 ? 'md:col-span-2' : 'md:col-span-3';
+      return '';
+    };
 
     const linkedMilestone = activeRoom.relatedMilestoneId
       ? milestonesByIdMap.get(activeRoom.relatedMilestoneId)
@@ -836,6 +965,112 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         },
       };
     });
+
+    const screenShareMenuItems: ActionMenuItem[] = isScreenSharing
+      ? [
+          {
+            key: 'switch-screen-picker',
+            label: 'Đổi sang màn hình / cửa sổ khác...',
+            icon: <RefreshCw className="w-3.5 h-3.5 text-[#1890FF]" />,
+            onClick: () => switchScreenShare(),
+          },
+          {
+            key: 'switch-screen-current-tab',
+            label: 'Đổi sang chính tab Saho Task này',
+            icon: <Maximize2 className="w-3.5 h-3.5 text-[#0AB185]" />,
+            badge: (
+              <span className="px-1.5 py-0.5 rounded bg-[rgba(10,177,133,0.12)] text-[#0AB185] text-[10px] font-bold">
+                Tab này
+              </span>
+            ),
+            onClick: () => switchScreenShare({ preferCurrentTab: true }),
+          },
+          {
+            key: 'stop-screen-share',
+            label: 'Dừng chia sẻ màn hình',
+            icon: <MonitorOff className="w-3.5 h-3.5" />,
+            danger: true,
+            dividerBefore: true,
+            onClick: () => toggleScreenShare(),
+          },
+        ]
+      : [
+          {
+            key: 'start-screen-picker',
+            label: 'Chọn tab / cửa sổ / toàn màn hình...',
+            icon: <MonitorUp className="w-3.5 h-3.5 text-[#1890FF]" />,
+            onClick: () => toggleScreenShare(),
+          },
+          {
+            key: 'start-screen-current-tab',
+            label: 'Chia sẻ chính tab Saho Task này',
+            icon: <Maximize2 className="w-3.5 h-3.5 text-[#0AB185]" />,
+            badge: (
+              <span className="px-1.5 py-0.5 rounded bg-[rgba(10,177,133,0.12)] text-[#0AB185] text-[10px] font-bold">
+                Tab này
+              </span>
+            ),
+            onClick: () => toggleScreenShare({ preferCurrentTab: true }),
+          },
+        ];
+
+    const recordMenuItems: ActionMenuItem[] = [
+      ...(screenSharers.length > 0
+        ? screenSharers.map((sp) => {
+            const isSelfShare = sp.peerId === myPeerId;
+            return {
+              key: `rec-screen-${sp.peerId}`,
+              label: isSelfShare ? 'Chỉ màn hình bạn đang chia sẻ' : `Chỉ màn hình của ${sp.name}`,
+              icon: <MonitorUp className="w-3.5 h-3.5 text-[#1890FF]" />,
+              badge: (
+                <span className="px-1.5 py-0.5 rounded bg-[rgba(24,144,255,0.12)] text-[#1890FF] text-[10px] font-bold">
+                  Trực tiếp
+                </span>
+              ),
+              onClick: () =>
+                startLocalRecording({
+                  mode: 'peer-screen',
+                  targetPeerId: sp.peerId,
+                  targetLabel: isSelfShare ? 'Màn hình của bạn' : `Màn hình của ${sp.name}`,
+                }),
+            };
+          })
+        : [
+            {
+              key: 'rec-screen-empty',
+              label: 'Chưa có ai chia sẻ màn hình',
+              icon: <MonitorOff className="w-3.5 h-3.5 text-[#838899]" />,
+              disabled: true,
+              onClick: () => {},
+            },
+          ]),
+      {
+        key: 'rec-current-tab',
+        label: 'Chỉ trang phòng họp này',
+        icon: <Maximize2 className="w-3.5 h-3.5 text-[#0AB185]" />,
+        dividerBefore: true,
+        badge: (
+          <span className="px-1.5 py-0.5 rounded bg-[rgba(10,177,133,0.12)] text-[#0AB185] text-[10px] font-bold">
+            Tab này
+          </span>
+        ),
+        onClick: () =>
+          startLocalRecording({
+            mode: 'current-tab',
+            targetLabel: 'Trang phòng họp này',
+          }),
+      },
+      {
+        key: 'rec-picker',
+        label: 'Chọn cửa sổ / Toàn màn hình khác...',
+        icon: <CircleDot className="w-3.5 h-3.5 text-[#838899]" />,
+        onClick: () =>
+          startLocalRecording({
+            mode: 'picker',
+            targetLabel: 'Màn hình / Cửa sổ',
+          }),
+      },
+    ];
 
     const moreMenuItems: ActionMenuItem[] = [
       {
@@ -963,7 +1198,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
 
             <div className="text-right leading-tight">
               <div className="text-[11px] text-[#838899] dark:text-slate-400 font-medium">
-                {anyRecording
+                {isRecording && recordingLabel
+                  ? `Recording · ${recordingLabel}`
+                  : anyRecording
                   ? 'Recording'
                   : connectionState === 'connecting'
                   ? 'Đang kết nối...'
@@ -987,215 +1224,442 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
           </div>
         </div>
 
-        {/* MAIN WORKSPACE: Left (Stage + Vertical Participant Strip + Control Dock) | Right (Chat / Participants / Notes Panel) */}
+        {/* MAIN WORKSPACE: Left (Adaptive Bento Stage + Bottom Participant Strip + Control Dock) | Right (Chat / Participants / Notes Panel) */}
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-4">
           {/* LEFT COLUMN */}
           <div className="flex-1 min-w-0 min-h-0 flex flex-col gap-3">
-            {/* Stage + Vertical Participant Strip */}
-            <div className="flex-1 min-h-0 flex gap-3">
-              {/* MAIN STAGE */}
-              <div
-                ref={stageContainerRef}
-                className="flex-1 min-w-0 relative rounded-[16px] overflow-hidden border border-[#E8E9EF] dark:border-[#323438] bg-[#F8FAFB] dark:bg-[#1B1B1C] flex items-center justify-center shadow-[0_2px_10px_rgba(29,32,42,0.04)]"
-              >
-                {stageScreenStream ? (
-                  <StreamVideo
-                    stream={stageScreenStream}
-                    muted
-                    className="w-full h-full object-contain bg-[#121212]"
-                  />
-                ) : stageCameraStream ? (
-                  <StreamVideo
-                    stream={stageCameraStream}
-                    muted
-                    className={`w-full h-full object-cover bg-[#121212] ${
-                      stagePeer?.peerId === myPeerId ? '-scale-x-100' : ''
-                    }`}
-                  />
-                ) : stagePeer ? (
-                  /* Voice-First Clean Saho Stage */
-                  <div className="flex flex-col items-center justify-center gap-4 p-6 text-center select-none">
-                    <div className="relative">
-                      {isStagePeerSpeaking && (
-                        <>
-                          <span className="absolute -inset-4 rounded-full bg-[rgba(24,144,255,0.16)] animate-ping" />
-                          <span className="absolute -inset-2 rounded-full border-2 border-[#1890FF]/60" />
-                        </>
-                      )}
-                      <div
-                        className={`relative rounded-full p-1 transition-all duration-200 ${
-                          isStagePeerSpeaking
-                            ? 'ring-4 ring-[#1890FF]/40 scale-[1.03]'
-                            : 'ring-2 ring-[#E8E9EF] dark:ring-slate-700'
+            {/* ADAPTIVE BENTO STAGE + BOTTOM STRIP (Apple FaceTime Spring FLIP Layout) */}
+            <MotionConfig reducedMotion="user">
+              <LayoutGroup id="saho-meeting-bento">
+                <div ref={stageContainerRef} className="flex-1 min-h-0 flex flex-col gap-2.5">
+                  {/* MAIN BENTO GRID */}
+                  <motion.div
+                    layout
+                    transition={FACETIME_SPRING}
+                    className={`flex-1 min-h-0 grid gap-2.5 ${getBentoGridClass(
+                      mainStagePeers.length,
+                      isSplitScreenMode
+                    )}`}
+                  >
+                    {mainStagePeers.length > 0 ? (
+                      <AnimatePresence mode="popLayout" initial={false}>
+                        {mainStagePeers.map((peer, idx) => {
+                          const peerScreen = getScreenStreamForPeer(peer);
+                          const peerCam = getCameraStreamForPeer(peer);
+                          const peerUser = peer.account
+                            ? usersByAccountMap.get(peer.account.toLowerCase())
+                            : undefined;
+                          const isPeerSpeaking = speakingPeerIds.has(peer.peerId);
+                          const isSelfTile = peer.peerId === myPeerId;
+                          const isSingleHero = mainStagePeers.length === 1;
+                          const isPinnedTile = pinnedPeerId === peer.peerId;
+                          const showPinControl = participantsList.length > 1;
+
+                          return (
+                            <motion.div
+                              key={peer.peerId}
+                              layout
+                              layoutId={`bento-peer-${peer.peerId}`}
+                              initial={{ opacity: 0 }}
+                              animate={{ opacity: 1 }}
+                              exit={{ opacity: 0 }}
+                              transition={FACETIME_TILE_TRANSITION}
+                              style={{ borderRadius: 16 }}
+                              onDoubleClick={() => {
+                                if (!showPinControl) return;
+                                setPinnedPeerId((prev) => (prev === peer.peerId ? null : peer.peerId));
+                              }}
+                              className={`saho-bento-tile group relative min-w-0 min-h-0 overflow-hidden border flex items-center justify-center shadow-[0_2px_10px_rgba(29,32,42,0.04)] will-change-transform ${getBentoTileSpanClass(
+                                mainStagePeers.length,
+                                idx
+                              )} ${
+                                peer.isHandRaised
+                                  ? 'border-[#FFA940]/80 bg-[#FFFBE6]/40 dark:bg-[#221d14] ring-1 ring-[#FFA940]/30'
+                                  : isPeerSpeaking
+                                  ? 'border-[#1890FF]/70 bg-[#F8FAFB] dark:bg-[#1B1B1C] ring-1 ring-[#1890FF]/25'
+                                  : 'border-[#E8E9EF] dark:border-[#323438] bg-[#F8FAFB] dark:bg-[#1B1B1C]'
+                              }`}
+                            >
+                              {peerScreen ? (
+                                <StreamVideo
+                                  stream={peerScreen}
+                                  muted
+                                  className="w-full h-full object-contain bg-[#121212]"
+                                />
+                              ) : peerCam ? (
+                                <StreamVideo
+                                  stream={peerCam}
+                                  muted
+                                  className={`w-full h-full object-cover bg-[#121212] ${
+                                    isSelfTile ? '-scale-x-100' : ''
+                                  }`}
+                                />
+                              ) : (
+                                /* Clean Voice-First Adaptive Bento Card (layout="position" prevents avatar/text stretching during zoom morph) */
+                                <motion.div
+                                  layout="position"
+                                  transition={FACETIME_SPRING}
+                                  className="flex flex-col items-center justify-center gap-3 p-4 text-center select-none"
+                                >
+                                  <div className="relative">
+                                    {isPeerSpeaking && (
+                                      <>
+                                        <span className="absolute -inset-3.5 rounded-full bg-[rgba(24,144,255,0.16)] animate-ping" />
+                                        <span className="absolute -inset-1.5 rounded-full border-2 border-[#1890FF]/60" />
+                                      </>
+                                    )}
+                                    <div
+                                      className={`relative rounded-full p-1 transition-all duration-200 ${
+                                        isPeerSpeaking
+                                          ? 'ring-4 ring-[#1890FF]/40 scale-[1.03]'
+                                          : peer.isHandRaised
+                                          ? 'ring-3 ring-[#FFA940]/60'
+                                          : 'ring-2 ring-[#E8E9EF] dark:ring-slate-700'
+                                      }`}
+                                    >
+                                      <UserAvatar
+                                        user={peerUser}
+                                        account={peer.account}
+                                        size={isSingleHero ? 'xl' : mainStagePeers.length <= 3 ? 'lg' : 'md'}
+                                        shape="circle"
+                                      />
+                                    </div>
+                                    {peer.isHandRaised && (
+                                      <span
+                                        className="absolute -top-1 -right-1 w-6 h-6 rounded-full bg-[#FFA940] text-white flex items-center justify-center shadow-sm ring-2 ring-white dark:ring-[#1B1B1C]"
+                                        title="Đang giơ tay phát biểu"
+                                      >
+                                        <Hand className="w-3.5 h-3.5" />
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="space-y-0.5 max-w-full px-2">
+                                    <div
+                                      className={`${
+                                        isSingleHero ? 'text-[18px]' : 'text-[14.5px]'
+                                      } font-bold text-[#1D202A] dark:text-slate-100 truncate`}
+                                    >
+                                      {peer.name}
+                                    </div>
+                                    <div className="flex items-center justify-center gap-1.5 text-[11.5px] text-[#838899] dark:text-slate-400">
+                                      <span className="font-mono">@{peer.account}</span>
+                                      {peer.role && (
+                                        <SahoStatusTag variant="info" shape="tag" size="sm">
+                                          {peer.role}
+                                        </SahoStatusTag>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {isSingleHero && (
+                                    <div className="text-[12px] text-[#838899] dark:text-slate-400 bg-white/80 dark:bg-slate-800/80 border border-[#E8E9EF] dark:border-slate-700 px-3.5 py-1.5 rounded-full inline-flex items-center gap-2">
+                                      {peer.isMuted ? (
+                                        <>
+                                          <MicOff className="w-3.5 h-3.5 text-[#FF4D4F]" />
+                                          <span>Micro đang tắt</span>
+                                        </>
+                                      ) : isPeerSpeaking ? (
+                                        <>
+                                          <span className="w-2 h-2 rounded-full bg-[#1890FF] animate-pulse" />
+                                          <span className="text-[#1890FF] font-medium">Đang phát biểu...</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Mic className="w-3.5 h-3.5 text-[#0AB185]" />
+                                          <span>Chế độ họp thoại (Bấm Share màn hình bên dưới để trình chiếu)</span>
+                                        </>
+                                      )}
+                                    </div>
+                                  )}
+                                </motion.div>
+                              )}
+
+                              {/* Top-Left Name + Share/Hand Status Pill */}
+                              <motion.div
+                                layout="position"
+                                transition={FACETIME_SPRING}
+                                className="absolute top-3 left-3 flex items-center gap-1.5 flex-wrap max-w-[75%]"
+                              >
+                                <div className="px-2.5 py-1 rounded-[8px] bg-[#1D202A]/75 backdrop-blur-md text-white text-[12px] font-semibold flex items-center gap-1.5 shadow-xs min-w-0">
+                                  <span className="truncate">{peer.name}</span>
+                                  {isSelfTile && (
+                                    <span className="text-[10px] text-white/70 font-normal shrink-0">(Bạn)</span>
+                                  )}
+                                  {peerScreen && (
+                                    <span className="px-1.5 py-0.5 rounded bg-[#1890FF] text-[10px] font-bold shrink-0">
+                                      Đang share
+                                    </span>
+                                  )}
+                                </div>
+
+                                {peer.isHandRaised && (
+                                  <motion.span
+                                    initial={{ opacity: 0, scale: 0.7 }}
+                                    animate={{ opacity: 1, scale: 1 }}
+                                    exit={{ opacity: 0, scale: 0.7 }}
+                                    transition={FACETIME_SPRING}
+                                    className="h-7 px-2 rounded-[8px] bg-[#FFA940] text-white text-[11px] font-semibold inline-flex items-center gap-1 shadow-xs"
+                                  >
+                                    <Hand className="w-3 h-3" />
+                                    <span>Giơ tay</span>
+                                  </motion.span>
+                                )}
+                              </motion.div>
+
+                              {/* Top-Right Controls: Pin/Unpin + Fullscreen + Mic Status */}
+                              <motion.div
+                                layout="position"
+                                transition={FACETIME_SPRING}
+                                className="absolute top-3 right-3 flex items-center gap-1.5"
+                              >
+                                {showPinControl && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPinnedPeerId((prev) => (prev === peer.peerId ? null : peer.peerId))
+                                    }
+                                    className={`h-8 px-2.5 rounded-[8px] backdrop-blur-md text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition ${
+                                      isPinnedTile
+                                        ? 'bg-[#1890FF] hover:bg-[#40A9FF]'
+                                        : isSplitScreenMode
+                                        ? 'bg-[#1D202A]/75 hover:bg-[#1890FF]'
+                                        : 'bg-[#1D202A]/65 hover:bg-[#1890FF] opacity-0 group-hover:opacity-100 focus:opacity-100'
+                                    }`}
+                                    title={isPinnedTile ? 'Bỏ ghim' : 'Ghim phóng to khung này'}
+                                  >
+                                    {isPinnedTile ? (
+                                      <>
+                                        <PinOff className="w-3.5 h-3.5" />
+                                        <span>Bỏ ghim</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Pin className="w-3.5 h-3.5" />
+                                        <span>{isSplitScreenMode ? 'Phóng to' : 'Ghim'}</span>
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+
+                                {isSelfTile && peerScreen && (
+                                  <button
+                                    type="button"
+                                    onClick={() => switchScreenShare()}
+                                    className="h-8 px-2.5 rounded-[8px] bg-[#1D202A]/75 hover:bg-[#1890FF] backdrop-blur-md text-white text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer"
+                                    title="Đổi sang màn hình / cửa sổ / tab khác mà không ngắt chia sẻ"
+                                  >
+                                    <RefreshCw className="w-3.5 h-3.5" />
+                                    <span>Đổi nguồn</span>
+                                  </button>
+                                )}
+
+                                {peerScreen && (
+                                  <button
+                                    type="button"
+                                    onClick={handleToggleFullscreen}
+                                    className="w-8 h-8 rounded-[8px] bg-[#1D202A]/70 hover:bg-[#1D202A]/90 backdrop-blur-md text-white flex items-center justify-center transition cursor-pointer"
+                                    title={isStageFullscreen ? 'Thu nhỏ' : 'Phóng to toàn màn hình'}
+                                  >
+                                    {isStageFullscreen ? (
+                                      <Minimize2 className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <Maximize2 className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                )}
+
+                                <div
+                                  className={`w-8 h-8 rounded-[8px] backdrop-blur-md flex items-center justify-center text-white ${
+                                    peer.isMuted
+                                      ? 'bg-[#FF4D4F]/85'
+                                      : isPeerSpeaking
+                                      ? 'bg-[#1890FF]/90'
+                                      : 'bg-[#1D202A]/65'
+                                  }`}
+                                  title={peer.isMuted ? 'Đang tắt mic' : 'Mic đang bật'}
+                                >
+                                  {peer.isMuted ? (
+                                    <MicOff className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Mic className="w-3.5 h-3.5" />
+                                  )}
+                                </div>
+                              </motion.div>
+                            </motion.div>
+                          );
+                        })}
+                      </AnimatePresence>
+                    ) : (
+                      <div className="rounded-[16px] border border-[#E8E9EF] dark:border-[#323438] bg-[#F8FAFB] dark:bg-[#1B1B1C] flex items-center justify-center text-sm text-[#838899]">
+                        Đang chuẩn bị phòng họp...
+                      </div>
+                    )}
+                  </motion.div>
+
+                  {/* BOTTOM COMPACT BENTO STRIP (2nd person in 2-person call, others during screen share, 3rd+ screen sharers, Raised Hand auto-first!) */}
+                  <AnimatePresence initial={false}>
+                    {bottomStripPeers.length > 0 && (
+                      <motion.div
+                        key="bento-bottom-strip"
+                        layout
+                        initial={{ opacity: 0, y: 14 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: 14 }}
+                        transition={FACETIME_SPRING}
+                        className={`shrink-0 flex items-center gap-2.5 py-0.5 px-0.5 ${
+                          bottomStripPeers.length > 4
+                            ? 'overflow-x-auto no-scrollbar'
+                            : 'overflow-visible'
                         }`}
                       >
-                        <UserAvatar
-                          user={stageUserObj}
-                          account={stagePeer.account}
-                          size="xl"
-                          shape="circle"
-                        />
-                      </div>
-                    </div>
+                        <AnimatePresence mode="popLayout" initial={false}>
+                          {bottomStripPeers.map((bp) => {
+                            const bpScreen = getScreenStreamForPeer(bp);
+                            const bpCam = getCameraStreamForPeer(bp);
+                            const bpUser = bp.account
+                              ? usersByAccountMap.get(bp.account.toLowerCase())
+                              : undefined;
+                            const isBpSelf = bp.peerId === myPeerId;
+                            const isBpSpeaking = speakingPeerIds.has(bp.peerId);
 
-                    <div className="space-y-1">
-                      <div className="text-[18px] font-bold text-[#1D202A] dark:text-slate-100">
-                        {stagePeer.name}
-                      </div>
-                      <div className="flex items-center justify-center gap-2 text-[12px] text-[#838899] dark:text-slate-400">
-                        <span className="font-mono">@{stagePeer.account}</span>
-                        {stagePeer.role && (
-                          <SahoStatusTag variant="info" shape="tag" size="sm">
-                            {stagePeer.role}
-                          </SahoStatusTag>
-                        )}
-                      </div>
-                    </div>
+                            return (
+                              <motion.div
+                                key={bp.peerId}
+                                layout
+                                layoutId={`bento-peer-${bp.peerId}`}
+                                initial={{ opacity: 0 }}
+                                animate={{ opacity: 1 }}
+                                exit={{ opacity: 0 }}
+                                whileHover={{ y: -3, scale: 1.02 }}
+                                whileTap={{ scale: 0.97 }}
+                                transition={FACETIME_TILE_TRANSITION}
+                                style={{ borderRadius: 12 }}
+                                onClick={() => setPinnedPeerId(bp.peerId)}
+                                title={
+                                  bpScreen
+                                    ? `${bp.name} đang chia sẻ màn hình — bấm để ghim phóng to`
+                                    : bp.isHandRaised
+                                    ? `${bp.name} đang giơ tay phát biểu — bấm để ghim`
+                                    : `${bp.name} — bấm để ghim phóng to`
+                                }
+                                className={`saho-bento-strip-card group relative shrink-0 w-[164px] sm:w-[184px] h-[96px] sm:h-[106px] overflow-hidden border cursor-pointer flex items-center justify-center shadow-[0_2px_8px_rgba(29,32,42,0.05)] will-change-transform ${
+                                  bp.isHandRaised
+                                    ? 'border-[#FFA940] bg-[#FFFBE6]/90 dark:bg-[#261e12] ring-1 ring-[#FFA940]/40'
+                                    : bpScreen
+                                    ? 'border-[#1890FF]/65 bg-[#121212] ring-1 ring-[#1890FF]/25'
+                                    : isBpSpeaking
+                                    ? 'border-[#1890FF] bg-white dark:bg-[#202124] ring-1 ring-[#1890FF]/35'
+                                    : 'border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#202124] hover:border-[#1890FF]/60'
+                                }`}
+                              >
+                                {bpScreen ? (
+                                  <StreamVideo
+                                    stream={bpScreen}
+                                    muted
+                                    className="w-full h-full object-contain bg-[#121212]"
+                                  />
+                                ) : bpCam ? (
+                                  <StreamVideo
+                                    stream={bpCam}
+                                    muted
+                                    className={`w-full h-full object-cover bg-[#121212] ${
+                                      isBpSelf ? '-scale-x-100' : ''
+                                    }`}
+                                  />
+                                ) : (
+                                  <motion.div
+                                    layout="position"
+                                    transition={FACETIME_SPRING}
+                                    className="flex flex-col items-center justify-center gap-1 px-2 pb-4 select-none"
+                                  >
+                                    <div className="relative">
+                                      {isBpSpeaking && (
+                                        <span className="absolute -inset-1 rounded-full border-2 border-[#1890FF] animate-pulse" />
+                                      )}
+                                      <UserAvatar
+                                        user={bpUser}
+                                        account={bp.account}
+                                        size="sm"
+                                        shape="circle"
+                                      />
+                                    </div>
+                                  </motion.div>
+                                )}
 
-                    <div className="text-[12px] text-[#838899] dark:text-slate-400 bg-white/80 dark:bg-slate-800/80 border border-[#E8E9EF] dark:border-slate-700 px-3.5 py-1.5 rounded-full inline-flex items-center gap-2">
-                      {stagePeer.isMuted ? (
-                        <>
-                          <MicOff className="w-3.5 h-3.5 text-[#FF4D4F]" />
-                          <span>Micro đang tắt</span>
-                        </>
-                      ) : isStagePeerSpeaking ? (
-                        <>
-                          <span className="w-2 h-2 rounded-full bg-[#1890FF] animate-pulse" />
-                          <span className="text-[#1890FF] font-medium">Đang phát biểu...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Mic className="w-3.5 h-3.5 text-[#0AB185]" />
-                          <span>Chế độ họp thoại (Bấm Share màn hình bên dưới để trình chiếu)</span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="text-sm text-[#838899]">Đang chuẩn bị phòng họp...</div>
-                )}
+                                {/* Top-Left Raised Hand or Screen Share indicator */}
+                                <motion.div
+                                  layout="position"
+                                  transition={FACETIME_SPRING}
+                                  className="absolute top-1.5 left-1.5 flex items-center gap-1"
+                                >
+                                  {bp.isHandRaised && (
+                                    <span
+                                      className="h-5 px-1.5 rounded-[5px] bg-[#FFA940] text-white text-[10px] font-bold inline-flex items-center gap-0.5 shadow-xs"
+                                      title="Đang giơ tay phát biểu"
+                                    >
+                                      <Hand className="w-2.5 h-2.5" />
+                                      <span>Giơ tay</span>
+                                    </span>
+                                  )}
+                                  {bpScreen && (
+                                    <span
+                                      className="h-5 px-1.5 rounded-[5px] bg-[#1890FF] text-white text-[10px] font-bold inline-flex items-center gap-0.5 shadow-xs"
+                                      title="Đang chia sẻ màn hình — bấm để xem lớn"
+                                    >
+                                      <MonitorUp className="w-2.5 h-2.5" />
+                                      <span>Share</span>
+                                    </span>
+                                  )}
+                                </motion.div>
 
-                {/* Top-Left Speaker Name Pill (exact match to "Den Mark" pill in screenshot) */}
-                {stagePeer && (
-                  <div className="absolute top-3.5 left-3.5 flex items-center gap-2">
-                    <div className="px-3 py-1.5 rounded-[8px] bg-[#1D202A]/75 backdrop-blur-md text-white text-[12.5px] font-semibold flex items-center gap-2 shadow-xs">
-                      <span>{stagePeer.name}</span>
-                      {stagePeer.peerId === myPeerId && (
-                        <span className="text-[10.5px] text-white/70 font-normal">(Bạn)</span>
-                      )}
-                      {stageScreenStream && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#1890FF] text-[10px] font-bold">
-                          Đang share màn hình
-                        </span>
-                      )}
-                    </div>
-                    {pinnedPeerId && (
-                      <button
-                        type="button"
-                        onClick={() => setPinnedPeerId(null)}
-                        className="h-8 px-2.5 rounded-[8px] bg-[#1D202A]/70 hover:bg-[#1D202A]/90 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition"
-                        title="Bỏ ghim người đang xem"
-                      >
-                        <PinOff className="w-3.5 h-3.5" />
-                        <span>Bỏ ghim</span>
-                      </button>
+                                {/* Top-Right Hover Pin hint + Mic Status */}
+                                <motion.div
+                                  layout="position"
+                                  transition={FACETIME_SPRING}
+                                  className="absolute top-1.5 right-1.5 flex items-center gap-1"
+                                >
+                                  <span className="w-5 h-5 rounded-[5px] bg-[#1890FF] text-white items-center justify-center hidden group-hover:inline-flex shadow-xs">
+                                    <Pin className="w-2.5 h-2.5" />
+                                  </span>
+                                  <span
+                                    className={`w-5 h-5 rounded-[5px] flex items-center justify-center text-white ${
+                                      bp.isMuted
+                                        ? 'bg-[#FF4D4F]/85'
+                                        : isBpSpeaking
+                                        ? 'bg-[#1890FF]'
+                                        : 'bg-[#1D202A]/60'
+                                    }`}
+                                  >
+                                    {bp.isMuted ? (
+                                      <MicOff className="w-2.5 h-2.5" />
+                                    ) : (
+                                      <Mic className="w-2.5 h-2.5" />
+                                    )}
+                                  </span>
+                                </motion.div>
+
+                                {/* Bottom Name Pill */}
+                                <motion.div
+                                  layout="position"
+                                  transition={FACETIME_SPRING}
+                                  className="absolute inset-x-1.5 bottom-1.5 flex items-center justify-between gap-1 px-2 py-0.5 rounded-[6px] bg-[#1D202A]/70 backdrop-blur-sm text-white text-[10.5px] font-medium"
+                                >
+                                  <span className="truncate">
+                                    {bp.name}
+                                    {isBpSelf ? ' (Bạn)' : ''}
+                                  </span>
+                                </motion.div>
+                              </motion.div>
+                            );
+                          })}
+                        </AnimatePresence>
+                      </motion.div>
                     )}
-                  </div>
-                )}
-
-                {/* Top-Right Mic Status & Fullscreen Pill (matches screenshot top-right mic icon) */}
-                {stagePeer && (
-                  <div className="absolute top-3.5 right-3.5 flex items-center gap-2">
-                    {stageScreenStream && (
-                      <button
-                        type="button"
-                        onClick={handleToggleFullscreen}
-                        className="w-9 h-9 rounded-[10px] bg-[#1D202A]/70 hover:bg-[#1D202A]/90 backdrop-blur-md text-white flex items-center justify-center transition cursor-pointer"
-                        title={isStageFullscreen ? 'Thu nhỏ' : 'Phóng to toàn màn hình'}
-                      >
-                        {isStageFullscreen ? (
-                          <Minimize2 className="w-4 h-4" />
-                        ) : (
-                          <Maximize2 className="w-4 h-4" />
-                        )}
-                      </button>
-                    )}
-                    <div
-                      className={`w-9 h-9 rounded-[10px] backdrop-blur-md flex items-center justify-center text-white ${
-                        stagePeer.isMuted
-                          ? 'bg-[#FF4D4F]/85'
-                          : isStagePeerSpeaking
-                          ? 'bg-[#1890FF]/90'
-                          : 'bg-[#1D202A]/65'
-                      }`}
-                      title={stagePeer.isMuted ? 'Đang tắt mic' : 'Mic đang bật'}
-                    >
-                      {stagePeer.isMuted ? (
-                        <MicOff className="w-4 h-4" />
-                      ) : (
-                        <Mic className="w-4 h-4" />
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* RAISE HAND COMPACT SIDE CARDS (smooth enter/exit beside Main Stage ONLY when someone raises hand) */}
-              {raisedHandPeers.length > 0 && (
-                <div className="w-[104px] sm:w-[114px] shrink-0 flex flex-col gap-2 overflow-y-auto no-scrollbar tab-content-animate">
-                  {raisedHandPeers.map((rp) => {
-                    const rpUser = rp.account
-                      ? usersByAccountMap.get(rp.account.toLowerCase())
-                      : undefined;
-                    const isSelfCard = rp.peerId === myPeerId;
-                    const isRpSpeaking = speakingPeerIds.has(rp.peerId);
-                    const isRpPinned = pinnedPeerId === rp.peerId;
-
-                    return (
-                      <div
-                        key={rp.peerId}
-                        onClick={() =>
-                          setPinnedPeerId((prev) => (prev === rp.peerId ? null : rp.peerId))
-                        }
-                        title={`${rp.name} đang giơ tay phát biểu (bấm để ghim)`}
-                        className={`relative rounded-[12px] px-2 py-2.5 border transition-all duration-200 cursor-pointer flex flex-col items-center text-center gap-1.5 shadow-[0_2px_8px_rgba(255,169,64,0.12)] tab-content-animate ${
-                          isRpPinned
-                            ? 'border-[#1890FF] bg-[rgba(255,169,64,0.14)] dark:bg-[#2a2114]'
-                            : 'border-[#FFA940]/70 bg-[#FFFBE6]/90 dark:bg-[#261e12] hover:border-[#FFA940]'
-                        }`}
-                      >
-                        {/* Avatar with compact Hand badge */}
-                        <div className="relative">
-                          {isRpSpeaking && (
-                            <span className="absolute -inset-1 rounded-full border-2 border-[#1890FF] animate-pulse" />
-                          )}
-                          <UserAvatar
-                            user={rpUser}
-                            account={rp.account}
-                            size="sm"
-                            shape="circle"
-                          />
-                          <span
-                            className="absolute -top-1 -right-1.5 w-5 h-5 rounded-full bg-[#FFA940] text-white flex items-center justify-center shadow-xs ring-2 ring-[#FFFBE6] dark:ring-[#261e12]"
-                            title="Đang giơ tay phát biểu"
-                          >
-                            <Hand className="w-2.5 h-2.5" />
-                          </span>
-                        </div>
-
-                        {/* Single-line compact name */}
-                        <div className="w-full min-w-0">
-                          <div className="text-[11px] font-semibold text-[#1D202A] dark:text-slate-100 truncate">
-                            {rp.name}
-                            {isSelfCard ? ' (Bạn)' : ''}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  </AnimatePresence>
                 </div>
-              )}
-            </div>
+              </LayoutGroup>
+            </MotionConfig>
 
             {/* BOTTOM CONTROL DOCK (exact centered circular button dock from reference image!) */}
             <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[14px] px-4 py-2.5 flex items-center justify-center gap-2 sm:gap-3 flex-wrap shrink-0 shadow-[0_1px_2px_rgba(29,32,42,0.03)]">
@@ -1490,41 +1954,99 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                 <PhoneOff className="w-5 h-5" />
               </button>
 
-              {/* 5. Share Screen toggle */}
-              <button
-                type="button"
-                onClick={toggleScreenShare}
-                title={isScreenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
-                className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+              {/* 5. Share Screen split-pill (Left chevron = share this tab / switch source, Right button = start/stop share) */}
+              <div
+                className={`inline-flex items-center h-10 rounded-full border p-0.5 transition ${
                   isScreenSharing
-                    ? 'bg-[#1890FF] border-[#1890FF] text-white shadow-xs'
-                    : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF] hover:text-[#1890FF]'
+                    ? 'bg-[rgba(24,144,255,0.14)] dark:bg-sky-950/60 border-[#1890FF]/40'
+                    : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700'
                 }`}
               >
-                {isScreenSharing ? (
-                  <MonitorOff className="w-4 h-4" />
-                ) : (
-                  <MonitorUp className="w-4 h-4" />
-                )}
-              </button>
+                <ActionMenu
+                  items={screenShareMenuItems}
+                  align="left"
+                  preferredPlacement="top"
+                  menuWidth={286}
+                  title={isScreenSharing ? 'Đổi nguồn chia sẻ màn hình' : 'Tùy chọn chia sẻ màn hình'}
+                  ariaLabel="Tùy chọn nguồn chia sẻ màn hình"
+                  buttonClassName={`w-7 h-9 !rounded-l-full !rounded-r-none ${
+                    isScreenSharing
+                      ? 'text-[#1890FF] hover:bg-[rgba(24,144,255,0.14)]'
+                      : 'text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-100 hover:bg-black/5 dark:hover:bg-white/5'
+                  }`}
+                  activeButtonClassName={`w-7 h-9 !rounded-l-full !rounded-r-none ${
+                    isScreenSharing
+                      ? 'bg-[rgba(24,144,255,0.2)] text-[#1890FF]'
+                      : 'bg-black/5 dark:bg-white/10 text-[#1890FF]'
+                  }`}
+                  triggerIcon={(open) => (
+                    <ChevronUp
+                      className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                        open ? 'rotate-180' : ''
+                      }`}
+                    />
+                  )}
+                  header={
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#838899]">
+                      {isScreenSharing ? 'Đang chia sẻ màn hình' : 'Nguồn chia sẻ màn hình'}
+                    </span>
+                  }
+                />
+                <button
+                  type="button"
+                  onClick={() => toggleScreenShare()}
+                  title={isScreenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
+                  className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
+                    isScreenSharing
+                      ? 'bg-[#1890FF] hover:bg-[#40A9FF] text-white shadow-xs'
+                      : 'bg-white dark:bg-slate-700/90 text-[#1D202A] dark:text-slate-100 hover:text-[#1890FF] shadow-xs'
+                  }`}
+                >
+                  {isScreenSharing ? (
+                    <MonitorOff className="w-4 h-4" />
+                  ) : (
+                    <MonitorUp className="w-4 h-4" />
+                  )}
+                </button>
+              </div>
 
-              {/* 6. Local Recording toggle */}
-              <button
-                type="button"
-                onClick={isRecording ? stopLocalRecording : startLocalRecording}
-                title={isRecording ? 'Dừng quay màn hình & tải về' : 'Quay màn hình + âm thanh phòng họp (Miễn phí)'}
-                className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
-                  isRecording
-                    ? 'bg-[rgba(255,77,79,0.14)] border-[#FF4D4F] text-[#FF4D4F]'
-                    : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#FF4D4F] hover:text-[#FF4D4F]'
-                }`}
-              >
-                {isRecording ? (
+              {/* 6. Local Recording toggle / source selector menu */}
+              {isRecording ? (
+                <button
+                  type="button"
+                  onClick={stopLocalRecording}
+                  title={`Đang quay (${recordingLabel || 'Màn hình'}) — bấm để dừng & tải về`}
+                  className="w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 bg-[rgba(255,77,79,0.14)] border-[#FF4D4F] text-[#FF4D4F]"
+                >
                   <Square className="w-3.5 h-3.5 fill-current" />
-                ) : (
-                  <CircleDot className="w-4 h-4" />
-                )}
-              </button>
+                </button>
+              ) : (
+                <ActionMenu
+                  items={recordMenuItems}
+                  align="left"
+                  preferredPlacement="top"
+                  menuWidth={298}
+                  title="Quay màn hình + âm thanh phòng họp (Miễn phí)"
+                  ariaLabel="Chọn nguồn quay màn hình"
+                  buttonClassName="w-10 h-10 !rounded-full border bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#FF4D4F] hover:text-[#FF4D4F]"
+                  activeButtonClassName="w-10 h-10 !rounded-full border bg-[rgba(255,77,79,0.10)] border-[#FF4D4F]/60 text-[#FF4D4F]"
+                  triggerIcon={<CircleDot className="w-4 h-4" />}
+                  header={
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#838899]">
+                        Chọn nguồn quay video
+                      </span>
+                      <span className="text-[10px] font-medium text-[#0AB185]">Miễn phí</span>
+                    </div>
+                  }
+                  footer={
+                    <div className="text-[10.5px] text-[#838899] leading-snug">
+                      Tự động thu đủ tiếng nói cả phòng & âm thanh tab đang share, lưu file{' '}
+                      <span className="font-mono">.webm</span> về máy.
+                    </div>
+                  }
+                />
+              )}
 
               {/* 7. Raise Hand toggle */}
               <button
@@ -2095,24 +2617,24 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                               </div>
                             </div>
                           )}
-                          {sum.decisions.length > 0 && (
+                          {(sum.decisions?.length ?? 0) > 0 && (
                             <div className="space-y-1">
                               <div className="font-semibold text-[#0AB185] text-[11px]">
                                 Đã chốt:
                               </div>
                               <ul className="list-disc pl-4 space-y-0.5 text-[#1D202A] dark:text-slate-300">
-                                {sum.decisions.map((d, i) => (
+                                {(sum.decisions || []).map((d, i) => (
                                   <li key={i}>{d}</li>
                                 ))}
                               </ul>
                             </div>
                           )}
-                          {sum.actionItems.length > 0 && (
+                          {(sum.actionItems?.length ?? 0) > 0 && (
                             <div className="space-y-1.5">
                               <div className="font-semibold text-[#1890FF] text-[11px]">
                                 Action Items:
                               </div>
-                              {sum.actionItems.map((act, i) => (
+                              {(sum.actionItems || []).map((act, i) => (
                                 <div
                                   key={i}
                                   className="flex items-start justify-between gap-2 p-1.5 rounded-[6px] bg-[#F8FAFB] dark:bg-slate-800"
@@ -2219,6 +2741,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
 
   const selectedDateKey = getDateKey(selectedDate);
   const selectedDaySummaries = summariesByDateKey.get(selectedDateKey) || [];
+  const selectedDaySchedules = schedules
+    .filter((sc) => doesScheduleOccurOnDate(sc, selectedDate))
+    .sort((a, b) => a.startTime.localeCompare(b.startTime));
   const isSelectedSunday = selectedDate.getDay() === 0;
 
   const renderSectionDivider = (label: string) => (
@@ -2663,6 +3188,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                 const isSelected = isSameCalendarDay(cell.date, selectedDate);
                 const isSunday = cell.date.getDay() === 0;
                 const hasSummary = (summariesByDateKey.get(key)?.length || 0) > 0;
+                const hasBookedSchedule = schedules.some((sc) =>
+                  doesScheduleOccurOnDate(sc, cell.date)
+                );
 
                 return (
                   <button
@@ -2687,9 +3215,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                     }`}
                   >
                     <span className="leading-none tabular-nums">{cell.date.getDate()}</span>
-                    {(hasSummary || (isSunday && cell.inCurrentMonth)) && (
+                    {(hasSummary || hasBookedSchedule || (isSunday && cell.inCurrentMonth)) && (
                       <span className="flex items-center gap-0.5 mt-1">
-                        {isSunday && cell.inCurrentMonth && (
+                        {((isSunday && cell.inCurrentMonth) || hasBookedSchedule) && (
                           <span
                             className={`w-1 h-1 rounded-full ${
                               isSelected ? 'bg-white' : 'bg-[#0AB185]'
@@ -2717,14 +3245,29 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             className="pt-3 border-t border-[#E8E9EF] dark:border-slate-800 space-y-2.5 tab-content-animate"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[12.5px] font-bold text-[#1D202A] dark:text-slate-100">
-                {formatVietnameseFullDate(selectedDate)}
-              </span>
-              {isSameCalendarDay(selectedDate, todayDate) && (
-                <SahoStatusTag variant="info" shape="tag" size="sm">
-                  Hôm nay
-                </SahoStatusTag>
-              )}
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[12.5px] font-bold text-[#1D202A] dark:text-slate-100 truncate">
+                  {formatVietnameseFullDate(selectedDate)}
+                </span>
+                {isSameCalendarDay(selectedDate, todayDate) && (
+                  <SahoStatusTag variant="info" shape="tag" size="sm">
+                    Hôm nay
+                  </SahoStatusTag>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingSchedule(null);
+                  setIsBookModalOpen(true);
+                }}
+                className="h-7 px-2.5 rounded-[7px] bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[11.5px] font-semibold inline-flex items-center gap-1 shrink-0 shadow-[0_2px_6px_rgba(24,144,255,0.25)] transition cursor-pointer active:scale-95"
+                title={`Đặt lịch họp cho ${formatVietnameseFullDate(selectedDate)}`}
+              >
+                <CalendarPlus className="w-3.5 h-3.5" />
+                <span>Book meeting</span>
+              </button>
             </div>
 
             {isSelectedSunday && (
@@ -2738,6 +3281,140 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                   </div>
                 </div>
                 <span className="w-2 h-2 rounded-full bg-[#0AB185] shrink-0" />
+              </div>
+            )}
+
+            {/* Booked Meetings for Selected Date */}
+            {selectedDaySchedules.length > 0 && (
+              <div className="space-y-2">
+                {selectedDaySchedules.map((sc) => {
+                  const targetRoom = rooms.find((r) => r.id === sc.roomId);
+                  const canManageSchedule = Boolean(
+                    isUserAdminOrPM(currentUser) ||
+                      currentUser?.role === 'Leader' ||
+                      (currentUser?.account &&
+                        sc.createdByAccount &&
+                        sc.createdByAccount.toLowerCase() === currentUser.account.toLowerCase())
+                  );
+                  const recurrenceLabel =
+                    sc.recurrence === 'weekly'
+                      ? 'Hàng tuần'
+                      : sc.recurrence === 'monthly'
+                      ? 'Hàng tháng'
+                      : null;
+
+                  return (
+                    <div
+                      key={sc.id}
+                      className="group p-2.5 rounded-[10px] bg-[rgba(10,177,133,0.08)] dark:bg-emerald-950/30 border border-[#0AB185]/25 space-y-1.5 transition hover:border-[#0AB185]/55"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[12px] font-semibold text-[#088E6A] dark:text-emerald-300 leading-snug">
+                              {sc.topic}
+                            </span>
+                            {recurrenceLabel && (
+                              <SahoStatusTag variant="success" shape="tag" size="sm">
+                                {recurrenceLabel}
+                              </SahoStatusTag>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 flex-wrap text-[11px] text-[#838899] mt-0.5">
+                            <span className="inline-flex items-center gap-1 font-mono font-medium text-[#088E6A] dark:text-emerald-300">
+                              <Clock className="w-3 h-3" />
+                              <span>
+                                {sc.startTime} – {sc.endTime}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => joinRoom(sc.roomId, targetRoom)}
+                              className="inline-flex items-center gap-1 text-[#1890FF] hover:underline font-medium truncate max-w-[170px] cursor-pointer"
+                              title={`Vào phòng "${targetRoom?.title || sc.roomTitle}"`}
+                            >
+                              <MapPin className="w-3 h-3 shrink-0" />
+                              <span className="truncate">{targetRoom?.title || sc.roomTitle}</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {canManageSchedule && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingSchedule(sc);
+                                  setIsBookModalOpen(true);
+                                }}
+                                title="Sửa lịch họp"
+                                className="w-6 h-6 rounded text-[#838899] hover:text-[#1890FF] hover:bg-white/70 dark:hover:bg-slate-800 flex items-center justify-center transition cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  confirmDialog({
+                                    title: 'Xóa lịch họp',
+                                    message: `Bạn có chắc muốn xóa lịch họp "${sc.topic}" không?`,
+                                    confirmText: 'Xóa lịch',
+                                    type: 'danger',
+                                    onConfirm: () => deleteSchedule(sc.id),
+                                  })
+                                }
+                                title="Xóa lịch họp"
+                                className="w-6 h-6 rounded text-[#838899] hover:text-[#FF4D4F] hover:bg-white/70 dark:hover:bg-slate-800 flex items-center justify-center transition cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </>
+                          )}
+                          <span className="w-2 h-2 rounded-full bg-[#0AB185] ml-0.5" />
+                        </div>
+                      </div>
+
+                      {sc.description && (
+                        <p className="text-[11px] text-[#838899] dark:text-slate-300 line-clamp-2 leading-relaxed">
+                          {sc.description}
+                        </p>
+                      )}
+
+                      {sc.invitedAccounts.length > 0 && (
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <div className="flex items-center -space-x-1.5">
+                            {sc.invitedAccounts.slice(0, 5).map((acc) => {
+                              const uObj = usersByAccountMap.get(acc.toLowerCase());
+                              return (
+                                <span
+                                  key={acc}
+                                  title={uObj?.name ? `${uObj.name} (@${acc})` : `@${acc}`}
+                                  className="ring-2 ring-white dark:ring-slate-900 rounded-full"
+                                >
+                                  <UserAvatar
+                                    user={uObj}
+                                    account={acc}
+                                    size="xs"
+                                    shape="circle"
+                                  />
+                                </span>
+                              );
+                            })}
+                            {sc.invitedAccounts.length > 5 && (
+                              <span className="w-6 h-6 rounded-full bg-[#F3F4F7] dark:bg-slate-800 ring-2 ring-white dark:ring-slate-900 text-[10px] font-bold text-[#838899] flex items-center justify-center">
+                                +{sc.invitedAccounts.length - 5}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[10.5px] text-[#838899]">
+                            {sc.invitedAccounts.length} thành viên
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -2852,7 +3529,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                   </div>
                 ))}
               </div>
-            ) : !isSelectedSunday ? (
+            ) : !isSelectedSunday && selectedDaySchedules.length === 0 ? (
               <div className="py-5 text-center rounded-[10px] bg-[#F8FAFB] dark:bg-slate-800/40 border border-dashed border-[#E8E9EF] dark:border-slate-700/70">
                 <p className="text-[12px] text-[#838899]">
                   Chưa có lịch họp nào trong ngày này
@@ -2861,10 +3538,10 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             ) : null}
 
             {/* Legend */}
-            <div className="pt-1 flex items-center gap-4 text-[10.5px] text-[#838899]">
+            <div className="pt-1 flex items-center flex-wrap gap-x-4 gap-y-1 text-[10.5px] text-[#838899]">
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185]" />
-                <span>Họp tuần CN</span>
+                <span>Có lịch họp</span>
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#1890FF]" />
@@ -3271,6 +3948,34 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
           </div>
         </form>
       </Modal>
+
+      <BookMeetingModal
+        isOpen={isBookModalOpen}
+        onClose={() => {
+          setIsBookModalOpen(false);
+          setEditingSchedule(null);
+        }}
+        initialDateStr={selectedDateKey}
+        editingSchedule={editingSchedule}
+        rooms={rooms}
+        users={users}
+        roles={roles}
+        currentUser={currentUser}
+        onCreateRoom={createRoom}
+        onSave={async (input, editingId) => {
+          if (editingId) {
+            return await updateSchedule(editingId, input);
+          }
+          const created = await createSchedule(input);
+          if (created && created.date && /^\d{4}-\d{2}-\d{2}$/.test(created.date)) {
+            const [y, m, d] = created.date.split('-').map(Number);
+            const target = new Date(y, m - 1, d);
+            setSelectedDate(target);
+            setCalendarMonth(new Date(y, m - 1, 1));
+          }
+          return Boolean(created);
+        }}
+      />
 
       {summaryDetailModal}
     </div>

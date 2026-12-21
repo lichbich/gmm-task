@@ -1601,7 +1601,24 @@ input[type="password"]::-ms-clear {
   will-change: transform;
 }
 
+/* Bento tiles use Framer Motion FLIP transforms — only transition non-transform visual props here */
+.saho-bento-tile {
+  transition:
+    border-color 220ms ease,
+    box-shadow 240ms ease,
+    background-color 220ms ease;
+}
+
+.saho-bento-strip-card {
+  transition:
+    border-color 200ms ease,
+    box-shadow 220ms ease,
+    background-color 200ms ease;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .saho-bento-tile,
+  .saho-bento-strip-card,
   .saho-top1-fire-wrapper,
   .saho-fire-heat-glow,
   .saho-flame-wave-back,
@@ -1610,5 +1627,6 @@ input[type="password"]::-ms-clear {
   .saho-fire-ember,
   .saho-flame-icon-dance {
     animation: none !important;
+    transition: none !important;
   }
 }

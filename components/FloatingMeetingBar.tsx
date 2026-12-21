@@ -162,7 +162,7 @@ export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
 
           <button
             type="button"
-            onClick={toggleScreenShare}
+            onClick={() => toggleScreenShare()}
             title={isScreenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
             className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
               isScreenSharing

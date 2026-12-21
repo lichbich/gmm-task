@@ -35,6 +35,8 @@ import {
   MeetingChatMessage,
   MeetingPublishedTrack,
   MeetingSummaryRecord,
+  MeetingScheduleRecord,
+  MeetingRecurrence,
 } from '../types/meeting';
 
 // Completely isolated RTDB root node outside `/gmm-task` so meeting signaling & chat
@@ -44,6 +46,18 @@ const MEETINGS_ROOT_NODE = IS_TEST_DB ? 'saho-meetings-test' : 'saho-meetings';
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const STALE_PARTICIPANT_MS = 90_000;
 const SOLO_AUTO_CLOSE_MS = 2 * 60 * 1000; // 2 minutes alone -> auto-close room
+
+export type LocalRecordingMode = 'peer-screen' | 'current-tab' | 'picker';
+
+export interface StartLocalRecordingOptions {
+  mode?: LocalRecordingMode;
+  targetPeerId?: string;
+  targetLabel?: string;
+}
+
+export interface ScreenShareOptions {
+  preferCurrentTab?: boolean;
+}
 
 export interface RemoteMediaBundle {
   peerId: string;
@@ -61,9 +75,22 @@ interface CreateRoomInput {
   relatedTaskId?: string;
 }
 
+export interface CreateMeetingScheduleInput {
+  topic: string;
+  date: string; // YYYY-MM-DD
+  startTime: string; // HH:mm
+  endTime: string; // HH:mm
+  recurrence: MeetingRecurrence;
+  roomId: string;
+  roomTitle: string;
+  description?: string;
+  invitedAccounts: string[];
+}
+
 interface MeetingContextValue {
   rooms: MeetingRoomRecord[];
   summaries: MeetingSummaryRecord[];
+  schedules: MeetingScheduleRecord[];
   totalActiveParticipants: number;
   activeRoomsCount: number;
 
@@ -123,6 +150,7 @@ interface MeetingContextValue {
   // Recording & AI Note audio capture
   isRecording: boolean;
   recordingDurationSec: number;
+  recordingLabel: string | null;
   isAiAudioCapturing: boolean;
   hasCapturedAiAudio: boolean;
   isGeneratingSummary: boolean;
@@ -142,12 +170,13 @@ interface MeetingContextValue {
   leaveRoom: () => Promise<void>;
   toggleMute: () => Promise<void>;
   toggleSpeakerMute: () => void;
-  toggleScreenShare: () => Promise<void>;
+  toggleScreenShare: (options?: ScreenShareOptions) => Promise<void>;
+  switchScreenShare: (options?: ScreenShareOptions) => Promise<void>;
   toggleCamera: () => Promise<void>;
   toggleHandRaise: () => void;
   sendChatMessage: (text: string) => Promise<void>;
   updateSharedNotes: (notes: string) => void;
-  startLocalRecording: () => Promise<void>;
+  startLocalRecording: (options?: StartLocalRecordingOptions) => Promise<void>;
   stopLocalRecording: () => void;
   toggleAiAudioCapture: () => Promise<'started' | 'stopped-with-audio' | 'stopped-empty'>;
   downloadAiRecording: () => void;
@@ -157,6 +186,12 @@ interface MeetingContextValue {
     options?: { roomId?: string; roomTitle?: string; roleCode?: string }
   ) => Promise<MeetingSummaryRecord | null>;
   deleteSummary: (summaryId: string) => Promise<void>;
+  createSchedule: (input: CreateMeetingScheduleInput) => Promise<MeetingScheduleRecord | null>;
+  updateSchedule: (
+    scheduleId: string,
+    updates: Partial<CreateMeetingScheduleInput>
+  ) => Promise<boolean>;
+  deleteSchedule: (scheduleId: string) => Promise<void>;
 }
 
 const MeetingContext = createContext<MeetingContextValue | undefined>(undefined);
@@ -384,6 +419,8 @@ function getRnnoiseWasmBinary(): Promise<ArrayBuffer> {
 }
 
 let cachedQuackAudio: HTMLAudioElement | null = null;
+let cachedQuackBuffer: AudioBuffer | null = null;
+let quackBufferLoadingPromise: Promise<AudioBuffer | null> | null = null;
 let lastQuackPlayedAt = 0;
 let lastJoinSoundAt = 0;
 let lastLeaveSoundAt = 0;
@@ -505,25 +542,113 @@ function playMeetingLeaveSound() {
 }
 
 /**
- * Plays a single crisp, real duck quack ("Quạc!") from `/sounds/quack.mp3`
- * with a short cooldown so overlapping/duplicate quacks never happen.
+ * Pre-fetches, decodes, and trims leading silence from `/sounds/quack.mp3` into RAM
+ * so clicking Raise Hand triggers an INSTANT (<5ms latency) "Quạc!" with zero MP3 startup delay.
+ */
+function preloadQuackBuffer(): Promise<AudioBuffer | null> {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  if (cachedQuackBuffer) return Promise.resolve(cachedQuackBuffer);
+  if (quackBufferLoadingPromise) return quackBufferLoadingPromise;
+
+  quackBufferLoadingPromise = (async () => {
+    try {
+      const ctx = getUiSoundContext();
+      if (!ctx) return null;
+      const res = await fetch('/sounds/quack.mp3');
+      if (!res.ok) return null;
+      const rawBuf = await res.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
+
+      // Trim leading silence from MP3 frame padding / recording lead-in so quack starts at 0ms
+      const threshold = 0.015;
+      let startSample = decoded.length;
+      for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+        const data = decoded.getChannelData(ch);
+        for (let i = 0; i < data.length; i++) {
+          if (Math.abs(data[i]) >= threshold) {
+            if (i < startSample) startSample = i;
+            break;
+          }
+        }
+      }
+
+      if (startSample >= decoded.length) {
+        cachedQuackBuffer = decoded;
+        return decoded;
+      }
+
+      // Keep 2ms pre-roll for crisp natural transient attack
+      const preRoll = Math.floor(decoded.sampleRate * 0.002);
+      const trimStart = Math.max(0, startSample - preRoll);
+      const trimmedLen = Math.max(1, decoded.length - trimStart);
+      const trimmed = ctx.createBuffer(
+        decoded.numberOfChannels,
+        trimmedLen,
+        decoded.sampleRate
+      );
+      for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+        trimmed.getChannelData(ch).set(decoded.getChannelData(ch).subarray(trimStart));
+      }
+      cachedQuackBuffer = trimmed;
+      return trimmed;
+    } catch {
+      quackBufferLoadingPromise = null;
+      return null;
+    }
+  })();
+
+  return quackBufferLoadingPromise;
+}
+
+/**
+ * Plays a single crisp, INSTANT (<5ms) duck quack ("Quạc!") directly from the pre-trimmed Web Audio buffer.
  */
 function playHandRaiseChime() {
   if (typeof window === 'undefined') return;
   const nowMs = Date.now();
-  if (nowMs - lastQuackPlayedAt < 350) return;
+  if (nowMs - lastQuackPlayedAt < 300) return;
   lastQuackPlayedAt = nowMs;
 
-  try {
-    if (!cachedQuackAudio) {
-      cachedQuackAudio = new Audio('/sounds/quack.mp3');
-      cachedQuackAudio.preload = 'auto';
+  const ctx = getUiSoundContext();
+  if (ctx && cachedQuackBuffer) {
+    try {
+      const src = ctx.createBufferSource();
+      const gain = ctx.createGain();
+      src.buffer = cachedQuackBuffer;
+      gain.gain.value = 0.78;
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      src.start(0);
+      return;
+    } catch {}
+  }
+
+  // Trigger preload for next time & play immediately once decoded (or HTMLAudio fallback)
+  preloadQuackBuffer().then((buf) => {
+    const liveCtx = getUiSoundContext();
+    if (liveCtx && buf) {
+      try {
+        const src = liveCtx.createBufferSource();
+        const gain = liveCtx.createGain();
+        src.buffer = buf;
+        gain.gain.value = 0.78;
+        src.connect(gain);
+        gain.connect(liveCtx.destination);
+        src.start(0);
+        return;
+      } catch {}
     }
-    cachedQuackAudio.pause();
-    cachedQuackAudio.currentTime = 0;
-    cachedQuackAudio.volume = 0.72;
-    cachedQuackAudio.play().catch(() => {});
-  } catch {}
+    try {
+      if (!cachedQuackAudio) {
+        cachedQuackAudio = new Audio('/sounds/quack.mp3');
+        cachedQuackAudio.preload = 'auto';
+      }
+      cachedQuackAudio.pause();
+      cachedQuackAudio.currentTime = 0;
+      cachedQuackAudio.volume = 0.72;
+      cachedQuackAudio.play().catch(() => {});
+    } catch {}
+  });
 }
 
 function sanitizeSdpExtmaps(sdp: string, idToUriMap: Map<number, string>): string {
@@ -556,6 +681,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const [dbRoomsMap, setDbRoomsMap] = useState<Record<string, MeetingRoomRecord>>({});
   const [summaries, setSummaries] = useState<MeetingSummaryRecord[]>([]);
+  const [schedules, setSchedules] = useState<MeetingScheduleRecord[]>([]);
 
   // Active call state
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
@@ -603,8 +729,11 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [micVolume, setMicVolumeState] = useState<number>(() => {
     if (typeof window === 'undefined') return 1;
     try {
-      const saved = Number(localStorage.getItem(LOCAL_STORAGE_MIC_VOLUME));
-      if (!Number.isNaN(saved) && saved >= 0 && saved <= 2) return saved;
+      const raw = localStorage.getItem(LOCAL_STORAGE_MIC_VOLUME);
+      if (raw !== null && raw.trim() !== '') {
+        const saved = Number(raw);
+        if (!Number.isNaN(saved) && saved > 0 && saved <= 2) return saved;
+      }
     } catch {}
     return 1;
   });
@@ -648,6 +777,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Recording & AI Note state
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [recordingDurationSec, setRecordingDurationSec] = useState<number>(0);
+  const [recordingLabel, setRecordingLabel] = useState<string | null>(null);
   const [isAiAudioCapturing, setIsAiAudioCapturing] = useState<boolean>(false);
   const [hasCapturedAiAudio, setHasCapturedAiAudio] = useState<boolean>(false);
   const [isGeneratingSummary, setIsGeneratingSummary] = useState<boolean>(false);
@@ -717,6 +847,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const micGateIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const micGateLastOpenAtRef = useRef<number>(0);
   const micVolumeRef = useRef<number>(micVolume);
+  const lastNonZeroMicVolumeRef = useRef<number>(micVolume > 0 ? micVolume : 1);
   const micSensitivityRef = useRef<number>(micSensitivity);
   const isAiNoiseSuppressionRef = useRef<boolean>(isAiNoiseSuppression);
   const isMutedRef = useRef<boolean>(isMuted);
@@ -748,6 +879,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const screenRecordChunksRef = useRef<Blob[]>([]);
   const screenRecordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const fallbackRecordStreamRef = useRef<MediaStream | null>(null);
+  const recordingTargetRef = useRef<{
+    mode: LocalRecordingMode;
+    targetPeerId?: string;
+    label: string;
+  } | null>(null);
+  const recordedVideoTrackCleanupRef = useRef<(() => void) | null>(null);
 
   const aiAudioRecorderRef = useRef<MediaRecorder | null>(null);
   const aiAudioChunksRef = useRef<Blob[]>([]);
@@ -786,6 +923,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (!currentUser || !canUseMeetings) {
       setDbRoomsMap({});
       setSummaries([]);
+      setSchedules([]);
       return;
     }
 
@@ -851,14 +989,71 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setSummaries([]);
         return;
       }
-      const list = Object.values(snap.val() || {}) as MeetingSummaryRecord[];
+      const rawMap = snap.val() as Record<string, Partial<MeetingSummaryRecord>>;
+      const toArray = <T,>(val: unknown): T[] => {
+        if (Array.isArray(val)) return val.filter(Boolean) as T[];
+        if (val && typeof val === 'object') return Object.values(val).filter(Boolean) as T[];
+        return [];
+      };
+      const list: MeetingSummaryRecord[] = Object.entries(rawMap || {})
+        .filter(([, item]) => Boolean(item && typeof item === 'object'))
+        .map(([key, item]) => ({
+          ...(item as MeetingSummaryRecord),
+          id: item.id || key,
+          summary: typeof item.summary === 'string' ? item.summary : '',
+          dialogueHighlights: toArray(item.dialogueHighlights),
+          decisions: toArray(item.decisions),
+          actionItems: toArray(item.actionItems),
+        }));
       list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       setSummaries(list);
+    });
+
+    const schedulesRef = ref(database, `${MEETINGS_ROOT_NODE}/schedules`);
+    const unsubSchedules = onValue(schedulesRef, (snap) => {
+      if (!snap.exists()) {
+        setSchedules([]);
+        return;
+      }
+      const rawMap = snap.val() as Record<string, Partial<MeetingScheduleRecord>>;
+      const list: MeetingScheduleRecord[] = Object.entries(rawMap || {})
+        .filter(([, item]) => Boolean(item && typeof item === 'object' && item.topic && item.date))
+        .map(([key, item]) => ({
+          ...(item as MeetingScheduleRecord),
+          id: item.id || key,
+          topic: String(item.topic || '').trim(),
+          date: String(item.date || ''),
+          startTime: String(item.startTime || '09:00'),
+          endTime: String(item.endTime || '10:00'),
+          recurrence:
+            item.recurrence === 'weekly' || item.recurrence === 'monthly'
+              ? item.recurrence
+              : 'one-time',
+          roomId: String(item.roomId || ''),
+          roomTitle: String(item.roomTitle || ''),
+          description: typeof item.description === 'string' ? item.description : '',
+          invitedAccounts: Array.isArray(item.invitedAccounts)
+            ? item.invitedAccounts.filter((a): a is string => typeof a === 'string' && Boolean(a))
+            : item.invitedAccounts && typeof item.invitedAccounts === 'object'
+            ? (Object.values(item.invitedAccounts).filter(
+                (a): a is string => typeof a === 'string' && Boolean(a)
+              ) as string[])
+            : [],
+          createdByAccount: String(item.createdByAccount || ''),
+          createdByName: String(item.createdByName || ''),
+          createdAt: Number(item.createdAt || 0),
+        }));
+      list.sort((a, b) => {
+        if (a.date !== b.date) return a.date.localeCompare(b.date);
+        return a.startTime.localeCompare(b.startTime);
+      });
+      setSchedules(list);
     });
 
     return () => {
       unsubRooms();
       unsubSummaries();
+      unsubSchedules();
     };
   }, [currentUser, canUseMeetings]);
 
@@ -1074,11 +1269,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const setMicVolume = useCallback((vol: number) => {
     const clamped = Math.max(0, Math.min(2, Number(vol) || 0));
+    if (clamped > 0) {
+      lastNonZeroMicVolumeRef.current = clamped;
+      try {
+        localStorage.setItem(LOCAL_STORAGE_MIC_VOLUME, String(clamped));
+      } catch {}
+    }
     micVolumeRef.current = clamped;
     setMicVolumeState(clamped);
-    try {
-      localStorage.setItem(LOCAL_STORAGE_MIC_VOLUME, String(clamped));
-    } catch {}
     if (micVolumeGainRef.current && audioContextRef.current) {
       try {
         micVolumeGainRef.current.gain.setTargetAtTime(
@@ -2664,6 +2862,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       clearInterval(screenRecordTimerRef.current);
       screenRecordTimerRef.current = null;
     }
+    if (recordedVideoTrackCleanupRef.current) {
+      try {
+        recordedVideoTrackCleanupRef.current();
+      } catch {}
+      recordedVideoTrackCleanupRef.current = null;
+    }
     const rec = screenRecorderRef.current;
     if (rec && rec.state !== 'inactive') {
       try {
@@ -2675,9 +2879,11 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       fallbackRecordStreamRef.current.getTracks().forEach((t) => t.stop());
       fallbackRecordStreamRef.current = null;
     }
+    recordingTargetRef.current = null;
     detachAuxiliaryAudioFromMixer('fallback-record-audio');
     setIsRecording(false);
     setRecordingDurationSec(0);
+    setRecordingLabel(null);
     const rId = activeRoomIdRef.current;
     const pId = myPeerIdRef.current;
     if (rId && pId) {
@@ -2685,7 +2891,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         isRecording: false,
       }).catch(() => {});
     }
-  }, []);
+  }, [detachAuxiliaryAudioFromMixer]);
 
   const stopAiAudioCapture = useCallback((): Promise<boolean> => {
     if (aiAudioRotateTimerRef.current) {
@@ -3199,6 +3405,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setCallStartedAt(Date.now());
         setConnectionState('connected');
         isJoiningRef.current = false;
+        preloadQuackBuffer();
         if (!isSpeakerMuted) {
           playMeetingJoinSound();
         }
@@ -3292,9 +3499,19 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const pId = myPeerIdRef.current;
     if (!rId || !pId) return;
 
+    // Ensure mic volume is never stuck at 0% when user turns their mic ON
+    const ensureNonZeroMicVolume = () => {
+      if (micVolumeRef.current <= 0) {
+        const restored =
+          lastNonZeroMicVolumeRef.current > 0 ? lastNonZeroMicVolumeRef.current : 1;
+        setMicVolume(restored);
+      }
+    };
+
     // If joined listen-only, try requesting mic now
     if (!localAudioStreamRef.current) {
       try {
+        ensureNonZeroMicVolume();
         const rawStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
@@ -3325,6 +3542,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     const nextMuted = !isMuted;
+    if (!nextMuted) {
+      ensureNonZeroMicVolume();
+    }
     if (rawMicStreamRef.current) {
       rawMicStreamRef.current.getAudioTracks().forEach((t) => {
         t.enabled = !nextMuted || isTestingMicRef.current;
@@ -3340,58 +3560,75 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`), {
       isMuted: nextMuted,
     }).catch(() => {});
-  }, [isMuted, publishLocalTracks, registerAudioStreamForMixerAndMeter]);
+  }, [isMuted, publishLocalTracks, registerAudioStreamForMixerAndMeter, setMicVolume]);
 
   const toggleSpeakerMute = useCallback(() => {
     setIsSpeakerMuted((prev) => !prev);
   }, []);
 
-  // Toggle Screen Share (15fps, detail hint, max 1.2 Mbps for crisp code/Figma + minimal GB usage)
-  const toggleScreenShare = useCallback(async () => {
-    const rId = activeRoomIdRef.current;
-    const pId = myPeerIdRef.current;
-    if (!rId || !pId) return;
+  const captureScreenDisplayStream = useCallback((options?: ScreenShareOptions) => {
+    const preferCurrentTab = Boolean(options?.preferCurrentTab);
+    return navigator.mediaDevices.getDisplayMedia({
+      video: {
+        frameRate: { ideal: 15, max: 20 },
+        width: { ideal: 1920, max: 1920 },
+        height: { ideal: 1080, max: 1080 },
+      },
+      // Disable voice-only DSP on shared tab/app audio so music, videos & UI sounds stay stereo
+      // and crystal-clear while `restrictOwnAudio: true` excludes Saho Task voices at OS level.
+      // When explicitly sharing THIS Saho Task tab (`preferCurrentTab`), disable tab audio so
+      // remote voices played in this tab are never echoed back.
+      audio: preferCurrentTab
+        ? false
+        : {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 2,
+            restrictOwnAudio: true,
+          },
+      systemAudio: 'include',
+      windowAudio: 'window',
+      selfBrowserSurface: 'include',
+      ...(preferCurrentTab ? { preferCurrentTab: true } : {}),
+    } as any);
+  }, []);
 
-    if (isScreenSharing) {
-      const stream = localScreenStreamRef.current;
-      const toClose = [...localScreenTrackNamesRef.current];
-      localScreenTrackNamesRef.current = [];
-      detachAuxiliaryAudioFromMixer('local-screen-audio');
-      await unpublishLocalTracks(toClose);
-      if (stream) {
-        stream.getTracks().forEach((t) => t.stop());
-      }
-      localScreenStreamRef.current = null;
-      setLocalScreenStream(null);
-      setIsScreenSharing(false);
-      update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`), {
-        isScreenSharing: false,
-      }).catch(() => {});
-      return;
-    }
+  const attachScreenEndedHandler = useCallback(
+    (displayStream: MediaStream, videoTrack: MediaStreamTrack) => {
+      videoTrack.onended = () => {
+        // Ignore ended events from an older stream after switchScreenShare swapped to a new one
+        if (localScreenStreamRef.current !== displayStream) return;
+        const toClose = [...localScreenTrackNamesRef.current];
+        localScreenTrackNamesRef.current = [];
+        detachAuxiliaryAudioFromMixer('local-screen-audio');
+        unpublishLocalTracks(toClose).catch(() => {});
+        displayStream.getTracks().forEach((t) => t.stop());
+        localScreenStreamRef.current = null;
+        setLocalScreenStream(null);
+        setIsScreenSharing(false);
+        if (activeRoomIdRef.current && myPeerIdRef.current) {
+          update(
+            ref(
+              database,
+              `${MEETINGS_ROOT_NODE}/rooms/${activeRoomIdRef.current}/participants/${myPeerIdRef.current}`
+            ),
+            { isScreenSharing: false }
+          ).catch(() => {});
+        }
+      };
+    },
+    [detachAuxiliaryAudioFromMixer, unpublishLocalTracks]
+  );
 
-    try {
-      const displayStream = await navigator.mediaDevices.getDisplayMedia({
-        video: {
-          frameRate: { ideal: 15, max: 20 },
-          width: { ideal: 1920, max: 1920 },
-          height: { ideal: 1080, max: 1080 },
-        },
-        // Disable voice-only DSP (echoCancellation/noiseSuppression/autoGainControl) on shared
-        // tab/app audio so music, videos & UI sounds stay stereo and crystal-clear instead of
-        // sounding muffled — while `restrictOwnAudio: true` excludes Saho Task voices at OS level.
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-          channelCount: 2,
-          restrictOwnAudio: true,
-        },
-        systemAudio: 'include',
-        windowAudio: 'window',
-        selfBrowserSurface: 'exclude',
-      } as any);
+  // Start fresh screen share and publish to SFU
+  const startNewScreenShare = useCallback(
+    async (options?: ScreenShareOptions) => {
+      const rId = activeRoomIdRef.current;
+      const pId = myPeerIdRef.current;
+      if (!rId || !pId) return;
 
+      const displayStream = await captureScreenDisplayStream(options);
       const videoTrack = displayStream.getVideoTracks()[0];
       if (!videoTrack) return;
       try {
@@ -3440,38 +3677,207 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         isScreenSharing: true,
       }).catch(() => {});
 
-      videoTrack.onended = () => {
-        // User clicked Chrome's native "Stop sharing" button
+      attachScreenEndedHandler(displayStream, videoTrack);
+    },
+    [
+      captureScreenDisplayStream,
+      attachAuxiliaryAudioToMixer,
+      publishLocalTracks,
+      attachScreenEndedHandler,
+    ]
+  );
+
+  // Toggle Screen Share (15fps, detail hint, max 1.2 Mbps for crisp code/Figma + minimal GB usage)
+  const toggleScreenShare = useCallback(
+    async (options?: ScreenShareOptions) => {
+      const rId = activeRoomIdRef.current;
+      const pId = myPeerIdRef.current;
+      if (!rId || !pId) return;
+
+      if (isScreenSharing) {
+        const stream = localScreenStreamRef.current;
         const toClose = [...localScreenTrackNamesRef.current];
         localScreenTrackNamesRef.current = [];
         detachAuxiliaryAudioFromMixer('local-screen-audio');
-        unpublishLocalTracks(toClose).catch(() => {});
-        displayStream.getTracks().forEach((t) => t.stop());
+        await unpublishLocalTracks(toClose);
+        if (stream) {
+          stream.getTracks().forEach((t) => {
+            t.onended = null;
+            t.stop();
+          });
+        }
         localScreenStreamRef.current = null;
         setLocalScreenStream(null);
         setIsScreenSharing(false);
-        if (activeRoomIdRef.current && myPeerIdRef.current) {
-          update(
-            ref(
-              database,
-              `${MEETINGS_ROOT_NODE}/rooms/${activeRoomIdRef.current}/participants/${myPeerIdRef.current}`
-            ),
-            { isScreenSharing: false }
-          ).catch(() => {});
-        }
-      };
-    } catch (err: any) {
-      if (err?.name !== 'NotAllowedError') {
-        console.warn('[Meeting] Screen share failed:', err);
+        update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`), {
+          isScreenSharing: false,
+        }).catch(() => {});
+        return;
       }
-    }
-  }, [
-    isScreenSharing,
-    publishLocalTracks,
-    unpublishLocalTracks,
-    attachAuxiliaryAudioToMixer,
-    detachAuxiliaryAudioFromMixer,
-  ]);
+
+      try {
+        await startNewScreenShare(options);
+      } catch (err: any) {
+        if (err?.name !== 'NotAllowedError') {
+          console.warn('[Meeting] Screen share failed:', err);
+        }
+      }
+    },
+    [
+      isScreenSharing,
+      startNewScreenShare,
+      unpublishLocalTracks,
+      detachAuxiliaryAudioFromMixer,
+    ]
+  );
+
+  // Seamlessly switch screen share source while already sharing (uses RTCRtpSender.replaceTrack
+  // with zero SFU renegotiation; if user cancels the picker, the current share continues untouched!)
+  const switchScreenShare = useCallback(
+    async (options?: ScreenShareOptions) => {
+      const rId = activeRoomIdRef.current;
+      const pId = myPeerIdRef.current;
+      if (!rId || !pId) return;
+
+      const oldStream = localScreenStreamRef.current;
+      if (!oldStream) {
+        try {
+          await startNewScreenShare(options);
+        } catch (err: any) {
+          if (err?.name !== 'NotAllowedError') {
+            console.warn('[Meeting] Screen share failed:', err);
+          }
+        }
+        return;
+      }
+
+      try {
+        // Prompt user FIRST before touching the existing stream so Cancel keeps current share alive!
+        const newStream = await captureScreenDisplayStream(options);
+        const newVideoTrack = newStream.getVideoTracks()[0];
+        if (!newVideoTrack) {
+          newStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        try {
+          (newVideoTrack as any).contentHint = 'detail';
+        } catch {}
+
+        const newSysAudioTrack = newStream.getAudioTracks()[0] || null;
+        const existingNames = [...localScreenTrackNamesRef.current];
+        const existingVideoName = existingNames.find((n) => n.startsWith('screen-video-'));
+        const existingAudioName = existingNames.find((n) => n.startsWith('screen-audio-'));
+        const videoTx = existingVideoName ? localTransceiversRef.current[existingVideoName] : undefined;
+        const canReplaceInPlace = Boolean(
+          videoTx?.sender && pubPcRef.current && pubPcRef.current.signalingState !== 'closed'
+        );
+
+        let replacedInPlace = false;
+        if (canReplaceInPlace && videoTx?.sender) {
+          try {
+            await videoTx.sender.replaceTrack(newVideoTrack);
+            replacedInPlace = true;
+
+            // Synchronize optional screen audio track cleanly
+            const audioTx = existingAudioName
+              ? localTransceiversRef.current[existingAudioName]
+              : undefined;
+            if (existingAudioName && audioTx?.sender && newSysAudioTrack) {
+              await audioTx.sender.replaceTrack(newSysAudioTrack);
+              attachAuxiliaryAudioToMixer('local-screen-audio', newSysAudioTrack);
+            } else if (existingAudioName && !newSysAudioTrack) {
+              detachAuxiliaryAudioFromMixer('local-screen-audio');
+              await unpublishLocalTracks([existingAudioName]);
+              localScreenTrackNamesRef.current = localScreenTrackNamesRef.current.filter(
+                (n) => n !== existingAudioName
+              );
+            } else if (!existingAudioName && newSysAudioTrack) {
+              const newAudioName = `screen-audio-${Date.now().toString(36)}`;
+              attachAuxiliaryAudioToMixer('local-screen-audio', newSysAudioTrack);
+              localScreenTrackNamesRef.current = [
+                ...localScreenTrackNamesRef.current,
+                newAudioName,
+              ];
+              await publishLocalTracks([
+                {
+                  track: newSysAudioTrack,
+                  trackName: newAudioName,
+                  kind: 'screen-audio',
+                  maxBitrate: 128_000,
+                },
+              ]);
+            }
+          } catch (replaceErr) {
+            console.warn('[Meeting] replaceTrack failed during screen switch, falling back:', replaceErr);
+            replacedInPlace = false;
+          }
+        }
+
+        // Fallback: republish fresh tracks if in-place replace wasn't possible
+        if (!replacedInPlace) {
+          localScreenTrackNamesRef.current = [];
+          detachAuxiliaryAudioFromMixer('local-screen-audio');
+          if (existingNames.length > 0) {
+            await unpublishLocalTracks(existingNames);
+          }
+
+          const tag = Date.now().toString(36);
+          const screenVideoName = `screen-video-${tag}`;
+          const screenAudioName = `screen-audio-${tag}`;
+          const createdTrackNames = [screenVideoName];
+          const publishItems: Array<{
+            track: MediaStreamTrack;
+            trackName: string;
+            kind: MeetingPublishedTrack['kind'];
+            maxBitrate?: number;
+          }> = [
+            {
+              track: newVideoTrack,
+              trackName: screenVideoName,
+              kind: 'screen-video',
+              maxBitrate: 1_200_000,
+            },
+          ];
+          if (newSysAudioTrack) {
+            createdTrackNames.push(screenAudioName);
+            attachAuxiliaryAudioToMixer('local-screen-audio', newSysAudioTrack);
+            publishItems.push({
+              track: newSysAudioTrack,
+              trackName: screenAudioName,
+              kind: 'screen-audio',
+              maxBitrate: 128_000,
+            });
+          }
+          localScreenTrackNamesRef.current = createdTrackNames;
+          await publishLocalTracks(publishItems);
+        }
+
+        // Update state & stop old stream cleanly without triggering old onended handler
+        localScreenStreamRef.current = newStream;
+        setLocalScreenStream(newStream);
+        setIsScreenSharing(true);
+        attachScreenEndedHandler(newStream, newVideoTrack);
+
+        oldStream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+      } catch (err: any) {
+        if (err?.name !== 'NotAllowedError') {
+          console.warn('[Meeting] Switch screen share failed:', err);
+        }
+      }
+    },
+    [
+      startNewScreenShare,
+      captureScreenDisplayStream,
+      attachAuxiliaryAudioToMixer,
+      detachAuxiliaryAudioFromMixer,
+      unpublishLocalTracks,
+      publishLocalTracks,
+      attachScreenEndedHandler,
+    ]
+  );
 
   // Optional Camera Toggle (off by default, capped at 480p / 450kbps to protect bandwidth)
   const toggleCamera = useCallback(async () => {
@@ -3763,116 +4169,230 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [currentUser]
   );
 
-  // Local Recording ($0): combines active screen video (or captures current tab) + mixed full-room audio
-  const startLocalRecording = useCallback(async () => {
-    if (isRecording) return;
-    const rId = activeRoomIdRef.current;
-    const pId = myPeerIdRef.current;
-    if (!rId || !pId) return;
+  // Local Recording ($0): supports 3 clean modes:
+  // 1. 'peer-screen': direct WebRTC screen stream (local or remote peer) + mixed room/tab audio (zero UI chrome, no picker!)
+  // 2. 'current-tab': preferCurrentTab + selfBrowserSurface:'include' for 1-click recording of this Saho Task meeting tab (zero audio echo!)
+  // 3. 'picker': full browser display picker with selfBrowserSurface:'include' + systemAudio:'include'
+  const startLocalRecording = useCallback(
+    async (options?: StartLocalRecordingOptions) => {
+      if (isRecording) return;
+      const rId = activeRoomIdRef.current;
+      const pId = myPeerIdRef.current;
+      if (!rId || !pId) return;
 
-    try {
-      const mixer = ensureAudioMixer();
-      let videoTrack: MediaStreamTrack | null = null;
+      try {
+        const mixer = ensureAudioMixer();
+        let videoTrack: MediaStreamTrack | null = null;
+        let resolvedMode: LocalRecordingMode = options?.mode || 'picker';
+        let resolvedTargetPeerId: string | undefined = options?.targetPeerId;
+        let resolvedLabel = options?.targetLabel || 'Màn hình / Cửa sổ';
 
-      // Prefer active screen share stream (local or remote) so user doesn't even get a second picker
-      if (localScreenStreamRef.current?.getVideoTracks()[0]) {
-        videoTrack = localScreenStreamRef.current.getVideoTracks()[0];
-        const localScreenAudio = localScreenStreamRef.current.getAudioTracks()[0];
-        if (localScreenAudio) {
-          attachAuxiliaryAudioToMixer('local-screen-audio', localScreenAudio);
+        const findLiveScreenTrackForPeer = (
+          peerIdToFind?: string
+        ): { track: MediaStreamTrack; peerId: string; isLocal: boolean } | null => {
+          if (peerIdToFind === pId) {
+            const localTrack = localScreenStreamRef.current
+              ?.getVideoTracks()
+              .find((t) => t.readyState === 'live');
+            if (localTrack) return { track: localTrack, peerId: pId, isLocal: true };
+            return null;
+          }
+          if (peerIdToFind) {
+            const remoteTrack = remoteMediaRef.current[peerIdToFind]?.screenStream
+              ?.getVideoTracks()
+              .find((t) => t.readyState === 'live');
+            if (remoteTrack) return { track: remoteTrack, peerId: peerIdToFind, isLocal: false };
+            return null;
+          }
+          // Auto-discover any live screen track (local first, then remote)
+          const localTrack = localScreenStreamRef.current
+            ?.getVideoTracks()
+            .find((t) => t.readyState === 'live');
+          if (localTrack) return { track: localTrack, peerId: pId, isLocal: true };
+
+          for (const [remotePid, bundle] of Object.entries(remoteMediaRef.current)) {
+            const remoteTrack = bundle.screenStream
+              ?.getVideoTracks()
+              .find((t) => t.readyState === 'live');
+            if (remoteTrack) return { track: remoteTrack, peerId: remotePid, isLocal: false };
+          }
+          return null;
+        };
+
+        if (!options?.mode || options.mode === 'peer-screen') {
+          const found = findLiveScreenTrackForPeer(options?.targetPeerId);
+          if (found) {
+            videoTrack = found.track;
+            resolvedMode = 'peer-screen';
+            resolvedTargetPeerId = found.peerId;
+            if (!options?.targetLabel) {
+              const peerName = activeParticipantsByPeerRef.current[found.peerId]?.name;
+              resolvedLabel = found.isLocal
+                ? 'Màn hình của bạn'
+                : peerName
+                ? `Màn hình của ${peerName}`
+                : 'Màn hình đang chia sẻ';
+            }
+            if (found.isLocal) {
+              const localScreenAudio = localScreenStreamRef.current
+                ?.getAudioTracks()
+                .find((t) => t.readyState === 'live');
+              if (localScreenAudio) {
+                attachAuxiliaryAudioToMixer('local-screen-audio', localScreenAudio);
+              }
+            }
+            // Use addEventListener (never overwrite videoTrack.onended which handles Stop Share!)
+            const onSharedTrackEnded = () => stopLocalRecording();
+            videoTrack.addEventListener('ended', onSharedTrackEnded, { once: true });
+            recordedVideoTrackCleanupRef.current = () => {
+              videoTrack?.removeEventListener('ended', onSharedTrackEnded);
+            };
+          } else if (options?.mode === 'peer-screen') {
+            console.warn('[Meeting] Requested shared screen is no longer active.');
+            return;
+          }
         }
-      } else {
-        const remoteWithScreen = Object.values(remoteMediaRef.current).find(
-          (b) => b.screenStream && b.screenStream.getVideoTracks()[0]
-        );
-        if (remoteWithScreen?.screenStream) {
-          videoTrack = remoteWithScreen.screenStream.getVideoTracks()[0];
+
+        if (!videoTrack && options?.mode === 'current-tab') {
+          resolvedMode = 'current-tab';
+          resolvedLabel = options?.targetLabel || 'Trang phòng họp này';
+          // Prefer current tab + include current tab in Chrome/Edge picker;
+          // audio: false avoids doubling remote voices since mixer.dest already captures full room audio!
+          const capStream = await navigator.mediaDevices.getDisplayMedia({
+            video: { frameRate: { ideal: 24, max: 30 } },
+            audio: false,
+            preferCurrentTab: true,
+            selfBrowserSurface: 'include',
+          } as any);
+          fallbackRecordStreamRef.current = capStream;
+          videoTrack = capStream.getVideoTracks()[0] || null;
+          if (videoTrack) {
+            const onCapEnded = () => stopLocalRecording();
+            videoTrack.addEventListener('ended', onCapEnded, { once: true });
+            recordedVideoTrackCleanupRef.current = () => {
+              videoTrack?.removeEventListener('ended', onCapEnded);
+            };
+          }
         }
-      }
 
-      if (!videoTrack) {
-        const capStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: { ideal: 15, max: 24 } },
-          audio: true,
-          systemAudio: 'include',
-        } as any);
-        fallbackRecordStreamRef.current = capStream;
-        videoTrack = capStream.getVideoTracks()[0] || null;
-        const capAudio = capStream.getAudioTracks()[0];
-        if (capAudio) {
-          attachAuxiliaryAudioToMixer('fallback-record-audio', capAudio);
+        if (!videoTrack) {
+          resolvedMode = 'picker';
+          resolvedLabel = options?.targetLabel || 'Màn hình / Cửa sổ';
+          const capStream = await navigator.mediaDevices.getDisplayMedia({
+            video: { frameRate: { ideal: 24, max: 30 } },
+            audio: true,
+            selfBrowserSurface: 'include',
+            systemAudio: 'include',
+          } as any);
+          fallbackRecordStreamRef.current = capStream;
+          videoTrack = capStream.getVideoTracks()[0] || null;
+          const capAudio = capStream.getAudioTracks()[0];
+          if (capAudio) {
+            attachAuxiliaryAudioToMixer('fallback-record-audio', capAudio);
+          }
+          if (videoTrack) {
+            const onCapEnded = () => stopLocalRecording();
+            videoTrack.addEventListener('ended', onCapEnded, { once: true });
+            recordedVideoTrackCleanupRef.current = () => {
+              videoTrack?.removeEventListener('ended', onCapEnded);
+            };
+          }
         }
-        if (videoTrack) {
-          videoTrack.onended = () => stopLocalRecording();
+
+        const tracks: MediaStreamTrack[] = [];
+        if (videoTrack) tracks.push(videoTrack);
+        if (mixer?.dest?.stream) {
+          mixer.dest.stream.getAudioTracks().forEach((at) => tracks.push(at));
         }
-      }
 
-      const tracks: MediaStreamTrack[] = [];
-      if (videoTrack) tracks.push(videoTrack);
-      if (mixer?.dest?.stream) {
-        mixer.dest.stream.getAudioTracks().forEach((at) => tracks.push(at));
-      }
-
-      if (tracks.length === 0) {
-        console.warn('[Meeting] No screen or audio track available for recording.');
-        return;
-      }
-
-      const combined = new MediaStream(tracks);
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
-        ? 'video/webm;codecs=vp9,opus'
-        : MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
-        ? 'video/webm;codecs=vp8,opus'
-        : 'video/webm';
-
-      screenRecordChunksRef.current = [];
-      const recorder = new MediaRecorder(combined, {
-        mimeType,
-        videoBitsPerSecond: 1_500_000,
-        audioBitsPerSecond: 128_000,
-      });
-
-      recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) {
-          screenRecordChunksRef.current.push(e.data);
+        if (tracks.length === 0) {
+          console.warn('[Meeting] No screen or audio track available for recording.');
+          return;
         }
-      };
 
-      recorder.onstop = () => {
-        const chunks = screenRecordChunksRef.current;
-        if (chunks.length > 0) {
-          const blob = new Blob(chunks, { type: mimeType });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          const safeTitle = slugifyRoomId(activeRoom?.title || rId) || 'meeting';
-          const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
-          a.href = url;
-          a.download = `saho-${safeTitle}-${stamp}.webm`;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 5000);
-        }
+        const combined = new MediaStream(tracks);
+        const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
+          ? 'video/webm;codecs=vp9,opus'
+          : MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
+          ? 'video/webm;codecs=vp8,opus'
+          : 'video/webm';
+
         screenRecordChunksRef.current = [];
-      };
+        const recorder = new MediaRecorder(combined, {
+          mimeType,
+          videoBitsPerSecond: 2_000_000,
+          audioBitsPerSecond: 128_000,
+        });
 
-      recorder.start(1000);
-      screenRecorderRef.current = recorder;
-      setIsRecording(true);
-      setRecordingDurationSec(0);
-      screenRecordTimerRef.current = setInterval(() => {
-        setRecordingDurationSec((sec) => sec + 1);
-      }, 1000);
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) {
+            screenRecordChunksRef.current.push(e.data);
+          }
+        };
 
-      update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`), {
-        isRecording: true,
-      }).catch(() => {});
-    } catch (err: any) {
-      if (err?.name !== 'NotAllowedError') {
-        console.warn('[Meeting] Failed to start recording:', err);
+        recorder.onstop = () => {
+          const chunks = screenRecordChunksRef.current;
+          if (chunks.length > 0) {
+            const blob = new Blob(chunks, { type: mimeType });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            const safeTitle = slugifyRoomId(activeRoom?.title || rId) || 'meeting';
+            const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+            a.href = url;
+            a.download = `saho-${safeTitle}-${stamp}.webm`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
+          }
+          screenRecordChunksRef.current = [];
+        };
+
+        recorder.start(1000);
+        screenRecorderRef.current = recorder;
+        recordingTargetRef.current = {
+          mode: resolvedMode,
+          targetPeerId: resolvedTargetPeerId,
+          label: resolvedLabel,
+        };
+        setIsRecording(true);
+        setRecordingDurationSec(0);
+        setRecordingLabel(resolvedLabel);
+        screenRecordTimerRef.current = setInterval(() => {
+          setRecordingDurationSec((sec) => sec + 1);
+        }, 1000);
+
+        update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`), {
+          isRecording: true,
+        }).catch(() => {});
+      } catch (err: any) {
+        if (err?.name !== 'NotAllowedError') {
+          console.warn('[Meeting] Failed to start recording:', err);
+        }
       }
+    },
+    [isRecording, ensureAudioMixer, stopLocalRecording, activeRoom?.title, attachAuxiliaryAudioToMixer]
+  );
+
+  // Auto-stop direct shared-screen recording cleanly if the target peer stops sharing their screen
+  useEffect(() => {
+    if (!isRecording) return;
+    const target = recordingTargetRef.current;
+    if (!target || target.mode !== 'peer-screen' || !target.targetPeerId) return;
+
+    const isSelfTarget = target.targetPeerId === myPeerId;
+    const stillHasLiveScreen = isSelfTarget
+      ? Boolean(localScreenStream?.getVideoTracks().some((t) => t.readyState === 'live'))
+      : Boolean(
+          remoteMediaMap[target.targetPeerId]?.screenStream
+            ?.getVideoTracks()
+            .some((t) => t.readyState === 'live')
+        );
+
+    if (!stillHasLiveScreen) {
+      stopLocalRecording();
     }
-  }, [isRecording, ensureAudioMixer, stopLocalRecording, activeRoom?.title, attachAuxiliaryAudioToMixer]);
+  }, [isRecording, myPeerId, localScreenStream, remoteMediaMap, stopLocalRecording]);
 
   // Start one clean standalone Opus segment (auto-rotates every 19 min so every segment is <= 3MB!)
   const startAiRecordSegment = useCallback(
@@ -4306,11 +4826,71 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     await remove(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`));
   }, []);
 
+  const createSchedule = useCallback(
+    async (input: CreateMeetingScheduleInput): Promise<MeetingScheduleRecord | null> => {
+      if (!currentUser || !canUseMeetings) return null;
+      const cleanTopic = input.topic.trim();
+      if (!cleanTopic || !input.date || !input.roomId) return null;
+
+      const scheduleId = `sched-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const record: MeetingScheduleRecord = {
+        id: scheduleId,
+        topic: cleanTopic,
+        date: input.date,
+        startTime: input.startTime || '09:00',
+        endTime: input.endTime || '10:00',
+        recurrence: input.recurrence || 'one-time',
+        roomId: input.roomId,
+        roomTitle: input.roomTitle || input.roomId,
+        description: (input.description || '').trim(),
+        invitedAccounts: Array.from(new Set((input.invitedAccounts || []).filter(Boolean))),
+        createdByAccount: currentUser.account,
+        createdByName: currentUser.name || currentUser.account,
+        createdAt: Date.now(),
+      };
+      await set(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`), record);
+      return record;
+    },
+    [currentUser, canUseMeetings]
+  );
+
+  const updateSchedule = useCallback(
+    async (
+      scheduleId: string,
+      updates: Partial<CreateMeetingScheduleInput>
+    ): Promise<boolean> => {
+      if (!currentUser || !canUseMeetings || !scheduleId) return false;
+      const payload: Record<string, any> = {
+        updatedAt: Date.now(),
+      };
+      if (updates.topic !== undefined) payload.topic = updates.topic.trim();
+      if (updates.date !== undefined) payload.date = updates.date;
+      if (updates.startTime !== undefined) payload.startTime = updates.startTime;
+      if (updates.endTime !== undefined) payload.endTime = updates.endTime;
+      if (updates.recurrence !== undefined) payload.recurrence = updates.recurrence;
+      if (updates.roomId !== undefined) payload.roomId = updates.roomId;
+      if (updates.roomTitle !== undefined) payload.roomTitle = updates.roomTitle;
+      if (updates.description !== undefined) payload.description = updates.description.trim();
+      if (updates.invitedAccounts !== undefined) {
+        payload.invitedAccounts = Array.from(new Set(updates.invitedAccounts.filter(Boolean)));
+      }
+      await update(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`), payload);
+      return true;
+    },
+    [currentUser, canUseMeetings]
+  );
+
+  const deleteSchedule = useCallback(async (scheduleId: string) => {
+    if (!scheduleId) return;
+    await remove(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`));
+  }, []);
+
   return (
     <MeetingContext.Provider
       value={{
         rooms,
         summaries,
+        schedules,
         totalActiveParticipants,
         activeRoomsCount,
         activeRoomId,
@@ -4360,6 +4940,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         muteRemoteParticipant,
         isRecording,
         recordingDurationSec,
+        recordingLabel,
         isAiAudioCapturing,
         hasCapturedAiAudio,
         isGeneratingSummary,
@@ -4374,6 +4955,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         toggleMute,
         toggleSpeakerMute,
         toggleScreenShare,
+        switchScreenShare,
         toggleCamera,
         toggleHandRaise,
         sendChatMessage,
@@ -4385,6 +4967,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         generateAiSummary,
         generateAiSummaryFromFile,
         deleteSummary,
+        createSchedule,
+        updateSchedule,
+        deleteSchedule,
       }}
     >
       {children}

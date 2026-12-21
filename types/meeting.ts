@@ -107,3 +107,51 @@ export interface MeetingRoomRecord {
   participants?: Record<string, MeetingParticipant>;
   messages?: Record<string, MeetingChatMessage>;
 }
+
+export type MeetingRecurrence = 'one-time' | 'weekly' | 'monthly';
+
+export interface MeetingScheduleRecord {
+  id: string;
+  topic: string;
+  date: string; // "YYYY-MM-DD" (start date / occurrence date)
+  startTime: string; // "HH:mm"
+  endTime: string; // "HH:mm"
+  recurrence: MeetingRecurrence;
+  roomId: string;
+  roomTitle: string;
+  description?: string;
+  invitedAccounts: string[];
+  createdByAccount: string;
+  createdByName: string;
+  createdAt: number;
+  updatedAt?: number;
+}
+
+export function doesScheduleOccurOnDate(
+  schedule: MeetingScheduleRecord,
+  targetDate: Date
+): boolean {
+  if (!schedule?.date || !/^\d{4}-\d{2}-\d{2}$/.test(schedule.date)) return false;
+  const [sy, sm, sd] = schedule.date.split('-').map(Number);
+  const startDate = new Date(sy, sm - 1, sd);
+
+  const ty = targetDate.getFullYear();
+  const tm = targetDate.getMonth();
+  const td = targetDate.getDate();
+  const targetStart = new Date(ty, tm, td);
+
+  if (targetStart.getTime() < startDate.getTime()) return false;
+
+  if (schedule.recurrence === 'one-time') {
+    return ty === sy && tm === sm - 1 && td === sd;
+  }
+  if (schedule.recurrence === 'weekly') {
+    return targetStart.getDay() === startDate.getDay();
+  }
+  if (schedule.recurrence === 'monthly') {
+    const daysInTargetMonth = new Date(ty, tm + 1, 0).getDate();
+    const expectedDay = Math.min(sd, daysInTargetMonth);
+    return td === expectedDay;
+  }
+  return false;
+}
