@@ -297,20 +297,14 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
       const subLabel =
         r.kind === 'all-hands'
           ? 'Toàn team'
-          : r.kind === 'urgent'
-          ? 'Phòng tạo riêng'
-          : r.kind === 'transfer'
-          ? 'Họp transfer'
+          : !r.isPermanent || r.kind === 'urgent' || r.kind === 'transfer'
+          ? 'Phòng họp'
           : r.roleCode
           ? `Team ${r.roleCode}`
-          : 'Phòng theo team';
+          : 'Phòng họp';
       const icon =
         r.kind === 'all-hands' ? (
           <Users className="w-3.5 h-3.5 text-[#1890FF]" />
-        ) : r.kind === 'urgent' ? (
-          <AlertTriangle className="w-3.5 h-3.5 text-[#FF4D4F]" />
-        ) : r.kind === 'transfer' ? (
-          <FileText className="w-3.5 h-3.5 text-[#D46B08]" />
         ) : (
           <Video className="w-3.5 h-3.5 text-[#1890FF]" />
         );

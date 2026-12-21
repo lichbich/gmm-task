@@ -331,13 +331,11 @@ export const MeetingNoteDetailModal: React.FC<MeetingNoteDetailModalProps> = ({
   const roomKindLabel =
     summary.roomKind === 'all-hands'
       ? 'Họp toàn team'
-      : summary.roomKind === 'urgent'
-      ? 'Phòng họp tạo riêng'
-      : summary.roomKind === 'transfer'
-      ? 'Họp Transfer'
+      : summary.roomKind === 'urgent' || summary.roomKind === 'transfer'
+      ? 'Phòng họp'
       : summary.roleCode
       ? `Team ${summary.roleCode}`
-      : 'Phòng theo team';
+      : 'Phòng họp';
 
   return (
     <Modal

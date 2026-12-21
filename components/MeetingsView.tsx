@@ -14,6 +14,7 @@ import {
 } from '../types/meeting';
 import { BookMeetingModal } from './BookMeetingModal';
 import { MeetingNoteDetailModal } from './MeetingNoteDetailModal';
+import { MeetingRoomDetailModal } from './MeetingRoomDetailModal';
 import { useSwipeDownToClose } from '../hooks/useSwipeDownToClose';
 import { isUserAdminOrPM, Specialization } from '../types/task';
 import { UserAvatar } from './common/UserAvatar';
@@ -605,7 +606,6 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         setIsCreateModalOpen(false);
         setNewRoomTitle('');
         setNewRoomDesc('');
-        await joinRoom(created.id, created);
       }
     } finally {
       setIsCreatingRoom(false);
@@ -887,10 +887,6 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         icon:
           r.kind === 'all-hands' ? (
             <Users className="w-3.5 h-3.5" />
-          ) : r.kind === 'urgent' ? (
-            <AlertTriangle className="w-3.5 h-3.5 text-[#FF4D4F]" />
-          ) : r.kind === 'transfer' ? (
-            <FileText className="w-3.5 h-3.5 text-[#D46B08]" />
           ) : (
             <Video className="w-3.5 h-3.5" />
           ),
@@ -2828,13 +2824,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         <div className="w-10 h-10 rounded-[10px] bg-[rgba(114,46,209,0.12)] dark:bg-purple-950/60 text-[#722ED1] dark:text-purple-300 flex items-center justify-center shrink-0">
           <Users className="w-4.5 h-4.5" />
         </div>
-      ) : room.kind === 'urgent' ? (
-        <div className="w-10 h-10 rounded-[10px] bg-[rgba(255,77,79,0.12)] dark:bg-red-950/50 text-[#FF4D4F] flex items-center justify-center shrink-0">
-          <AlertTriangle className="w-4.5 h-4.5" />
-        </div>
-      ) : room.kind === 'transfer' ? (
-        <div className="w-10 h-10 rounded-[10px] bg-[rgba(255,169,64,0.16)] dark:bg-amber-950/50 text-[#D46B08] dark:text-[#FFC069] flex items-center justify-center shrink-0">
-          <FileText className="w-4.5 h-4.5" />
+      ) : !room.isPermanent || room.kind === 'urgent' || room.kind === 'transfer' ? (
+        <div className="w-10 h-10 rounded-[10px] bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/60 text-[#1890FF] dark:text-sky-300 flex items-center justify-center shrink-0">
+          <Video className="w-4.5 h-4.5" />
         </div>
       ) : (
         <div
@@ -2951,13 +2943,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                 <span>
                   {room.kind === 'all-hands'
                     ? 'Toàn team'
-                    : room.kind === 'urgent'
-                      ? 'Khẩn cấp'
-                      : room.kind === 'transfer'
-                        ? 'Transfer'
-                        : room.roleCode
-                          ? `Team ${room.roleCode}`
-                          : 'Phòng họp'}
+                    : !room.isPermanent || room.kind === 'urgent' || room.kind === 'transfer'
+                      ? 'Phòng họp'
+                      : room.roleCode
+                        ? `Team ${room.roleCode}`
+                        : 'Phòng họp'}
                 </span>
               </span>
 
@@ -3129,7 +3119,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               Phòng Họp
             </h1>
             <p className="text-[12.5px] text-[#838899] dark:text-slate-400 mt-0.5">
-              Họp tuần theo từng team, họp khẩn cấp &amp; transfer tài liệu trực tiếp trên Saho Task.
+              Họp tuần theo từng team &amp; trao đổi trực tiếp trên Saho Task.
             </p>
           </div>
 
@@ -3163,7 +3153,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               Không tìm thấy phòng họp phù hợp
             </p>
             <p className="text-[12px] text-[#838899]">
-              Thử từ khóa khác hoặc tạo mới một phòng họp khẩn cấp / transfer.
+              Thử từ khóa khác hoặc tạo mới một phòng họp.
             </p>
           </div>
         ) : (
@@ -3176,10 +3166,10 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               </div>
             )}
 
-            {/* Section 2: Urgent & Transfer Custom Rooms (deletable) */}
+            {/* Section 2: Custom Rooms (deletable) */}
             {customRooms.length > 0 && (
               <div className="space-y-2.5">
-                {renderSectionDivider('Khẩn cấp & Transfer')}
+                {renderSectionDivider('Phòng họp')}
                 {customRooms.map((room) => renderRoomRow(room, false))}
               </div>
             )}
@@ -3669,15 +3659,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         </div>
       </aside>
 
-      {/* ROOM DETAIL INFO MODAL (Shared Saho <Modal />) */}
+      {/* ROOM DETAIL INFO MODAL (2-Column Layout matching Chi tiết lịch họp + Room Booking Timeline) */}
       {(() => {
         const liveDetailRoom = detailRoom
           ? rooms.find((r) => r.id === detailRoom.id) || detailRoom
           : null;
-        const detailParticipants = liveDetailRoom ? getValidParticipants(liveDetailRoom) : [];
-        const detailMs = liveDetailRoom?.relatedMilestoneId
-          ? milestonesByIdMap.get(liveDetailRoom.relatedMilestoneId)
-          : undefined;
         const detailCanEdit = Boolean(
           liveDetailRoom &&
           (isUserAdminOrPM(currentUser) ||
@@ -3690,208 +3676,33 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         const detailCanDelete = Boolean(liveDetailRoom && !liveDetailRoom.isPermanent && detailCanEdit);
 
         return (
-          <Modal
-            isOpen={Boolean(liveDetailRoom)}
+          <MeetingRoomDetailModal
+            room={liveDetailRoom}
             onClose={() => setDetailRoom(null)}
-            title={liveDetailRoom?.title || 'Thông tin phòng họp'}
-            description={
-              liveDetailRoom?.isPermanent
-                ? 'Phòng họp cố định của hệ thống'
-                : 'Phòng họp tạo riêng (khẩn cấp / transfer)'
+            schedules={schedules}
+            users={users}
+            initialDate={selectedDate}
+            canEdit={detailCanEdit}
+            canDelete={detailCanDelete}
+            copiedRoomId={copiedRoomId}
+            onEdit={(target) => handleOpenEditRoom(target)}
+            onDelete={(target) =>
+              confirmDialog({
+                title: 'Xóa phòng họp',
+                message: `Bạn có chắc muốn xóa phòng "${target.title}" không?`,
+                confirmText: 'Xóa phòng',
+                type: 'danger',
+                onConfirm: () => deleteRoom(target.id),
+              })
             }
-            size="sm"
-            footer={
-              liveDetailRoom ? (
-                <div className="flex items-center justify-between gap-2 w-full">
-                  <div className="flex items-center gap-1">
-                    {detailCanEdit && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const target = liveDetailRoom;
-                          setDetailRoom(null);
-                          handleOpenEditRoom(target);
-                        }}
-                        className="h-9 px-2.5 rounded-[8px] text-[#1890FF] hover:bg-[rgba(24,144,255,0.10)] text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                        <span>Sửa</span>
-                      </button>
-                    )}
-                    {detailCanDelete && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const target = liveDetailRoom;
-                          setDetailRoom(null);
-                          confirmDialog({
-                            title: 'Xóa phòng họp',
-                            message: `Bạn có chắc muốn xóa phòng "${target.title}" không?`,
-                            confirmText: 'Xóa phòng',
-                            type: 'danger',
-                            onConfirm: () => deleteRoom(target.id),
-                          });
-                        }}
-                        className="h-9 px-3 rounded-[8px] text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.10)] text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Xóa phòng</span>
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleCopyRoomLink(liveDetailRoom.id)}
-                      className="saho-modal-btn-secondary inline-flex items-center gap-1.5"
-                    >
-                      {copiedRoomId === liveDetailRoom.id ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-[#0AB185]" />
-                          <span>Đã chép link</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" />
-                          <span>Copy link</span>
-                        </>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const target = liveDetailRoom;
-                        setDetailRoom(null);
-                        joinRoom(target.id, target);
-                      }}
-                      className="saho-modal-btn-primary inline-flex items-center gap-1.5"
-                    >
-                      <Video className="w-3.5 h-3.5" />
-                      <span>Vào phòng</span>
-                    </button>
-                  </div>
-                </div>
-              ) : undefined
-            }
-          >
-            {liveDetailRoom && (
-              <div className="space-y-3.5 text-[12.5px]">
-                <div className="flex items-center gap-2 flex-wrap">
-                  {detailParticipants.length > 0 ? (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[rgba(10,177,133,0.14)] text-[#088E6A] dark:text-emerald-300 text-[11.5px] font-semibold">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185] animate-pulse" />
-                      <span>Đang mở · {detailParticipants.length} thành viên</span>
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#F3F4F7] dark:bg-slate-800 text-[#838899] text-[11.5px] font-medium">
-                      Đang đóng
-                    </span>
-                  )}
-
-                  <SahoStatusTag
-                    variant={
-                      liveDetailRoom.kind === 'urgent'
-                        ? 'danger'
-                        : liveDetailRoom.kind === 'transfer'
-                          ? 'warning'
-                          : liveDetailRoom.kind === 'all-hands'
-                            ? 'purple'
-                            : 'info'
-                    }
-                    shape="tag"
-                    size="sm"
-                  >
-                    {liveDetailRoom.kind === 'all-hands'
-                      ? 'Toàn team'
-                      : liveDetailRoom.kind === 'urgent'
-                        ? 'Họp khẩn cấp'
-                        : liveDetailRoom.kind === 'transfer'
-                          ? 'Họp Transfer'
-                          : liveDetailRoom.roleCode
-                            ? `Team ${liveDetailRoom.roleCode}`
-                            : 'Phòng họp'}
-                  </SahoStatusTag>
-                </div>
-
-                {liveDetailRoom.description && (
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#838899]">
-                      Mô tả / Mục tiêu
-                    </div>
-                    <p className="text-[#1D202A] dark:text-slate-200 leading-relaxed bg-[#F8FAFB] dark:bg-slate-800/60 border border-[#E8E9EF] dark:border-slate-700/80 rounded-[8px] p-2.5">
-                      {liveDetailRoom.description}
-                    </p>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-2 gap-3 text-[12px]">
-                  <div className="space-y-0.5">
-                    <div className="text-[11px] text-[#838899]">Người tạo</div>
-                    <div className="font-semibold text-[#1D202A] dark:text-slate-100">
-                      {liveDetailRoom.createdByName || liveDetailRoom.createdByAccount || 'Hệ thống'}
-                    </div>
-                  </div>
-                  <div className="space-y-0.5">
-                    <div className="text-[11px] text-[#838899]">Ngày tạo</div>
-                    <div className="font-semibold text-[#1D202A] dark:text-slate-100">
-                      {liveDetailRoom.createdAt
-                        ? formatFullDateTime(liveDetailRoom.createdAt)
-                        : 'Phòng mặc định'}
-                    </div>
-                  </div>
-                </div>
-
-                {detailMs && (
-                  <div className="space-y-1">
-                    <div className="text-[11px] text-[#838899]">Milestone liên quan</div>
-                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[8px] bg-[rgba(24,144,255,0.08)] text-[#096DD9] dark:text-sky-300 text-[12px] font-semibold">
-                      <Flag className="w-3.5 h-3.5" />
-                      <span>{detailMs.title}</span>
-                    </div>
-                  </div>
-                )}
-
-                {detailParticipants.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#838899]">
-                      Thành viên đang trong phòng ({detailParticipants.length})
-                    </div>
-                    <div className="space-y-1.5 max-h-[160px] overflow-y-auto">
-                      {detailParticipants.map((p) => (
-                        <div
-                          key={p.peerId}
-                          className="flex items-center justify-between gap-2 p-2 rounded-[8px] bg-[#F8FAFB] dark:bg-slate-800/60 border border-[#E8E9EF]/80 dark:border-slate-700/70"
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <UserAvatar
-                              user={usersByAccountMap.get(p.account.toLowerCase())}
-                              account={p.account}
-                              size="xs"
-                              shape="circle"
-                            />
-                            <span className="font-semibold text-[#1D202A] dark:text-slate-100 truncate">
-                              {p.name}
-                            </span>
-                            <span className="text-[11px] text-[#838899] truncate">
-                              @{p.account}
-                            </span>
-                          </div>
-                          <span
-                            className={`w-5 h-5 rounded flex items-center justify-center ${p.isMuted
-                              ? 'bg-[rgba(255,77,79,0.12)] text-[#FF4D4F]'
-                              : 'bg-[rgba(10,177,133,0.14)] text-[#0AB185]'
-                              }`}
-                          >
-                            {p.isMuted ? <MicOff className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-          </Modal>
+            onCopyLink={(roomId) => handleCopyRoomLink(roomId)}
+            onJoinRoom={(target) => joinRoom(target.id, target)}
+            onSelectSchedule={(sc) => {
+              setEditingSchedule(sc);
+              setIsBookModalReadOnly(true);
+              setIsBookModalOpen(true);
+            }}
+          />
         );
       })()}
 
@@ -3959,7 +3770,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         isOpen={isCreateModalOpen}
         onClose={() => setIsCreateModalOpen(false)}
         title="Tạo phòng họp mới"
-        description="Khởi tạo phòng họp khẩn cấp hoặc transfer tài liệu cho team"
+        description="Khởi tạo phòng họp mới cho team"
         size="md"
         footer={
           <div className="flex items-center justify-end gap-2 w-full">
@@ -3977,7 +3788,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               className="saho-modal-btn-primary inline-flex items-center gap-1.5"
             >
               {isCreatingRoom && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <span>Tạo &amp; Vào phòng</span>
+              <span>Tạo phòng</span>
             </button>
           </div>
         }
@@ -3993,7 +3804,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               autoFocus
               value={newRoomTitle}
               onChange={(e) => setNewRoomTitle(e.target.value)}
-              placeholder="VD: Transfer SRS Account Management (BA - FE - QC)"
+              placeholder="VD: Saho | Gmm | Training, Review thiết kế..."
               className="w-full saho-modal-input"
             />
           </div>
