@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useApp } from '../context/AppContext';
 import { useModalAnimation } from '../hooks/useModalAnimation';
@@ -44,6 +44,13 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
   const [isOpen, setIsOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
   const [filter, setFilter] = useState<'ALL' | 'UNREAD'>('ALL');
+  const [visibleLimit, setVisibleLimit] = useState<number>(15);
+
+  useEffect(() => {
+    if (isOpen) {
+      setVisibleLimit(15);
+    }
+  }, [isOpen, filter]);
 
   const isNotificationGranted =
     isPushEnabled ||
@@ -67,7 +74,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
   const calculatePosition = () => {
     if (!buttonRef.current || typeof window === 'undefined') return null;
     const rect = buttonRef.current.getBoundingClientRect();
-    const popoverWidth = Math.min(400, window.innerWidth - 24);
+    const popoverWidth = Math.min(420, window.innerWidth - 24);
     const margin = 12;
 
     // Center the popover with the bell button
@@ -84,8 +91,8 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
 
     // Clamp top strictly inside viewport so popover can never clip off-screen
     const rawTop = Math.round(rect.bottom + 10);
-    const top = Math.max(margin, Math.min(window.innerHeight - 240, rawTop));
-    const maxHeight = Math.max(220, Math.min(540, window.innerHeight - top - 16));
+    const top = Math.max(margin, Math.min(window.innerHeight - 280, rawTop));
+    const maxHeight = Math.max(320, Math.min(780, window.innerHeight - top - 20));
 
     // Exact arrow X offset inside the popover pointing at buttonCenter
     const arrowLeft = Math.max(20, Math.min(popoverWidth - 20, buttonCenter - left));
@@ -115,12 +122,79 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
     };
   }, [isOpen]);
 
-  if (!currentUser) return null;
+  const filteredNotifications = useMemo(() => {
+    return notifications.filter((n) => {
+      if (filter === 'UNREAD') return !n.isRead;
+      return true;
+    });
+  }, [notifications, filter]);
 
-  const filteredNotifications = notifications.filter((n) => {
-    if (filter === 'UNREAD') return !n.isRead;
-    return true;
-  });
+  // Group notifications cleanly into: Hôm nay -> Hôm qua -> Tuần này -> Tuần trước (> 1 tuần) -> Tháng trước (> 1 tháng)
+  const groupedNotifications = useMemo(() => {
+    const visible = filteredNotifications.slice(0, visibleLimit);
+    if (visible.length === 0) return [];
+
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const oneMonthAgo = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    oneMonthAgo.setMonth(oneMonthAgo.getMonth() - 1);
+    const oneMonthAgoMs = oneMonthAgo.getTime();
+
+    type BucketKey = 'TODAY' | 'YESTERDAY' | 'THIS_WEEK' | 'LAST_WEEK' | 'LAST_MONTH';
+    const bucketLabels: Record<BucketKey, string> = {
+      TODAY: 'Hôm nay',
+      YESTERDAY: 'Hôm qua',
+      THIS_WEEK: 'Tuần này',
+      LAST_WEEK: 'Tuần trước',
+      LAST_MONTH: 'Tháng trước',
+    };
+    const bucketOrder: BucketKey[] = [
+      'TODAY',
+      'YESTERDAY',
+      'THIS_WEEK',
+      'LAST_WEEK',
+      'LAST_MONTH',
+    ];
+    const buckets: Record<BucketKey, AppNotification[]> = {
+      TODAY: [],
+      YESTERDAY: [],
+      THIS_WEEK: [],
+      LAST_WEEK: [],
+      LAST_MONTH: [],
+    };
+
+    visible.forEach((n) => {
+      const d = new Date(n.createdAt);
+      if (Number.isNaN(d.getTime())) {
+        buckets.LAST_MONTH.push(n);
+        return;
+      }
+      const itemDayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      const diffDays = Math.floor((todayStart - itemDayStart) / 86_400_000);
+
+      if (diffDays <= 0) {
+        buckets.TODAY.push(n);
+      } else if (diffDays === 1) {
+        buckets.YESTERDAY.push(n);
+      } else if (diffDays < 7) {
+        buckets.THIS_WEEK.push(n);
+      } else if (itemDayStart > oneMonthAgoMs) {
+        buckets.LAST_WEEK.push(n);
+      } else {
+        buckets.LAST_MONTH.push(n);
+      }
+    });
+
+    return bucketOrder
+      .filter((key) => buckets[key].length > 0)
+      .map((key) => ({
+        key,
+        label: bucketLabels[key],
+        items: buckets[key],
+      }));
+  }, [filteredNotifications, visibleLimit]);
+
+  if (!currentUser) return null;
 
   const getNotificationIcon = (type: string) => {
     switch (type) {
@@ -166,22 +240,35 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
     }
   };
 
-  const formatRelativeTime = (isoString?: string) => {
+  const stripLeadingIcons = (text?: string) => {
+    if (!text) return '';
+    const cleaned = text
+      .replace(/^(?:[\p{Extended_Pictographic}\uFE0E\uFE0F\u200D\u20E3\u{1F3FB}-\u{1F3FF}]+\s*)+/gu, '')
+      .trim();
+    return cleaned || text;
+  };
+
+  const formatNotificationTimestamp = (isoString?: string) => {
     if (!isoString) return '';
     try {
       const date = new Date(isoString);
+      if (Number.isNaN(date.getTime())) return '';
       const now = new Date();
       const diffMs = now.getTime() - date.getTime();
       const diffMins = Math.floor(diffMs / (1000 * 60));
       const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
-      const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+
+      const pad = (v: number) => String(v).padStart(2, '0');
+      const hhmm = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+      const ddmm = `${pad(date.getDate())}/${pad(date.getMonth() + 1)}`;
 
       if (diffMins < 1) return 'Vừa xong';
-      if (diffMins < 60) return `${diffMins}p trước`;
-      if (diffHours < 24) return `${diffHours}h trước`;
-      if (diffDays === 1) return 'Hôm qua';
-      if (diffDays < 7) return `${diffDays} ngày trước`;
-      return `${date.getDate()}/${date.getMonth() + 1}`;
+      if (diffMins < 60) return `${diffMins} phút trước`;
+      if (diffHours < 6 && date.getDate() === now.getDate()) return `${diffHours} giờ trước`;
+      if (date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate()) {
+        return hhmm;
+      }
+      return `${ddmm} · ${hhmm}`;
     } catch {
       return '';
     }
@@ -254,8 +341,8 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
             }
             className={`
               notification-popover-desktop
-              pointer-events-auto relative z-10 w-full flex flex-col bg-white dark:bg-slate-900 rounded-t-3xl border-t border-slate-200 dark:border-slate-800 shadow-2xl max-h-[85vh] bottomsheet-transition overscroll-contain
-              sm:w-[400px] sm:max-h-[540px] sm:rounded-2xl sm:border sm:border-slate-200 sm:dark:border-slate-800 sm:shadow-2xl sm:origin-top
+              pointer-events-auto relative z-10 w-full flex flex-col bg-white dark:bg-slate-900 rounded-t-3xl border-t border-slate-200 dark:border-slate-800 shadow-2xl max-h-[88vh] bottomsheet-transition overscroll-contain
+              sm:w-[420px] sm:max-h-[780px] sm:rounded-2xl sm:border sm:border-slate-200 sm:dark:border-slate-800 sm:shadow-2xl sm:origin-top
               ${isVisible ? 'bottomsheet-open' : 'bottomsheet-closed'}
             `}
           >
@@ -352,59 +439,94 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onSelectTask
                 </button>
               </div>
 
-              {/* Notifications List */}
-              <div className="flex-1 overflow-y-auto divide-y divide-[#E8E9EF] dark:divide-slate-800/80 custom-scrollbar overscroll-contain">
-                {filteredNotifications.length > 0 ? (
-                  filteredNotifications.map((n) => (
-                    <div
-                      key={n.id}
-                      onClick={() => handleNotificationClick(n)}
-                      className={`p-3.5 sm:p-3 flex items-start gap-3 transition cursor-pointer active:bg-[#F3F4F7] dark:active:bg-slate-800 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/60 ${
-                        !n.isRead ? 'bg-[rgba(24,144,255,0.05)] dark:bg-sky-950/20' : ''
-                      }`}
-                    >
-                      {getNotificationIcon(n.type)}
+              {/* Notifications List grouped by Hôm nay / Hôm qua / Tuần này / Tuần trước / Tháng trước */}
+              <div className="flex-1 overflow-y-auto custom-scrollbar overscroll-contain pb-2">
+                {groupedNotifications.length > 0 ? (
+                  <>
+                    <div className="space-y-6 pt-4 pb-2">
+                      {groupedNotifications.map((group) => (
+                        <section key={group.key}>
+                          {/* Airy time-section header */}
+                          <div className="px-4 pb-2 text-[12px] font-semibold tracking-[0.01em] text-[#838899] dark:text-slate-400">
+                            {group.label}
+                          </div>
 
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center justify-between gap-1.5">
-                          <h4
-                            className={`text-xs sm:text-[12px] truncate ${
-                              !n.isRead
-                                ? 'font-bold text-[#1D202A] dark:text-slate-100'
-                                : 'font-medium text-[#1D202A] dark:text-slate-300'
-                            }`}
-                          >
-                            {n.title}
-                          </h4>
-                          <span className="text-[10px] text-[#A2A6B4] shrink-0 font-medium">
-                            {formatRelativeTime(n.createdAt)}
-                          </span>
-                        </div>
+                          <div>
+                            {group.items.map((n, itemIdx) => (
+                              <div key={n.id}>
+                                <div
+                                  onClick={() => handleNotificationClick(n)}
+                                  className={`px-4 py-3.5 flex items-start gap-3.5 transition cursor-pointer active:bg-[#F3F4F7] dark:active:bg-slate-800 hover:bg-[#F8FAFB] dark:hover:bg-slate-800/60 ${
+                                    !n.isRead ? 'bg-[rgba(24,144,255,0.05)] dark:bg-sky-950/20' : ''
+                                  }`}
+                                >
+                                  <div className="relative shrink-0 mt-0.5">
+                                    {getNotificationIcon(n.type)}
+                                    {!n.isRead && (
+                                      <span className="absolute -top-0.5 -left-0.5 w-2 h-2 rounded-full bg-[#FF4D4F] ring-2 ring-white dark:ring-slate-900" />
+                                    )}
+                                  </div>
 
-                        <p className="text-[11px] sm:text-[11.5px] text-[#838899] dark:text-slate-400 line-clamp-2 mt-0.5 leading-snug">
-                          {n.body}
-                        </p>
+                                  <div className="flex-1 min-w-0">
+                                    <h4
+                                      className={`text-xs sm:text-[13px] leading-snug line-clamp-2 ${
+                                        !n.isRead
+                                          ? 'font-bold text-[#1D202A] dark:text-slate-100'
+                                          : 'font-medium text-[#1D202A] dark:text-slate-200'
+                                      }`}
+                                    >
+                                      {stripLeadingIcons(n.title)}
+                                    </h4>
 
-                        <div className="flex items-center gap-2 mt-1">
-                          {n.senderAccount && n.senderAccount !== 'System' && (
-                            <span className="text-[10px] text-[#1890FF] dark:text-sky-400 font-mono font-semibold bg-[rgba(24,144,255,0.10)] dark:bg-sky-950/60 px-1.5 py-0.2 rounded-[4px]">
-                              @{n.senderAccount}
-                            </span>
-                          )}
-                          {n.taskId && (
-                            <span className="text-[10px] text-[#838899] flex items-center gap-0.5">
-                              <span>Xem task</span>
-                              <ChevronRight className="w-3 h-3" />
-                            </span>
-                          )}
-                        </div>
-                      </div>
+                                    <p className="text-[11.5px] sm:text-[12px] text-[#838899] dark:text-slate-400 line-clamp-2 mt-1 leading-relaxed">
+                                      {n.body}
+                                    </p>
 
-                      {!n.isRead && (
-                        <span className="w-2 h-2 rounded-full bg-[#1890FF] dark:bg-sky-400 mt-1.5 shrink-0 animate-pulse" />
-                      )}
+                                    <div className="flex items-center justify-between gap-2 mt-2">
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        {n.senderAccount && n.senderAccount !== 'System' && (
+                                          <span className="text-[10.5px] text-[#1890FF] dark:text-sky-400 font-mono font-semibold bg-[rgba(24,144,255,0.10)] dark:bg-sky-950/60 px-1.5 py-0.5 rounded-[4px] shrink-0">
+                                            @{n.senderAccount}
+                                          </span>
+                                        )}
+                                        {n.taskId && (
+                                          <span className="text-[10.5px] text-[#838899] flex items-center gap-0.5 shrink-0">
+                                            <span>Xem task</span>
+                                            <ChevronRight className="w-3 h-3" />
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <span className="text-[11px] text-[#A2A6B4] shrink-0 font-medium tabular-nums">
+                                        {formatNotificationTimestamp(n.createdAt)}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {/* Subtle inset divider between items inside the same group */}
+                                {itemIdx < group.items.length - 1 && (
+                                  <div className="ml-[62px] mr-4 border-b border-[#EFEFF4] dark:border-slate-800/80" />
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+                      ))}
                     </div>
-                  ))
+
+                    {filteredNotifications.length > visibleLimit && (
+                      <div className="px-4 py-3 mt-2 border-t border-[#E8E9EF] dark:border-slate-800 text-center bg-[#FAFBFD] dark:bg-slate-900">
+                        <button
+                          type="button"
+                          onClick={() => setVisibleLimit((prev) => prev + 15)}
+                          className="text-[12.5px] font-semibold text-[#1890FF] hover:text-[#40A9FF] transition cursor-pointer py-1 px-3 rounded-[8px] hover:bg-[rgba(24,144,255,0.08)]"
+                        >
+                          Xem thêm ({filteredNotifications.length - visibleLimit})
+                        </button>
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <div className="py-12 text-center text-[#A2A6B4] text-xs flex flex-col items-center justify-center gap-2">
                     <div className="w-10 h-10 rounded-full bg-[#F3F4F7] dark:bg-slate-800 flex items-center justify-center text-[#A2A6B4] dark:text-slate-500">

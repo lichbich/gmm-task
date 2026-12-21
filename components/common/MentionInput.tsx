@@ -9,6 +9,11 @@ import {
 } from '../../types/task';
 import { parseNoteLine, splitNotesIntoEntries } from '../../lib/notesHelper';
 import { UserAvatar } from './UserAvatar';
+import {
+  getSahoInputShellClasses,
+  SAHO_INPUT_INNER_CLASSES,
+  SahoInputSize,
+} from './SahoInput';
 
 export interface MentionContext {
   /** Logged-in user (always excluded from suggestions) */
@@ -35,7 +40,16 @@ export interface MentionInputProps {
   onFocus?: (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
   onBlur?: (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
   placeholder?: string;
+  /** Extra classes for the outer shell (in `saho` variant) or the raw input (in `unstyled` variant) */
   className?: string;
+  /** Extra classes for the inner input/textarea element when using `variant="saho"` */
+  inputClassName?: string;
+  /** `saho` (default) wraps the input in the unified Figma BaseComponents/input flex-centered shell. `unstyled` renders a bare control for custom composite cards. */
+  variant?: 'saho' | 'unstyled';
+  size?: SahoInputSize;
+  leftIcon?: React.ReactNode;
+  rightAction?: React.ReactNode;
+  invalid?: boolean;
   as?: 'input' | 'textarea';
   rows?: number;
   autoGrow?: boolean;
@@ -44,6 +58,7 @@ export interface MentionInputProps {
   autoFocus?: boolean;
   users: User[];
   mentionPlacement?: 'top' | 'bottom';
+  dropdownClassName?: string;
   mentionContext?: MentionContext;
   id?: string;
 }
@@ -52,6 +67,7 @@ export interface MentionInputHandle {
   focus: () => void;
   blur: () => void;
   getElement: () => HTMLInputElement | HTMLTextAreaElement | null;
+  triggerMentionCheck: () => void;
 }
 
 /**
@@ -120,6 +136,12 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
       onBlur,
       placeholder,
       className = '',
+      inputClassName = '',
+      variant = 'saho',
+      size = 'md',
+      leftIcon,
+      rightAction,
+      invalid = false,
       as = 'input',
       rows = 3,
       autoGrow = false,
@@ -128,6 +150,7 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
       autoFocus = false,
       users = [],
       mentionPlacement = 'top',
+      dropdownClassName = 'w-72 sm:w-80',
       mentionContext,
       id,
     },
@@ -141,12 +164,6 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
     const [query, setQuery] = useState('');
     const [mentionStartIndex, setMentionStartIndex] = useState<number>(-1);
     const [selectedIndex, setSelectedIndex] = useState(0);
-
-    useImperativeHandle(ref, () => ({
-      focus: () => inputRef.current?.focus(),
-      blur: () => inputRef.current?.blur(),
-      getElement: () => inputRef.current,
-    }));
 
     // Smart prioritized, self-excluding, already-mentioned-excluding user suggestions
     const filteredUsers = React.useMemo(() => {
@@ -312,6 +329,13 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
       }
     }, []);
 
+    useImperativeHandle(ref, () => ({
+      focus: () => inputRef.current?.focus(),
+      blur: () => inputRef.current?.blur(),
+      getElement: () => inputRef.current,
+      triggerMentionCheck: () => checkMentionTrigger(),
+    }), [checkMentionTrigger]);
+
     const handleSelectUser = useCallback(
       (user: User) => {
         const el = inputRef.current;
@@ -404,11 +428,52 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
       if (as !== 'textarea' || !autoGrow) return;
       const el = inputRef.current as HTMLTextAreaElement | null;
       if (!el) return;
+
+      if (variant === 'saho') {
+        const lineH = parseFloat(window.getComputedStyle(el).lineHeight) || 18;
+        if (!value) {
+          el.style.height = `${lineH}px`;
+          el.style.overflowY = 'hidden';
+          return;
+        }
+        el.style.height = '0px';
+        const measured = Math.max(lineH, el.scrollHeight);
+        const nextHeight = Math.min(measured, maxAutoGrowHeight);
+        el.style.height = `${nextHeight}px`;
+        el.style.overflowY = measured > maxAutoGrowHeight ? 'auto' : 'hidden';
+        return;
+      }
+
+      const cs = window.getComputedStyle(el);
+      const borderY =
+        cs.boxSizing === 'border-box'
+          ? (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0)
+          : 0;
       el.style.height = 'auto';
-      const nextHeight = Math.min(el.scrollHeight, maxAutoGrowHeight);
+      const naturalHeight = el.scrollHeight + borderY;
+      const nextHeight = Math.min(naturalHeight, maxAutoGrowHeight);
       el.style.height = `${nextHeight}px`;
-      el.style.overflowY = el.scrollHeight > maxAutoGrowHeight ? 'auto' : 'hidden';
-    }, [value, as, autoGrow, maxAutoGrowHeight]);
+      el.style.overflowY = naturalHeight > maxAutoGrowHeight ? 'auto' : 'hidden';
+    }, [value, as, autoGrow, maxAutoGrowHeight, variant]);
+
+    const isMultilineFixed = as === 'textarea' && !autoGrow && rows > 1;
+    const sahoShellClasses =
+      variant === 'saho'
+        ? `${getSahoInputShellClasses({
+            size,
+            invalid,
+            disabled,
+            multilineFixed: isMultilineFixed,
+          })} ${className}`
+        : '';
+
+    const handleShellMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (disabled) return;
+      if (e.target === e.currentTarget) {
+        e.preventDefault();
+        inputRef.current?.focus();
+      }
+    };
 
     return (
       <div ref={containerRef} className="relative w-full flex-1 min-w-0">
@@ -416,7 +481,7 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
         {isOpen && filteredUsers.length > 0 && (
           <div
             ref={dropdownRef}
-            className={`absolute z-[150] w-72 sm:w-80 bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden animate-in fade-in zoom-in-95 duration-100 ${
+            className={`absolute z-[150] ${dropdownClassName} bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden animate-in fade-in zoom-in-95 duration-100 ${
               mentionPlacement === 'top' ? 'bottom-full mb-2' : 'top-full mt-2'
             }`}
           >
@@ -482,7 +547,55 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
         )}
 
         {/* Input / Textarea */}
-        {as === 'textarea' ? (
+        {variant === 'saho' ? (
+          <div onMouseDown={handleShellMouseDown} className={sahoShellClasses}>
+            {leftIcon && (
+              <span className="shrink-0 flex items-center text-[#838899] dark:text-[#9AA0A6]">
+                {leftIcon}
+              </span>
+            )}
+            {as === 'textarea' ? (
+              <textarea
+                ref={inputRef as React.RefObject<HTMLTextAreaElement>}
+                id={id}
+                value={value}
+                onChange={handleChange}
+                onKeyUp={handleKeyUp}
+                onKeyDown={handleKeyDownInternal}
+                onPaste={onPaste}
+                onFocus={onFocus}
+                onBlur={onBlur}
+                onClick={checkMentionTrigger}
+                placeholder={placeholder}
+                className={`${SAHO_INPUT_INNER_CLASSES} resize-none ${inputClassName}`}
+                rows={rows}
+                disabled={disabled}
+                autoFocus={autoFocus}
+              />
+            ) : (
+              <input
+                ref={inputRef as React.RefObject<HTMLInputElement>}
+                id={id}
+                type="text"
+                value={value}
+                onChange={handleChange}
+                onKeyUp={handleKeyUp}
+                onKeyDown={handleKeyDownInternal}
+                onPaste={onPaste}
+                onFocus={onFocus}
+                onBlur={onBlur}
+                onClick={checkMentionTrigger}
+                placeholder={placeholder}
+                className={`${SAHO_INPUT_INNER_CLASSES} ${inputClassName}`}
+                disabled={disabled}
+                autoFocus={autoFocus}
+              />
+            )}
+            {rightAction && (
+              <div className="shrink-0 flex items-center gap-1.5">{rightAction}</div>
+            )}
+          </div>
+        ) : as === 'textarea' ? (
           <textarea
             ref={inputRef as React.RefObject<HTMLTextAreaElement>}
             id={id}
@@ -495,7 +608,7 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
             onBlur={onBlur}
             onClick={checkMentionTrigger}
             placeholder={placeholder}
-            className={className}
+            className={`block ${className}`}
             rows={rows}
             disabled={disabled}
             autoFocus={autoFocus}
@@ -514,7 +627,7 @@ export const MentionInput = forwardRef<MentionInputHandle, MentionInputProps>(
             onBlur={onBlur}
             onClick={checkMentionTrigger}
             placeholder={placeholder}
-            className={className}
+            className={`block ${className}`}
             disabled={disabled}
             autoFocus={autoFocus}
           />

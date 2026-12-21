@@ -27,6 +27,7 @@ export const PAGE_TITLES: Record<string, string> = {
   '/users/create': 'Tạo Tài Khoản Mới — Saho Task',
   '/task/create': 'Tạo Task Mới — Saho Task',
   '/profile': 'Hồ Sơ Cá Nhân — Saho Task',
+  '/search': 'Tìm Kiếm Nhanh — Saho Task',
   '/time-simulator': 'Giả Lập Thời Gian System — Saho Task',
 };
 

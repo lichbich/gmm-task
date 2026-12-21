@@ -314,15 +314,53 @@ export const MeetingNoteDetailModal: React.FC<MeetingNoteDetailModalProps> = ({
     }
   };
 
+  // Merge saved participants + any distinct speakers present in the AI dialogue transcript
+  // (deduplicated by resolved account or normalized name so past & current notes reflect true headcount)
+  const participantList = useMemo(() => {
+    if (!summary) return [];
+    const merged: string[] = [];
+    const seenKeys = new Set<string>();
+
+    const addLabel = (raw?: string) => {
+      const clean = (raw || '').trim();
+      if (!clean) return;
+      const resolved = resolveUserFromLabel(clean);
+      const dedupeKey = resolved.account
+        ? `acc:${resolved.account.toLowerCase()}`
+        : `name:${resolved.displayName.toLowerCase()}`;
+      if (seenKeys.has(dedupeKey)) return;
+      seenKeys.add(dedupeKey);
+      merged.push(
+        resolved.account ? `${resolved.displayName} (@${resolved.account})` : resolved.displayName
+      );
+    };
+
+    (summary.participants || []).forEach(addLabel);
+    (summary.dialogueHighlights || []).forEach((turn) => {
+      const sp = (turn?.speaker || '').trim();
+      if (!sp) return;
+      if (sp.includes(',') && !sp.includes('(')) {
+        sp.split(',').forEach((part) => addLabel(part));
+      } else {
+        addLabel(sp);
+      }
+    });
+
+    if (merged.length === 0) {
+      addLabel(
+        summary.createdByAccount
+          ? `${summary.createdByName} (@${summary.createdByAccount})`
+          : summary.createdByName
+      );
+    }
+    return merged;
+  }, [summary, usersByAccount, usersByName]);
+
   if (!summary) return null;
 
   const creatorResolved = resolveUserFromLabel(
     summary.createdByAccount ? `@${summary.createdByAccount}` : summary.createdByName
   );
-  const participantList =
-    summary.participants && summary.participants.length > 0
-      ? summary.participants
-      : [summary.createdByAccount ? `${summary.createdByName} (@${summary.createdByAccount})` : summary.createdByName];
 
   const activeChatters = Array.from(
     new Set(commentsList.slice().reverse().map((c) => c.authorAccount))
@@ -899,9 +937,16 @@ export const MeetingNoteDetailModal: React.FC<MeetingNoteDetailModalProps> = ({
               {/* Structured Room Details Card */}
               <div className="p-3.5 rounded-[12px] bg-[#FAFBFD] dark:bg-[#1B1B1C] border border-[#E8E9EF] dark:border-[#323438] space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <SahoStatusTag variant="info" shape="tag" size="sm">
-                    {roomKindLabel}
-                  </SahoStatusTag>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <SahoStatusTag variant="info" shape="tag" size="sm">
+                      {roomKindLabel}
+                    </SahoStatusTag>
+                    {summary.scheduleTopic && (
+                      <SahoStatusTag variant="success" shape="pill" size="sm">
+                        Lịch: {summary.scheduleTopic}
+                      </SahoStatusTag>
+                    )}
+                  </div>
                   {linkedRoom ? (
                     liveRoomParticipantsCount > 0 ? (
                       <SahoStatusTag variant="success" showDot shape="pill" size="sm">
@@ -1064,7 +1109,8 @@ export const MeetingNoteDetailModal: React.FC<MeetingNoteDetailModalProps> = ({
                         createdBy: summary.createdByAccount,
                         activeChatters,
                       }}
-                      className="w-full bg-transparent text-[12.5px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#A2A6B4] outline-none resize-none leading-relaxed"
+                      variant="unstyled"
+                      className="saho-input-inner w-full bg-transparent text-[12.5px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#A2A6B4] outline-none resize-none leading-relaxed"
                     />
                   </div>
                 </div>

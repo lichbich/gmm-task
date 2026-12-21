@@ -324,6 +324,7 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
               as="textarea"
               rows={1}
               autoGrow
+              size="lg"
               value={quickComment}
               onChange={setQuickComment}
               onKeyDown={(e) => {
@@ -347,7 +348,6 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
                   ? `Trả lời @${replyingTo.author} (Gõ @ để tag, Shift+Enter xuống dòng)...`
                   : `Nhập phản hồi (${currentUser?.name || 'thành viên'} - @ tag, Shift+Enter xuống dòng)...`
               }
-              className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20 resize-none leading-relaxed"
               autoFocus
             />
             <button
@@ -506,6 +506,7 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
                           <MentionInput
                             as="textarea"
                             rows={3}
+                            size="md"
                             value={editingNoteText}
                             onChange={setEditingNoteText}
                             users={users}
@@ -519,7 +520,6 @@ export const TaskDiscussionModal: React.FC<TaskDiscussionModalProps> = ({
                               notesText,
                             }}
                             placeholder="Nhập nội dung ghi chú chỉnh sửa (Gõ @ để tag thành viên)..."
-                            className="w-full bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 rounded-xl p-2.5 text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 resize-none leading-relaxed"
                             autoFocus
                           />
                           <div className="flex items-center justify-end gap-1.5">

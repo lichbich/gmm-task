@@ -391,3 +391,19 @@ export const SahoStatusTag: React.FC<SahoStatusTagProps> = ({
     </span>
   );
 };
+
+export {
+  SahoInput,
+  getSahoInputShellClasses,
+  SAHO_INPUT_INNER_CLASSES,
+  type SahoInputProps,
+  type SahoInputHandle,
+  type SahoInputSize,
+} from './SahoInput';
+
+export {
+  SahoTooltip,
+  type SahoTooltipProps,
+  type SahoTooltipPlacement,
+  type SahoTooltipVariant,
+} from './SahoTooltip';

@@ -1450,10 +1450,11 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
 
               {/* Unified Input Field matching TaskDetailModal + Image/Link helpers */}
               <form onSubmit={handleSendComment} className="space-y-2 min-w-0">
-                <div className="flex flex-col sm:flex-row gap-2 min-w-0 items-stretch sm:items-center">
+                <div className="flex flex-col sm:flex-row gap-2 min-w-0 items-stretch sm:items-end">
                   <div className="flex-1 min-w-0 relative">
                     <MentionInput
                       as="input"
+                      size="md"
                       value={commentContent}
                       onChange={setCommentContent}
                       onPaste={handlePasteComment}
@@ -1471,7 +1472,6 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
                           .filter(Boolean),
                       }}
                       placeholder={`Gửi ghi chú/trao đổi luồng (${currentUser?.name || 'thành viên'} - Gõ @ để tag, Paste ảnh)...`}
-                      className="w-full bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl px-3.5 py-2 text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20"
                     />
                   </div>
 
@@ -1488,7 +1488,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
                       type="button"
                       disabled={isUploadingCommentImage}
                       onClick={() => commentFileInputRef.current?.click()}
-                      className="h-[34px] w-[34px] rounded-[8px] border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 flex items-center justify-center transition cursor-pointer shrink-0 disabled:opacity-50"
+                      className="h-[36px] w-[36px] rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-[#40A9FF] hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 flex items-center justify-center transition cursor-pointer shrink-0 disabled:opacity-50"
                       title="Tải ảnh đính kèm từ máy (hoặc Paste Ctrl+V)"
                     >
                       {isUploadingCommentImage ? (
@@ -1501,10 +1501,10 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowCommentLinkInput((v) => !v)}
-                      className={`h-[34px] w-[34px] rounded-[8px] border flex items-center justify-center transition cursor-pointer shrink-0 ${
+                      className={`h-[36px] w-[36px] rounded-[8px] border flex items-center justify-center transition cursor-pointer shrink-0 ${
                         showCommentLinkInput || commentAttachment.trim()
                           ? 'bg-indigo-50 dark:bg-indigo-950/70 border-indigo-300 dark:border-indigo-700 text-indigo-600 dark:text-indigo-400'
-                          : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-indigo-600'
+                          : 'bg-white dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 hover:border-[#40A9FF] text-slate-500 dark:text-slate-400 hover:text-indigo-600'
                       }`}
                       title="Đính kèm link Figma / Doc / API vào phản hồi"
                     >
@@ -1514,7 +1514,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
                     <button
                       type="submit"
                       disabled={!commentContent.trim() || isSendingComment || isUploadingCommentImage}
-                      className="flex-1 sm:flex-initial px-4 py-2 bg-[#1890FF] hover:bg-[#40A9FF] active:bg-[#096DD9] disabled:opacity-50 text-white text-xs font-semibold rounded-[8px] shadow-sm shadow-[#1890FF]/20 transition flex items-center justify-center gap-1.5 shrink-0 active:scale-95 cursor-pointer"
+                      className="flex-1 sm:flex-initial h-[36px] px-4 bg-[#1890FF] hover:bg-[#40A9FF] active:bg-[#096DD9] disabled:opacity-50 text-white text-xs font-semibold rounded-[8px] shadow-sm shadow-[#1890FF]/20 transition flex items-center justify-center gap-1.5 shrink-0 active:scale-95 cursor-pointer"
                     >
                       <Send className="w-3.5 h-3.5" />
                       <span>Gửi Phản Hồi</span>

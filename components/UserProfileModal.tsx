@@ -1,4 +1,4 @@
-import React, { useState, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useRef, useCallback, useMemo, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { useSyncModalUrl } from '../lib/sahoUrl';
 import { calculateUserCumulativeEffortStats } from '../lib/taskEffortHelper';
@@ -32,9 +32,16 @@ import { uploadImageToCatbox } from '../lib/imageUploadHelper';
 interface UserProfileModalProps {
   isOpen: boolean;
   onClose: () => void;
+  targetAccount?: string | null;
+  onSwitchAccount?: (account: string | null) => void;
 }
 
-export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onClose }) => {
+export const UserProfileModal: React.FC<UserProfileModalProps> = ({
+  isOpen,
+  onClose,
+  targetAccount,
+  onSwitchAccount,
+}) => {
   const {
     currentUser,
     users,
@@ -74,9 +81,34 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
+  // Determine whether viewing own profile or another team member's profile (`/profile/:account`)
+  const isSelf =
+    !targetAccount ||
+    Boolean(
+      currentUser?.account &&
+        targetAccount.trim().toLowerCase() === currentUser.account.trim().toLowerCase()
+    );
+  const canViewPrivateInfo = isSelf || currentUser?.role === 'Admin';
+
   // Retrieve full user record from state/database
-  const userRecord =
-    users.find((u) => u.account.toLowerCase() === currentUser?.account?.toLowerCase()) || currentUser;
+  const userRecord = useMemo(() => {
+    if (isSelf) {
+      return (
+        users.find((u) => u.account.toLowerCase() === currentUser?.account?.toLowerCase()) ||
+        currentUser
+      );
+    }
+    const cleanTarget = (targetAccount || '').trim().toLowerCase();
+    return users.find((u) => u.account.toLowerCase() === cleanTarget) || null;
+  }, [isSelf, targetAccount, users, currentUser]);
+
+  // Reset edit/password tabs whenever switching viewed profile
+  useEffect(() => {
+    setActiveTab('INFO');
+    setIsEditingInfo(false);
+    setErrorMsg('');
+    setSuccessMsg('');
+  }, [userRecord?.account, isOpen]);
 
   const checkDirtyAndConfirmClose = useCallback((): boolean => {
     let isDirty = false;
@@ -131,11 +163,23 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
     }
   }, [checkDirtyAndConfirmClose, onClose]);
 
+  const profileModalUrl =
+    isOpen && userRecord?.account
+      ? `/profile/${encodeURIComponent(userRecord.account)}`
+      : null;
+
   useSyncModalUrl(
-    isOpen && Boolean(currentUser),
-    isOpen && currentUser ? '/profile' : null,
+    isOpen && Boolean(userRecord),
+    profileModalUrl,
     onClose,
-    'Hồ Sơ Cá Nhân'
+    userRecord ? `Hồ Sơ: ${userRecord.name || userRecord.account}` : 'Hồ Sơ Cá Nhân',
+    (_fullUrl, parsed) => {
+      if (parsed.modal?.kind === 'profile') {
+        onSwitchAccount?.(parsed.modal.id || null);
+        return true;
+      }
+      return false;
+    }
   );
 
   const [errorMsg, setErrorMsg] = useState('');
@@ -152,14 +196,14 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
   const userEffortStats = useMemo(
     () =>
       calculateUserCumulativeEffortStats({
-        account: currentUser?.account,
+        account: userRecord?.account,
         tasks,
         weeklyArchives,
         selectedWeek,
         selectedYear,
         getWeeklyAwardsForWeek,
       }),
-    [currentUser?.account, tasks, weeklyArchives, selectedWeek, selectedYear, getWeeklyAwardsForWeek]
+    [userRecord?.account, tasks, weeklyArchives, selectedWeek, selectedYear, getWeeklyAwardsForWeek]
   );
 
   if (!currentUser || !userRecord) return null;
@@ -175,7 +219,9 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
   const isWeekFinalized = weeklyArchives.some(
     (a) => a.weekNumber === selectedWeek && a.year === selectedYear
   );
-  const userAward = weeklyAwards.find((w) => w.account === currentUser?.account);
+  const userAward = weeklyAwards.find(
+    (w) => w.account?.toLowerCase() === userRecord.account?.toLowerCase()
+  );
   const isTopEffort = isWeekFinalized && (userAward?.isTopEffort || false);
   const isLate = isWeekFinalized && (userAward?.isLate || false);
 
@@ -369,27 +415,29 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
       onRequestClose={checkDirtyAndConfirmClose}
       size="lg"
       icon={<UserIcon className="w-4 h-4 text-[#1890FF]" />}
-      title="Hồ Sơ & Bảo Mật Nhân Viên"
+      title={isSelf ? 'Hồ Sơ & Bảo Mật Nhân Viên' : `Hồ Sơ Thành Viên — ${userRecord.name}`}
       bodyClassName="space-y-4 sm:space-y-5"
       footer={
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                if (checkDirtyAndConfirmClose()) {
-                  onClose();
-                  setTimeout(() => {
-                    logout();
-                  }, 200);
-                }
-              }}
-              className="px-3.5 h-[36px] text-[#FF4D4F] hover:bg-red-50 dark:hover:bg-red-950/40 border border-red-200/80 dark:border-red-900/60 rounded-[8px] text-xs font-semibold transition flex items-center gap-1.5 active:scale-95 cursor-pointer"
-              title="Đăng xuất khỏi phiên làm việc"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              Đăng xuất
-            </button>
+            {isSelf && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (checkDirtyAndConfirmClose()) {
+                    onClose();
+                    setTimeout(() => {
+                      logout();
+                    }, 200);
+                  }
+                }}
+                className="px-3.5 h-[36px] text-[#FF4D4F] hover:bg-red-50 dark:hover:bg-red-950/40 border border-red-200/80 dark:border-red-900/60 rounded-[8px] text-xs font-semibold transition flex items-center gap-1.5 active:scale-95 cursor-pointer"
+                title="Đăng xuất khỏi phiên làm việc"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Đăng xuất
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2 text-[11px] text-slate-400 font-mono">
@@ -423,9 +471,9 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
                 />
 
                 <div
-                  className="relative rounded-2xl overflow-hidden cursor-pointer"
-                  onClick={() => avatarFileInputRef.current?.click()}
-                  title="Bấm để thay đổi ảnh đại diện"
+                  className={`relative rounded-2xl overflow-hidden ${isSelf ? 'cursor-pointer' : ''}`}
+                  onClick={isSelf ? () => avatarFileInputRef.current?.click() : undefined}
+                  title={isSelf ? 'Bấm để thay đổi ảnh đại diện' : userRecord.name}
                 >
                   <UserAvatar
                     user={userRecord}
@@ -434,14 +482,16 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
                     isOnline={Boolean(userRecord.password && userRecord.password.trim() !== '')}
                   />
 
-                  {/* Hover Overlay with Camera Icon */}
-                  <div className="absolute inset-0 bg-slate-950/65 opacity-0 group-hover/avatar:opacity-100 transition-opacity flex flex-col items-center justify-center text-white rounded-2xl z-10">
-                    <Camera className="w-5 h-5 mb-0.5 text-indigo-300" />
-                    <span className="text-[9px] font-bold">Đổi ảnh</span>
-                  </div>
+                  {/* Hover Overlay with Camera Icon (self only) */}
+                  {isSelf && (
+                    <div className="absolute inset-0 bg-slate-950/65 opacity-0 group-hover/avatar:opacity-100 transition-opacity flex flex-col items-center justify-center text-white rounded-2xl z-10">
+                      <Camera className="w-5 h-5 mb-0.5 text-indigo-300" />
+                      <span className="text-[9px] font-bold">Đổi ảnh</span>
+                    </div>
+                  )}
 
                   {/* Uploading Spinner */}
-                  {isUploadingAvatar && (
+                  {isSelf && isUploadingAvatar && (
                     <div className="absolute inset-0 bg-slate-950/85 flex flex-col items-center justify-center text-white rounded-2xl z-20">
                       <Loader2 className="w-5 h-5 animate-spin text-indigo-400 mb-0.5" />
                       <span className="text-[8px] font-bold">Đang tải...</span>
@@ -449,8 +499,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
                   )}
                 </div>
 
-                {/* Remove Avatar button if user already has an avatar */}
-                {userRecord.avatarUrl && (
+                {/* Remove Avatar button if user already has an avatar (self only) */}
+                {isSelf && userRecord.avatarUrl && (
                   <button
                     type="button"
                     onClick={(e) => {
@@ -510,31 +560,33 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
             </div>
           )}
 
-          {/* Tab Navigation Controls (Saho Tabs) */}
-          <div className="flex items-center bg-[#F8FAFB] dark:bg-slate-800 p-1 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 gap-1">
-            <button
-              onClick={() => setActiveTab('INFO')}
-              className={`flex-1 h-[32px] px-3 rounded-[6px] text-xs font-medium transition-all duration-150 flex items-center justify-center gap-2 cursor-pointer ${
-                activeTab === 'INFO'
-                  ? 'bg-[#1890FF] text-white shadow-xs'
-                  : 'text-[#838899] hover:text-[#1890FF] hover:bg-white/60'
-              }`}
-            >
-              <UserIcon className="w-3.5 h-3.5" />
-              Thông Tin Chi Tiết
-            </button>
-            <button
-              onClick={() => setActiveTab('PASSWORD')}
-              className={`flex-1 h-[32px] px-3 rounded-[6px] text-xs font-medium transition-all duration-150 flex items-center justify-center gap-2 cursor-pointer ${
-                activeTab === 'PASSWORD'
-                  ? 'bg-[#1890FF] text-white shadow-xs'
-                  : 'text-[#838899] hover:text-[#1890FF] hover:bg-white/60'
-              }`}
-            >
-              <Key className="w-3.5 h-3.5" />
-              Đổi Mật Khẩu
-            </button>
-          </div>
+          {/* Tab Navigation Controls (Saho Tabs — Password tab shown for self only) */}
+          {isSelf && (
+            <div className="flex items-center bg-[#F8FAFB] dark:bg-slate-800 p-1 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 gap-1">
+              <button
+                onClick={() => setActiveTab('INFO')}
+                className={`flex-1 h-[32px] px-3 rounded-[6px] text-xs font-medium transition-all duration-150 flex items-center justify-center gap-2 cursor-pointer ${
+                  activeTab === 'INFO'
+                    ? 'bg-[#1890FF] text-white shadow-xs'
+                    : 'text-[#838899] hover:text-[#1890FF] hover:bg-white/60'
+                }`}
+              >
+                <UserIcon className="w-3.5 h-3.5" />
+                Thông Tin Chi Tiết
+              </button>
+              <button
+                onClick={() => setActiveTab('PASSWORD')}
+                className={`flex-1 h-[32px] px-3 rounded-[6px] text-xs font-medium transition-all duration-150 flex items-center justify-center gap-2 cursor-pointer ${
+                  activeTab === 'PASSWORD'
+                    ? 'bg-[#1890FF] text-white shadow-xs'
+                    : 'text-[#838899] hover:text-[#1890FF] hover:bg-white/60'
+                }`}
+              >
+                <Key className="w-3.5 h-3.5" />
+                Đổi Mật Khẩu
+              </button>
+            </div>
+          )}
 
           {/* TAB 1: USER INFO & STATS */}
           {activeTab === 'INFO' && (
@@ -603,13 +655,15 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
                       <UserIcon className="w-3.5 h-3.5 text-indigo-600" />
                       Hồ Sơ Lý Lịch & Chuyên Môn
                     </span>
-                    <button
-                      onClick={startEditInfo}
-                      className="flex items-center gap-1 px-3 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-bold rounded-lg border border-indigo-200 transition active:scale-95 shadow-2xs"
-                      title="Chỉnh sửa thông tin cá nhân"
-                    >
-                      <Edit2 className="w-3 h-3 text-indigo-600" /> Chỉnh Sửa Thông Tin
-                    </button>
+                    {isSelf && (
+                      <button
+                        onClick={startEditInfo}
+                        className="flex items-center gap-1 px-3 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-bold rounded-lg border border-indigo-200 transition active:scale-95 shadow-2xs cursor-pointer"
+                        title="Chỉnh sửa thông tin cá nhân"
+                      >
+                        <Edit2 className="w-3 h-3 text-indigo-600" /> Chỉnh Sửa Thông Tin
+                      </button>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4">
@@ -618,20 +672,24 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
                       <div className="font-bold text-slate-800 text-xs">{userRecord.name}</div>
                     </div>
 
-                    <div className="space-y-0.5">
-                      <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Số Căn Cước (CCCD)</span>
-                      <div className="font-mono font-bold text-slate-800">{userRecord.cccd || '—'}</div>
-                    </div>
+                    {canViewPrivateInfo && (
+                      <div className="space-y-0.5">
+                        <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Số Căn Cước (CCCD)</span>
+                        <div className="font-mono font-bold text-slate-800">{userRecord.cccd || '—'}</div>
+                      </div>
+                    )}
 
                     <div className="space-y-0.5">
                       <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Năm Sinh</span>
                       <div className="font-bold text-slate-800">{userRecord.birthDate || '—'}</div>
                     </div>
 
-                    <div className="space-y-0.5">
-                      <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Số Điện Thoại</span>
-                      <div className="font-mono font-bold text-slate-800">{userRecord.phone || '—'}</div>
-                    </div>
+                    {canViewPrivateInfo && (
+                      <div className="space-y-0.5">
+                        <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Số Điện Thoại</span>
+                        <div className="font-mono font-bold text-slate-800">{userRecord.phone || '—'}</div>
+                      </div>
+                    )}
 
                     <div className="space-y-0.5">
                       <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Gmail / Email</span>
@@ -670,12 +728,14 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
                       </div>
                     </div>
 
-                    <div className="sm:col-span-2 space-y-0.5 pt-2 border-t border-slate-100">
-                      <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Tài Khoản Ngân Hàng Thụ Hưởng</span>
-                      <div className="font-mono font-bold text-slate-800 text-[11px] bg-slate-50 p-2 rounded-xl border border-slate-200/70">
-                        {userRecord.bankAccount || '—'}
+                    {canViewPrivateInfo && (
+                      <div className="sm:col-span-2 space-y-0.5 pt-2 border-t border-slate-100">
+                        <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Tài Khoản Ngân Hàng Thụ Hưởng</span>
+                        <div className="font-mono font-bold text-slate-800 text-[11px] bg-slate-50 p-2 rounded-xl border border-slate-200/70">
+                          {userRecord.bankAccount || '—'}
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     <div className="sm:col-span-2 space-y-0.5">
                       <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Công Nghệ / Kỹ Năng Thế Mạnh</span>

@@ -259,7 +259,8 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
               </div>
             )}
           </div>,
-          document.body
+          (typeof document !== 'undefined' && (document.fullscreenElement as HTMLElement)) ||
+            document.body
         )}
     </>
   );

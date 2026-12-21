@@ -663,6 +663,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const hasConsolidatedClonesRef = useRef<boolean>(false);
   const healedSubtaskMilestoneIdsRef = useRef<Set<string>>(new Set());
   const purgedExpiredTrashRef = useRef<Set<string>>(new Set());
+  const purgedExpiredNotifsRef = useRef<Set<string>>(new Set());
 
   // Cross-Role Request Tickets State
   const [tickets, setTickets] = useState<Ticket[]>([]);
@@ -1662,18 +1663,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const seenSignatures = new Set<string>();
       const list: AppNotification[] = [];
 
+      // Auto-purge notifications older than 2 calendar months to keep Firebase & client memory lean
+      const twoMonthsAgoDate = new Date();
+      twoMonthsAgoDate.setMonth(twoMonthsAgoDate.getMonth() - 2);
+      const retentionCutoffMs = twoMonthsAgoDate.getTime();
+      const expiredIds: string[] = [];
+
       rawList.forEach((n) => {
         if (!n || !n.id) return;
         if (seenIds.has(n.id)) return;
         seenIds.add(n.id);
 
-        const timeWindow = Math.floor(new Date(n.createdAt).getTime() / 3000);
+        const createdMs = new Date(n.createdAt).getTime();
+        if (!Number.isNaN(createdMs) && createdMs < retentionCutoffMs) {
+          if (!purgedExpiredNotifsRef.current.has(n.id)) {
+            purgedExpiredNotifsRef.current.add(n.id);
+            expiredIds.push(n.id);
+          }
+          return;
+        }
+
+        const timeWindow = Math.floor(createdMs / 3000);
         const signature = `${(n.targetAccount || '').toLowerCase()}_${n.title}_${n.body}_${n.taskId || ''}_${timeWindow}`;
         if (seenSignatures.has(signature)) return;
         seenSignatures.add(signature);
 
         list.push(n);
       });
+
+      if (expiredIds.length > 0) {
+        const purgePayload: Record<string, null> = {};
+        expiredIds.forEach((id) => {
+          purgePayload[`${DB_ROOT_NODE}/notifications/${userAcc}/${id}`] = null;
+          if (lowerAcc !== userAcc) {
+            purgePayload[`${DB_ROOT_NODE}/notifications/${lowerAcc}/${id}`] = null;
+          }
+        });
+        update(ref(database), purgePayload).catch((err) => {
+          console.warn('Auto-purge expired notifications warning:', err);
+        });
+      }
 
       list.sort(
         (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()

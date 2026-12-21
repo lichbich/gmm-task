@@ -85,7 +85,12 @@ import { FormattedTaskTitle } from './common/FormattedTaskTitle';
 import { calculateTaskAccumulatedEffort, getTaskChainActivityLogs, findWeeklyHistoryEntry, normalizeWeekNumberForYear, getWeeklyHistoryKey, getTaskForWeekView } from '../lib/taskEffortHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
 import { ensureTaskTitlePrefix } from '../lib/taskPrefixHelper';
-import { useSyncModalUrl, getTaskRouteIdentifier, findTaskByRouteIdentifier } from '../lib/sahoUrl';
+import {
+  useSyncModalUrl,
+  getTaskRouteIdentifier,
+  findTaskByRouteIdentifier,
+  markModalTransitionPending,
+} from '../lib/sahoUrl';
 
 interface TaskDetailModalProps {
   task: Task | null;
@@ -522,12 +527,14 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
           setEditingNoteIndex(null);
           setEditingNoteText('');
           setReplyingTo(null);
+          markModalTransitionPending(500);
           onClose();
           setTimeout(callback, 180);
         },
       });
       return;
     }
+    markModalTransitionPending(500);
     onClose();
     setTimeout(callback, 180);
   };
@@ -1726,6 +1733,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                               <MentionInput
                                 as="textarea"
                                 rows={2}
+                                size="md"
                                 value={editingNoteText}
                                 onChange={setEditingNoteText}
                                 users={users}
@@ -1739,7 +1747,6 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                                   notesText,
                                 }}
                                 placeholder="Nhập nội dung ghi chú chỉnh sửa (Gõ @ để tag)..."
-                                className="w-full bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 rounded-xl p-2.5 text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 resize-none leading-relaxed"
                                 autoFocus
                               />
                               <div className="flex items-center justify-end gap-1.5">
@@ -1834,6 +1841,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                   as="textarea"
                   rows={1}
                   autoGrow
+                  size="md"
                   value={quickComment}
                   onChange={setQuickComment}
                   onKeyDown={(e) => {
@@ -1857,12 +1865,11 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                       ? `Trả lời @${replyingTo.author} (Gõ @ để tag, Shift+Enter xuống dòng)...`
                       : `Gửi ghi chú/trao đổi luồng (${currentUser?.name || 'thành viên'} - @ tag, Shift+Enter xuống dòng)...`
                   }
-                  className="w-full bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl px-3.5 py-2 text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20 resize-none leading-relaxed"
                 />
                 <button
                   type="submit"
                   disabled={!quickComment.trim()}
-                  className="h-[34px] px-4 bg-[#1890FF] hover:bg-[#40A9FF] active:bg-[#096DD9] disabled:opacity-50 text-white text-xs font-semibold rounded-[8px] shadow-sm shadow-[#1890FF]/20 transition flex items-center justify-center gap-1.5 shrink-0 active:scale-95 cursor-pointer"
+                  className="h-[36px] px-4 bg-[#1890FF] hover:bg-[#40A9FF] active:bg-[#096DD9] disabled:opacity-50 text-white text-xs font-semibold rounded-[8px] shadow-sm shadow-[#1890FF]/20 transition flex items-center justify-center gap-1.5 shrink-0 active:scale-95 cursor-pointer"
                 >
                   <Send className="w-3.5 h-3.5" />
                   <span>Gửi Phản Hồi</span>

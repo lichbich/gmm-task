@@ -18,6 +18,9 @@ import {
   ChevronDown,
   Repeat,
   Search,
+  CheckCircle2,
+  ExternalLink,
+  UserCheck,
 } from 'lucide-react';
 import { Modal } from './common/Modal';
 import { DatePicker } from './common/DatePicker';
@@ -29,6 +32,8 @@ import {
   MeetingRoomKind,
   MeetingRoomRecord,
   MeetingScheduleRecord,
+  MeetingScheduleOccurrenceState,
+  MeetingSummaryRecord,
   doesScheduleOccurOnDate,
 } from '../types/meeting';
 import { User, RoleItem, isUserDisabled, isRoleMatched } from '../types/task';
@@ -40,6 +45,9 @@ interface BookMeetingModalProps {
   initialDateStr: string; // YYYY-MM-DD
   editingSchedule?: MeetingScheduleRecord | null;
   readOnly?: boolean;
+  occurrenceState?: MeetingScheduleOccurrenceState | null;
+  linkedSummary?: MeetingSummaryRecord | null;
+  onOpenSummary?: (summary: MeetingSummaryRecord) => void;
   rooms: MeetingRoomRecord[];
   schedules: MeetingScheduleRecord[];
   users: User[];
@@ -115,6 +123,9 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
   initialDateStr,
   editingSchedule,
   readOnly = false,
+  occurrenceState = null,
+  linkedSummary = null,
+  onOpenSummary,
   rooms,
   schedules,
   users,
@@ -219,6 +230,78 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     });
     return map;
   }, [users]);
+
+  const usersByName = useMemo(() => {
+    const map = new Map<string, User>();
+    users.forEach((u) => {
+      if (u?.name) map.set(u.name.trim().toLowerCase(), u);
+    });
+    return map;
+  }, [users]);
+
+  // Compute actual attendees for completed meeting detail (merging recorded room attendance + linked AI Meeting Note)
+  const actualAttendeesList = useMemo(() => {
+    if (!readOnly || occurrenceState?.status !== 'completed') return [];
+    const results: Array<{ account?: string; name: string; user?: User; joinedAt?: number; isInvited: boolean }> = [];
+    const seen = new Set<string>();
+    const invitedSet = new Set(invitedAccounts.map((a) => a.trim().toLowerCase()));
+
+    const addAttendee = (rawAcc?: string, rawName?: string, joinedAt?: number) => {
+      let acc = (rawAcc || '').trim();
+      let name = (rawName || '').trim();
+      let user = acc ? usersByAccount.get(acc.toLowerCase()) : undefined;
+      if (!user && name) {
+        const accMatch = /@([A-Za-z0-9._-]+)/.exec(name);
+        if (accMatch) {
+          acc = acc || accMatch[1];
+          user = usersByAccount.get(accMatch[1].toLowerCase());
+        }
+        const cleanName = name.replace(/\s*\(@[^)]+\)\s*$/, '').trim();
+        if (!user) {
+          user = usersByAccount.get(cleanName.toLowerCase()) || usersByName.get(cleanName.toLowerCase());
+        }
+        name = cleanName;
+      }
+      const resolvedAcc = user?.account || acc || undefined;
+      const resolvedName = user?.name || name || resolvedAcc || '';
+      if (!resolvedName) return;
+      const dedupeKey = resolvedAcc
+        ? `acc:${resolvedAcc.toLowerCase()}`
+        : `name:${resolvedName.toLowerCase()}`;
+      if (seen.has(dedupeKey)) return;
+      seen.add(dedupeKey);
+      results.push({
+        account: resolvedAcc,
+        name: resolvedName,
+        user,
+        joinedAt,
+        isInvited: Boolean(resolvedAcc && invitedSet.has(resolvedAcc.toLowerCase())),
+      });
+    };
+
+    // 1. Recorded real-time room attendance
+    if (occurrenceState?.attended && typeof occurrenceState.attended === 'object') {
+      Object.values(occurrenceState.attended)
+        .sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0))
+        .forEach((att) => addAttendee(att.account, att.name, att.joinedAt));
+    }
+
+    // 2. Supplement from linked AI Meeting Note participants & transcript speakers
+    if (linkedSummary) {
+      (linkedSummary.participants || []).forEach((label) => addAttendee(undefined, label));
+      (linkedSummary.dialogueHighlights || []).forEach((turn) => {
+        const sp = (turn?.speaker || '').trim();
+        if (!sp) return;
+        if (sp.includes(',') && !sp.includes('(')) {
+          sp.split(',').forEach((part) => addAttendee(undefined, part));
+        } else {
+          addAttendee(undefined, sp);
+        }
+      });
+    }
+
+    return results;
+  }, [readOnly, occurrenceState, linkedSummary, invitedAccounts, usersByAccount, usersByName]);
 
   const selectedDateObj = useMemo(() => parseDateStr(date), [date]);
 
@@ -592,27 +675,34 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                 <Users className="w-4 h-4" />
               </div>
               {readOnly ? (
-                <div className="flex-1 min-w-0 min-h-[40px] px-2.5 py-1.5 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] flex items-center flex-wrap gap-1.5">
-                  {invitedAccounts.length > 0 ? (
-                    invitedAccounts.map((acc) => {
-                      const uObj = usersByAccount.get(acc.toLowerCase());
-                      const label = uObj?.name || acc;
-                      return (
-                        <span
-                          key={acc}
-                          title={`@${acc}`}
-                          className="inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full bg-[rgba(10,177,133,0.08)] dark:bg-emerald-950/40 border border-[#0AB185]/45 text-[12px] font-medium text-[#1D202A] dark:text-slate-100 max-w-[220px]"
-                        >
-                          <UserAvatar user={uObj} account={acc} size="xs" shape="circle" />
-                          <span className="truncate">{label}</span>
-                        </span>
-                      );
-                    })
-                  ) : (
-                    <span className="text-[12.5px] text-[#838899] italic px-1">
-                      Mở cho cả team
-                    </span>
+                <div className="flex-1 min-w-0 space-y-1">
+                  {occurrenceState?.status === 'completed' && (
+                    <div className="text-[11px] font-semibold text-[#838899]">
+                      Người được mời ({invitedAccounts.length})
+                    </div>
                   )}
+                  <div className="min-h-[40px] px-2.5 py-1.5 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] flex items-center flex-wrap gap-1.5">
+                    {invitedAccounts.length > 0 ? (
+                      invitedAccounts.map((acc) => {
+                        const uObj = usersByAccount.get(acc.toLowerCase());
+                        const label = uObj?.name || acc;
+                        return (
+                          <span
+                            key={acc}
+                            title={`@${acc}`}
+                            className="inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full bg-[rgba(10,177,133,0.08)] dark:bg-emerald-950/40 border border-[#0AB185]/45 text-[12px] font-medium text-[#1D202A] dark:text-slate-100 max-w-[220px]"
+                          >
+                            <UserAvatar user={uObj} account={acc} size="xs" shape="circle" />
+                            <span className="truncate">{label}</span>
+                          </span>
+                        );
+                      })
+                    ) : (
+                      <span className="text-[12.5px] text-[#838899] italic px-1">
+                        Mở cho cả team
+                      </span>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <div ref={memberBoxRef} className="relative flex-1 min-w-0">
@@ -737,6 +827,58 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
               )}
             </div>
 
+            {/* Row 2B: Actual Attendees (shown in Read-Only detail after the meeting has completed) */}
+            {readOnly && occurrenceState?.status === 'completed' && (
+              <div className="flex items-start gap-3">
+                <div className="w-6 h-10 flex items-center justify-center text-[#1890FF] shrink-0">
+                  <UserCheck className="w-4 h-4" />
+                </div>
+                <div className="flex-1 min-w-0 space-y-1">
+                  <div className="text-[11px] font-semibold text-[#1890FF]">
+                    Người đã tham gia họp ({actualAttendeesList.length})
+                  </div>
+                  <div className="min-h-[40px] px-2.5 py-1.5 rounded-[8px] border border-[#BAE0FF] dark:border-[#1890FF]/35 bg-[#F0F7FF]/55 dark:bg-[#1890FF]/10 flex items-center flex-wrap gap-1.5">
+                    {actualAttendeesList.length > 0 ? (
+                      actualAttendeesList.map((att) => (
+                        <span
+                          key={att.account || att.name}
+                          title={[
+                            att.account ? `@${att.account}` : att.name,
+                            att.joinedAt
+                              ? `Vào lúc ${new Date(att.joinedAt).toLocaleTimeString('vi-VN', {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}`
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                          className="inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full bg-white dark:bg-[#202124] border border-[#1890FF]/35 text-[12px] font-medium text-[#1D202A] dark:text-slate-100 max-w-[230px]"
+                        >
+                          <UserAvatar
+                            user={att.user}
+                            account={att.account || att.name}
+                            size="xs"
+                            shape="circle"
+                          />
+                          <span className="truncate">{att.name}</span>
+                          {invitedAccounts.length > 0 && !att.isInvited && (
+                            <span className="text-[9.5px] font-semibold px-1.5 py-0.2 rounded-full bg-[rgba(24,144,255,0.12)] text-[#1890FF] shrink-0">
+                              Tham gia thêm
+                            </span>
+                          )}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-[12px] text-[#838899] italic px-1">
+                        Chưa ghi nhận thành viên tham gia.
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Row 3: Date | Start | End (+ Suggested Times & Recurrence in edit/create mode) */}
             <div className="flex items-start gap-3">
               <div className="w-6 h-10 flex items-center justify-center text-[#838899] shrink-0">
@@ -755,11 +897,30 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                       {endTime}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="h-6 px-2.5 rounded-full bg-[rgba(10,177,133,0.12)] border border-[#0AB185]/40 text-[#088E6A] dark:text-emerald-300 text-[11px] font-semibold inline-flex items-center gap-1">
                       <Repeat className="w-3 h-3" />
                       <span>{recurrenceText}</span>
                     </span>
+                    {occurrenceState?.status === 'completed' ? (
+                      <span className="h-6 px-2.5 rounded-full bg-[#F3F4F7] dark:bg-[#292A2D] border border-[#E8E9EF] dark:border-[#3C4043] text-[#5C6070] dark:text-[#BDC1C6] text-[11px] font-semibold inline-flex items-center gap-1">
+                        <CheckCircle2 className="w-3 h-3 text-[#1890FF]" />
+                        <span>
+                          Đã kết thúc
+                          {occurrenceState.endedAt
+                            ? ` lúc ${new Date(occurrenceState.endedAt).toLocaleTimeString('vi-VN', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}`
+                            : ''}
+                        </span>
+                      </span>
+                    ) : occurrenceState?.status === 'in-progress' ? (
+                      <span className="h-6 px-2.5 rounded-full bg-[rgba(24,144,255,0.12)] border border-[#1890FF]/40 text-[#1890FF] text-[11px] font-semibold inline-flex items-center gap-1.5">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#1890FF] animate-pulse" />
+                        <span>Đang diễn ra</span>
+                      </span>
+                    ) : null}
                   </div>
                 </div>
               ) : (
@@ -976,6 +1137,47 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                 </div>
               )}
             </div>
+            {/* Linked Meeting Note Card (when meeting is completed and has an attached AI Meeting Note) */}
+            {readOnly && occurrenceState?.status === 'completed' && linkedSummary && (
+              <div className="flex items-start gap-3">
+                <div className="w-6 h-10 flex items-center justify-center text-[#1890FF] shrink-0">
+                  <CheckCircle2 className="w-4 h-4" />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenSummary?.(linkedSummary)}
+                  className="flex-1 min-w-0 p-3 rounded-[10px] border border-[#BAE0FF] dark:border-[#1890FF]/35 bg-[#F0F7FF]/70 dark:bg-[#1890FF]/12 hover:bg-[#E6F4FF]/80 dark:hover:bg-[#1890FF]/20 text-left space-y-1 transition cursor-pointer group"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-bold text-[#1890FF] inline-flex items-center gap-1.5">
+                      <FileText className="w-3.5 h-3.5 shrink-0" />
+                      <span>Biên bản cuộc họp AI đã gắn</span>
+                    </span>
+                    <span className="text-[11px] font-semibold text-[#1890FF] inline-flex items-center gap-1 shrink-0 group-hover:underline">
+                      <span>Xem biên bản</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#5B6070] dark:text-slate-300 flex items-center gap-2 tabular-nums">
+                    <span>
+                      {new Date(linkedSummary.createdAt).toLocaleTimeString('vi-VN', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                    {linkedSummary.durationSec ? (
+                      <span>· {Math.max(1, Math.round(linkedSummary.durationSec / 60))} phút</span>
+                    ) : null}
+                    <span>· {linkedSummary.roomTitle}</span>
+                  </div>
+                  {linkedSummary.summary && (
+                    <p className="text-[11.5px] text-[#5B6070] dark:text-slate-300 line-clamp-2 leading-relaxed">
+                      {linkedSummary.summary}
+                    </p>
+                  )}
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Bottom Row: Subtle Creator info in Read-Only mode, OR Cancel / Submit in Edit/Create mode */}

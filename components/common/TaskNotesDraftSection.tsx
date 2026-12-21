@@ -143,6 +143,7 @@ export const TaskNotesDraftSection: React.FC<TaskNotesDraftSectionProps> = ({
           as="textarea"
           rows={1}
           autoGrow
+          size="md"
           value={draftInput}
           onChange={onChangeDraftInput}
           onKeyDown={(e) => {
@@ -160,13 +161,12 @@ export const TaskNotesDraftSection: React.FC<TaskNotesDraftSectionProps> = ({
             notesText: notes,
           }}
           placeholder={`Gửi ghi chú/trao đổi luồng (${currentUser?.name || 'thành viên'} - @ tag, Shift+Enter xuống dòng)...`}
-          className="w-full bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-700 rounded-[10px] px-3.5 py-2 text-xs text-[#1D202A] dark:text-slate-100 placeholder-[#838899] dark:placeholder-slate-500 focus:outline-none focus:border-[#1890FF] focus:ring-2 focus:ring-[#1890FF]/15 transition resize-none leading-relaxed"
         />
         <button
           type="button"
           onClick={handleSendNote}
           disabled={!draftInput.trim()}
-          className="h-[34px] px-3.5 bg-[#1890FF] hover:bg-[#40A9FF] active:bg-[#096DD9] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-[8px] shadow-xs transition inline-flex items-center justify-center gap-1.5 shrink-0 active:scale-95 cursor-pointer"
+          className="h-[36px] px-3.5 bg-[#1890FF] hover:bg-[#40A9FF] active:bg-[#096DD9] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-[8px] shadow-xs transition inline-flex items-center justify-center gap-1.5 shrink-0 active:scale-95 cursor-pointer"
         >
           <Send className="w-3.5 h-3.5" />
           <span>Gửi</span>

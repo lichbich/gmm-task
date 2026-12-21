@@ -401,21 +401,31 @@ html.dark .text-cyan-800 {
 }
 
 /* Form Inputs, Dropdowns & Modals */
-html.dark input[type="text"],
-html.dark input[type="number"],
-html.dark input[type="password"],
-html.dark textarea,
+html.dark input[type="text"]:not(.saho-input-inner),
+html.dark input[type="number"]:not(.saho-input-inner),
+html.dark input[type="password"]:not(.saho-input-inner),
+html.dark textarea:not(.saho-input-inner),
 html.dark select {
   background-color: #1b1b1c !important;
   color: #e8eaed !important;
   border-color: #3c4043 !important;
 }
 
-html.dark input:focus,
-html.dark textarea:focus,
+html.dark input:not(.saho-input-inner):focus,
+html.dark textarea:not(.saho-input-inner):focus,
 html.dark select:focus {
   background-color: #202124 !important;
   border-color: #8ab4f8 !important;
+}
+
+/* Keep SahoInput inner bare control transparent inside its Figma .saho-input-shell wrapper */
+html.dark input.saho-input-inner,
+html.dark textarea.saho-input-inner,
+html.dark input.saho-input-inner:focus,
+html.dark textarea.saho-input-inner:focus {
+  background-color: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
 }
 
 html.dark input::placeholder,
@@ -889,7 +899,7 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
     position: fixed !important;
     top: var(--popover-top, 64px) !important;
     left: var(--popover-left, auto) !important;
-    max-height: var(--popover-max-height, 540px) !important;
+    max-height: var(--popover-max-height, 780px) !important;
     right: auto !important;
   }
 }
@@ -1231,9 +1241,9 @@ input[type="password"]::-ms-clear {
   display: none;
 }
 
-.dark input:focus,
+.dark input:not(.saho-input-inner):focus,
 .dark select:focus,
-.dark textarea:focus {
+.dark textarea:not(.saho-input-inner):focus {
   border-color: #8ab4f8 !important;
   box-shadow: 0 0 0 3px rgba(138, 180, 248, 0.18) !important;
 }

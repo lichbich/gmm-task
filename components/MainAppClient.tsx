@@ -18,6 +18,8 @@ import { UserManagementView } from './UserManagementView';
 import { ResourceManagerView } from './ResourceManagerView';
 import { MeetingsView } from './MeetingsView';
 import { FloatingMeetingBar } from './FloatingMeetingBar';
+import { TodayMeetingBanner } from './TodayMeetingBanner';
+import { GlobalSearchModal, GlobalSearchFilter, openGlobalSearch } from './GlobalSearchModal';
 import { TaskModal } from './TaskModal';
 import { TaskDetailModal } from './TaskDetailModal';
 import { TaskDiscussionModal } from './TaskDiscussionModal';
@@ -128,6 +130,7 @@ function MainApp() {
   });
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+  const [profileTargetAccount, setProfileTargetAccount] = useState<string | null>(null);
   const [loginOverlayActive, setLoginOverlayActive] = useState(false);
   const [workspaceRevealed, setWorkspaceRevealed] = useState(true);
 
@@ -238,6 +241,12 @@ function MainApp() {
   const handleSelectTaskFromNotification = useCallback(
     (targetId: string, notif?: any) => {
       const cleanId = targetId ? String(targetId).trim() : '';
+
+      // Check if this is a Meeting Invite notification
+      if (notif?.url && String(notif.url).startsWith('/meetings')) {
+        setActiveMainSection('meetings');
+        return;
+      }
 
       // Check if this is a Ticket notification
       const isTicket =
@@ -566,7 +575,13 @@ function MainApp() {
 
       const m = parsed.modal;
       if (m.kind === 'profile') {
+        setProfileTargetAccount(m.id || null);
         setIsProfileModalOpen(true);
+        return;
+      }
+
+      if (m.kind === 'search') {
+        openGlobalSearch(m.filter as GlobalSearchFilter | undefined, m.query);
         return;
       }
 
@@ -626,7 +641,14 @@ function MainApp() {
     const m = parsed.modal;
     if (m.kind === 'profile') {
       deepLinkConsumedRef.current = true;
+      setProfileTargetAccount(m.id || null);
       setIsProfileModalOpen(true);
+      return;
+    }
+
+    if (m.kind === 'search') {
+      deepLinkConsumedRef.current = true;
+      openGlobalSearch(m.filter as GlobalSearchFilter | undefined, m.query);
       return;
     }
 
@@ -729,7 +751,10 @@ function MainApp() {
             onToggleCollapsed={handleToggleSidebarCollapsed}
             mobileOpen={mobileSidebarOpen}
             onCloseMobile={() => setMobileSidebarOpen(false)}
-            onOpenProfile={() => setIsProfileModalOpen(true)}
+            onOpenProfile={() => {
+              setProfileTargetAccount(null);
+              setIsProfileModalOpen(true);
+            }}
           />
 
           <div
@@ -747,19 +772,33 @@ function MainApp() {
               onChangeAwardsSubTab={handleSetAwardsSubTab}
               onSelectTask={handleSelectTaskFromNotification}
               onCreateTask={() => handleOpenTaskModal()}
+              onOpenGlobalSearch={() => openGlobalSearch()}
               onOpenWhatsNew={() => setIsWhatsNewOpen(true)}
               onOpenMobileMenu={() => setMobileSidebarOpen(true)}
               isProfileModalOpenExternal={isProfileModalOpen}
               setIsProfileModalOpenExternal={setIsProfileModalOpen}
+              profileTargetAccount={profileTargetAccount}
+              setProfileTargetAccount={setProfileTargetAccount}
             />
 
             <main
               className={`flex-1 w-full transition-opacity duration-500 ease-out ${
                 activeMainSection === 'meetings'
-                  ? 'max-w-none px-3 sm:px-4 lg:px-5 py-3'
+                  ? 'max-w-none px-3 sm:px-4 lg:px-5 py-3 space-y-3'
                   : 'max-w-[1440px] mx-auto p-3 sm:p-5 lg:p-6 space-y-4 sm:space-y-5 pb-24 md:pb-8'
               } ${workspaceRevealed ? 'opacity-100' : 'opacity-0'}`}
             >
+              {/* Today's Invited Meeting Reminder Slim Banner (Phương án 2) */}
+              {canUseMeetingsForSession && (
+                <TodayMeetingBanner
+                  onOpenMeetingsTab={() => handleSetActiveMainSection('meetings')}
+                  onJoinRoomAndNavigate={(roomId) => {
+                    setInitialMeetingRoomId(roomId);
+                    handleSetActiveMainSection('meetings');
+                  }}
+                />
+              )}
+
               {/* MAIN SECTION 1: TASK MANAGEMENT */}
               {activeMainSection === 'tasks' && (
                 <div>
@@ -950,6 +989,38 @@ function MainApp() {
             onClose={() => {
               markCurrentWhatsNewSeen();
               setIsWhatsNewOpen(false);
+            }}
+          />
+
+          {/* System-wide Global Search Command Palette (Ctrl + K — isolated state for zero MainApp re-render!) */}
+          <GlobalSearchModal
+            onSelectTask={(task) => setSelectedTaskForDetail(task)}
+            onSelectTicket={(ticket) => {
+              handleSetActiveMainSection('tasks');
+              handleSetActiveTaskTab('tickets');
+              setSelectedTicketIdForView(ticket.id);
+            }}
+            onSelectMilestone={() => {
+              handleSetActiveMainSection('tasks');
+              handleSetActiveTaskTab('milestones');
+            }}
+            onSelectRoom={(room) => {
+              setInitialMeetingRoomId(room.id);
+              handleSetActiveMainSection('meetings');
+            }}
+            onOpenMeetingsSchedule={() => {
+              handleSetActiveMainSection('meetings');
+            }}
+            onSelectUser={(user) => {
+              setProfileTargetAccount(user.account);
+              setIsProfileModalOpen(true);
+            }}
+            onSelectResource={(res) => {
+              if (res.primaryLink) {
+                window.open(res.primaryLink, '_blank', 'noopener,noreferrer');
+              } else {
+                handleSetActiveMainSection('resources');
+              }
             }}
           />
         </div>

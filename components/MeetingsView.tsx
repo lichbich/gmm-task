@@ -11,18 +11,23 @@ import {
   MeetingSummaryRecord,
   MeetingScheduleRecord,
   doesScheduleOccurOnDate,
+  findMatchingSummaryForSchedule,
+  getActiveScheduleForRoom,
 } from '../types/meeting';
 import { BookMeetingModal } from './BookMeetingModal';
 import { MeetingNoteDetailModal } from './MeetingNoteDetailModal';
 import { MeetingRoomDetailModal } from './MeetingRoomDetailModal';
+import { MeetingWhiteboard } from './MeetingWhiteboard';
 import { useSwipeDownToClose } from '../hooks/useSwipeDownToClose';
-import { isUserAdminOrPM, Specialization } from '../types/task';
+import { isUserAdminOrPM, Specialization, User, getUserRoleColorClass } from '../types/task';
 import { UserAvatar } from './common/UserAvatar';
-import { SahoStatusTag } from './common/SahoControls';
+import { MentionInput } from './common/MentionInput';
+import { ChatLinkMetadataCard, extractUniqueUrls } from './common/ChatLinkMetadataCard';
+import { SahoStatusTag, SahoTooltip } from './common/SahoControls';
 import { Modal } from './common/Modal';
 import { Dropdown } from './common/Dropdown';
 import { ActionMenu, ActionMenuItem } from './common/ActionMenu';
-import { pushPageUrl } from '../lib/sahoUrl';
+import { pushPageUrl, subscribeSahoRoutePopState } from '../lib/sahoUrl';
 import {
   Video,
   VideoOff,
@@ -68,6 +73,7 @@ import {
   MapPin,
   Info,
   Pencil,
+  PenTool,
   RefreshCw,
   Upload,
   Download,
@@ -202,26 +208,79 @@ const StreamVideo: React.FC<{
   );
 };
 
-// Render message text with clickable URLs
-function renderMessageWithLinks(text: string, isSelf: boolean) {
-  const urlRegex = /(https?:\/\/[^\s]+)/g;
-  const parts = text.split(urlRegex);
+// Render chat message body with @mentions and clickable links adapted to bubble contrast
+function renderChatMessageContent(text: string, isSelf: boolean, users: User[]): React.ReactNode {
+  if (!text) return null;
+  const parts = text.split(
+    /(\[[^\]]+\]\s*\(https?:\/\/[^\s\)]+\)|@[a-zA-Z0-9._-]+|https?:\/\/[^\s\)<>"]+)/gi
+  );
+
   return parts.map((part, idx) => {
-    if (urlRegex.test(part)) {
+    if (!part) return null;
+
+    const mdLinkMatch = part.match(/^\[([^\]]+)\]\s*\((https?:\/\/[^\s\)]+)\)$/i);
+    if (mdLinkMatch) {
       return (
         <a
-          key={idx}
-          href={part}
+          key={`md-${idx}`}
+          href={mdLinkMatch[2]}
           target="_blank"
           rel="noopener noreferrer"
-          className={`underline break-all ${isSelf ? 'text-white/95 hover:text-white' : 'text-[#1890FF] hover:text-[#40A9FF]'
-            }`}
+          className={`underline underline-offset-2 font-medium break-all ${
+            isSelf ? 'text-white/95 hover:text-white' : 'text-[#1890FF] hover:text-[#40A9FF]'
+          }`}
+          title={mdLinkMatch[2]}
         >
-          {part}
+          {mdLinkMatch[1]}
         </a>
       );
     }
-    return <React.Fragment key={idx}>{part}</React.Fragment>;
+
+    if (part.startsWith('@') && part.length > 1) {
+      const accountToken = part.slice(1);
+      const matchedUser = users.find(
+        (u) => u.account && u.account.toLowerCase() === accountToken.toLowerCase()
+      );
+      if (matchedUser) {
+        return (
+          <span
+            key={`mention-${idx}`}
+            className={
+              isSelf
+                ? 'font-bold bg-white/20 text-white px-1 py-0.2 rounded-[4px] inline-block'
+                : `font-bold inline-block ${getUserRoleColorClass(matchedUser.role)}`
+            }
+            title={`${matchedUser.name} (@${matchedUser.account})`}
+          >
+            @{matchedUser.account}
+          </span>
+        );
+      }
+    }
+
+    if (/^https?:\/\/[^\s\)<>"]+$/i.test(part)) {
+      const match = part.match(/^(https?:\/\/[^\s\)<>"]+?)([.,;:!?]*)$/);
+      const url = match ? match[1] : part;
+      const trailing = match ? match[2] : '';
+      return (
+        <React.Fragment key={`url-${idx}`}>
+          <a
+            href={url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={`underline underline-offset-2 break-all ${
+              isSelf ? 'text-white/95 hover:text-white' : 'text-[#1890FF] hover:text-[#40A9FF]'
+            }`}
+            title={url}
+          >
+            {url}
+          </a>
+          {trailing}
+        </React.Fragment>
+      );
+    }
+
+    return <React.Fragment key={`txt-${idx}`}>{part}</React.Fragment>;
   });
 }
 
@@ -232,9 +291,10 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   onNavigateToWorkSchedules,
   onCreateTaskFromActionItem,
 }) => {
-  const { currentUser, users, roles, milestones, tasks, confirmDialog } = useApp();
+  const { currentUser, users, roles, milestones, tasks, weeklyArchives, confirmDialog } = useApp();
   const {
     rooms,
+    isRoomsLoaded,
     summaries,
     schedules,
     activeRoomId,
@@ -254,12 +314,17 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     remoteMediaMap,
     speakingPeerIds,
     audioDevices,
+    audioOutputDevices,
     videoDevices,
     selectedAudioDeviceId,
+    selectedAudioOutputDeviceId,
     selectedVideoDeviceId,
+    canSelectAudioOutput,
     refreshMediaDevices,
     selectAudioDevice,
+    selectAudioOutputDevice,
     selectVideoDevice,
+    testSpeakerOutput,
     micVolume,
     micInputLevel,
     isAiNoiseSuppression,
@@ -296,6 +361,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     toggleHandRaise,
     sendChatMessage,
     updateSharedNotes,
+    setRoomWhiteboardOpen,
     startLocalRecording,
     stopLocalRecording,
     toggleAiAudioCapture,
@@ -309,6 +375,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     createSchedule,
     updateSchedule,
     deleteSchedule,
+    completeSchedule,
+    reopenSchedule,
   } = useMeeting();
 
   // Lobby states
@@ -352,6 +420,19 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       setCalendarMonth(new Date(now.getFullYear(), now.getMonth(), 1));
       if (!roomContext) {
         setViewingSummary(record);
+      } else {
+        const activeSched = getActiveScheduleForRoom(roomContext.id, schedules, Date.now());
+        if (activeSched) {
+          confirmDialog({
+            title: 'Đã tạo biên bản họp — Kết thúc lịch họp?',
+            message: `Biên bản họp AI đã được tạo cho "${activeSched.schedule.topic}". Đánh dấu cuộc họp này đã kết thúc và gắn biên bản vào lịch họp ngay bây giờ? (Thành viên muốn ở lại phòng trao đổi riêng vẫn giữ kết nối bình thường.)`,
+            confirmText: 'Kết thúc & Gắn biên bản',
+            cancelText: 'Vẫn đang họp',
+            type: 'info',
+            onConfirm: () =>
+              completeSchedule(activeSched.schedule.id, activeSched.dateKey, record.id),
+          });
+        }
       }
     }
   };
@@ -359,6 +440,16 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   const handleToggleAiRecord = async () => {
     const result = await toggleAiAudioCapture();
     if (result === 'stopped-with-audio') {
+      const activeSched = activeRoom
+        ? getActiveScheduleForRoom(activeRoom.id, schedules, Date.now())
+        : null;
+      if (activeSched) {
+        setEndScheduleSuggestion({
+          schedule: activeSched.schedule,
+          dateKey: activeSched.dateKey,
+          reasonText: 'Đã dừng AI Record',
+        });
+      }
       confirmDialog({
         title: 'Tải bản ghi âm AI Record?',
         message:
@@ -370,6 +461,51 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
           downloadAiRecording();
         },
       });
+    }
+  };
+
+  const handleStopLocalRecordingWithPrompt = () => {
+    stopLocalRecording();
+    const activeSched = activeRoom
+      ? getActiveScheduleForRoom(activeRoom.id, schedules, Date.now())
+      : null;
+    if (activeSched) {
+      const matchedSum = findMatchingSummaryForSchedule(
+        activeSched.schedule,
+        activeSched.dateKey,
+        summaries
+      );
+      confirmDialog({
+        title: 'Đã dừng ghi hình — Kết thúc lịch họp?',
+        message: matchedSum
+          ? `Bạn vừa dừng ghi hình cuộc họp "${activeSched.schedule.topic}". Đánh dấu lịch họp đã kết thúc và gắn biên bản họp tương ứng ngay bây giờ? (Mọi người vẫn có thể ở lại phòng nói chuyện riêng.)`
+          : `Bạn vừa dừng ghi hình cuộc họp "${activeSched.schedule.topic}". Đánh dấu lịch họp này đã kết thúc ngay bây giờ? (Mọi người vẫn có thể ở lại phòng nói chuyện riêng.)`,
+        confirmText: 'Kết thúc lịch họp',
+        cancelText: 'Vẫn đang họp',
+        type: 'info',
+        onConfirm: () =>
+          completeSchedule(activeSched.schedule.id, activeSched.dateKey, matchedSum?.id),
+      });
+    }
+  };
+
+  const handleGenerateAiSummaryWithPrompt = async () => {
+    const targetRoomId = activeRoom?.id;
+    const record = await generateAiSummary();
+    if (record && targetRoomId) {
+      setEndScheduleSuggestion(null);
+      const activeSched = getActiveScheduleForRoom(targetRoomId, schedules, Date.now());
+      if (activeSched) {
+        confirmDialog({
+          title: 'Đã tạo biên bản họp — Kết thúc lịch họp?',
+          message: `Biên bản họp AI đã được tạo cho "${activeSched.schedule.topic}". Đánh dấu cuộc họp này đã kết thúc và gắn biên bản vào lịch họp ngay bây giờ? (Thành viên muốn ở lại phòng trao đổi riêng vẫn giữ kết nối bình thường.)`,
+          confirmText: 'Kết thúc & Gắn biên bản',
+          cancelText: 'Vẫn đang họp',
+          type: 'info',
+          onConfirm: () =>
+            completeSchedule(activeSched.schedule.id, activeSched.dateKey, record.id),
+        });
+      }
     }
   };
 
@@ -423,6 +559,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
   const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
+  const [isWhiteboardHiddenLocally, setIsWhiteboardHiddenLocally] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [localNotesDraft, setLocalNotesDraft] = useState('');
   const [callElapsedSec, setCallElapsedSec] = useState(0);
@@ -430,7 +567,16 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   const [isStageFullscreen, setIsStageFullscreen] = useState(false);
   const [isCssFullscreen, setIsCssFullscreen] = useState(false);
   const [showFsControls, setShowFsControls] = useState(true);
+  const [nowClockMs, setNowClockMs] = useState<number>(() => Date.now());
+  const [endScheduleSuggestion, setEndScheduleSuggestion] = useState<{
+    schedule: MeetingScheduleRecord;
+    dateKey: string;
+    summaryId?: string;
+    reasonText: string;
+  } | null>(null);
   const fsHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isHoveringFsDockRef = useRef<boolean>(false);
+  const lastFsMousePosRef = useRef<{ x: number; y: number } | null>(null);
   const isInFullscreen = isStageFullscreen || isCssFullscreen;
 
   const { sheetStyle: sidePanelSwipeStyle, swipeHandlers: sidePanelSwipeHandlers } =
@@ -443,6 +589,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const lastRemoteNotesRef = useRef<string>('');
   const autoJoinedInitialRef = useRef<string | null>(null);
+  const isSyncingRoomFromPopRef = useRef<boolean>(false);
 
   const usersByAccountMap = useMemo(() => {
     const map = new Map<string, (typeof users)[number]>();
@@ -458,25 +605,108 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     return map;
   }, [milestones]);
 
-  // Handle deep-link `/meetings/:roomId`
+  // Reset local whiteboard dismiss when switching rooms or when a new whiteboard session is opened
   useEffect(() => {
-    if (!isActive || !initialRoomId) return;
+    setIsWhiteboardHiddenLocally(false);
+  }, [activeRoomId, activeRoom?.whiteboardMeta?.openedAt]);
+
+  // Handle deep-link `/meetings/:roomId` (and reset guard whenever initialRoomId clears)
+  useEffect(() => {
+    if (!initialRoomId) {
+      autoJoinedInitialRef.current = null;
+      return;
+    }
+    if (!isActive) return;
+    if (!isRoomsLoaded && rooms.length === 0) return;
     if (autoJoinedInitialRef.current === initialRoomId) return;
     autoJoinedInitialRef.current = initialRoomId;
-    const found = rooms.find((r) => r.id === initialRoomId);
-    joinRoom(initialRoomId, found);
+    if (activeRoomId === initialRoomId) {
+      setIsRoomMinimized(false);
+    } else {
+      const found = rooms.find((r) => r.id === initialRoomId);
+      joinRoom(initialRoomId, found);
+    }
     onClearInitialRoomId?.();
-  }, [isActive, initialRoomId, rooms, joinRoom, onClearInitialRoomId]);
+  }, [
+    isActive,
+    initialRoomId,
+    isRoomsLoaded,
+    rooms,
+    activeRoomId,
+    setIsRoomMinimized,
+    joinRoom,
+    onClearInitialRoomId,
+  ]);
+
+  // Sync Browser Back / Forward (`popstate`) between `/meetings` (lobby) and `/meetings/:roomId` (in-room)
+  useEffect(() => {
+    return subscribeSahoRoutePopState(({ parsed }) => {
+      if (parsed.modal) return;
+      if (parsed.section !== 'meetings') return;
+      isSyncingRoomFromPopRef.current = true;
+      if (!parsed.meetingRoomId) {
+        // Back from `/meetings/:roomId` -> `/meetings`: minimize active room so UI immediately shows room list!
+        if (activeRoomId && !isRoomMinimized) {
+          setIsRoomMinimized(true);
+        }
+      } else if (parsed.meetingRoomId === activeRoomId) {
+        // Forward back into `/meetings/:roomId`: immediately restore the room!
+        if (isRoomMinimized) {
+          setIsRoomMinimized(false);
+        }
+      } else {
+        const found = rooms.find((r) => r.id === parsed.meetingRoomId);
+        joinRoom(parsed.meetingRoomId, found);
+      }
+      queueMicrotask(() => {
+        isSyncingRoomFromPopRef.current = false;
+      });
+    });
+  }, [activeRoomId, isRoomMinimized, setIsRoomMinimized, rooms, joinRoom]);
 
   // Sync URL cleanly when entering, minimizing, or exiting a room while on Meetings tab
+  // (Never clobber an open modal route like `/search`, `/profile/...`, or `/task/...`)
   useEffect(() => {
-    if (!isActive) return;
+    if (!isActive || isSyncingRoomFromPopRef.current) return;
+    if (typeof window !== 'undefined') {
+      const p = window.location.pathname.toLowerCase();
+      if (!p.startsWith('/meetings') && !p.startsWith('/meeting')) {
+        return;
+      }
+    }
     if (activeRoomId && !isRoomMinimized) {
-      pushPageUrl(`/meetings/${encodeURIComponent(activeRoomId)}`, `${activeRoom?.title || 'Phòng Họp'} — Saho Task`);
+      pushPageUrl(
+        `/meetings/${encodeURIComponent(activeRoomId)}`,
+        `${activeRoom?.title || 'Phòng Họp'} — Saho Task`
+      );
     } else {
       pushPageUrl('/meetings', 'Phòng Họp — Saho Task');
     }
   }, [isActive, activeRoomId, isRoomMinimized, activeRoom?.title]);
+
+  // Tick every 15s so scheduled meetings start right at configured startTime
+  useEffect(() => {
+    const id = setInterval(() => setNowClockMs(Date.now()), 15_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const activeRoomSchedule = useMemo(
+    () => (activeRoom ? getActiveScheduleForRoom(activeRoom.id, schedules, nowClockMs) : null),
+    [activeRoom, schedules, nowClockMs]
+  );
+
+  // Clear end-schedule suggestion banner if room changes or schedule becomes completed
+  useEffect(() => {
+    if (!endScheduleSuggestion) return;
+    if (!activeRoom || activeRoom.id !== endScheduleSuggestion.schedule.roomId) {
+      setEndScheduleSuggestion(null);
+      return;
+    }
+    const latest = schedules.find((s) => s.id === endScheduleSuggestion.schedule.id);
+    if (!latest || latest.completedOccurrences?.[endScheduleSuggestion.dateKey]?.status === 'completed') {
+      setEndScheduleSuggestion(null);
+    }
+  }, [activeRoom, schedules, endScheduleSuggestion]);
 
   // Sync shared notes from Firebase into local textarea when updated by someone else
   useEffect(() => {
@@ -511,6 +741,26 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     }
   }, [chatMessages.length, sideTab]);
 
+  // Prioritize room participants & recent chatters in @mention autocomplete
+  const chatMentionActiveChatters = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const addAcc = (acc?: string) => {
+      if (!acc) return;
+      const lower = acc.trim().toLowerCase();
+      if (!lower || seen.has(lower)) return;
+      seen.add(lower);
+      ordered.push(acc.trim());
+    };
+    if (activeRoom?.participants) {
+      Object.values(activeRoom.participants).forEach((p) => addAcc(p.account));
+    }
+    for (let i = chatMessages.length - 1; i >= 0; i--) {
+      addAcc(chatMessages[i].senderAccount);
+    }
+    return ordered;
+  }, [activeRoom?.participants, chatMessages]);
+
   // Listen to fullscreen exit via Esc (plus Escape key for CSS fullscreen fallback on iOS)
   useEffect(() => {
     const onFsChange = () => {
@@ -533,14 +783,19 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
 
   const scheduleFsControlsHide = () => {
     if (fsHideTimerRef.current) clearTimeout(fsHideTimerRef.current);
+    if (isHoveringFsDockRef.current) return;
     fsHideTimerRef.current = setTimeout(() => {
-      setShowFsControls(false);
-    }, 3800);
+      if (!isHoveringFsDockRef.current) {
+        setShowFsControls(false);
+      }
+    }, 3200);
   };
 
   useEffect(() => {
     if (!isInFullscreen) {
       if (fsHideTimerRef.current) clearTimeout(fsHideTimerRef.current);
+      isHoveringFsDockRef.current = false;
+      lastFsMousePosRef.current = null;
       setShowFsControls(true);
       return;
     }
@@ -551,8 +806,31 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     };
   }, [isInFullscreen]);
 
-  const handleFullscreenStageTap = () => {
+  // Desktop: moving the mouse in fullscreen immediately reveals controls & resets auto-hide timer
+  const handleFullscreenPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isInFullscreen) return;
+    if (e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
+    const prev = lastFsMousePosRef.current;
+    if (prev && Math.abs(prev.x - e.clientX) < 3 && Math.abs(prev.y - e.clientY) < 3) {
+      return;
+    }
+    lastFsMousePosRef.current = { x: e.clientX, y: e.clientY };
+    setShowFsControls(true);
+    scheduleFsControlsHide();
+  };
+
+  // Mobile / Touch: tapping fullscreen stage toggles controls; Desktop: clicking keeps/reveals controls
+  const handleFullscreenStageTap = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isInFullscreen) return;
+    const isFinePointer =
+      typeof window !== 'undefined' &&
+      window.matchMedia &&
+      window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+    if (isFinePointer && e.detail > 0) {
+      setShowFsControls(true);
+      scheduleFsControlsHide();
+      return;
+    }
     setShowFsControls((prev) => {
       const next = !prev;
       if (next) {
@@ -639,8 +917,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     }
   };
 
-  const handleSendChat = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSendChat = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     if (!chatInput.trim()) return;
     const text = chatInput;
     setChatInput('');
@@ -710,6 +988,23 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       ? participantsList.find((p) => p.peerId === pinnedPeerId) || null
       : null;
 
+    const isRoomWhiteboardOpen = Boolean(activeRoom.whiteboardMeta?.isOpen);
+    const isWhiteboardVisible =
+      isRoomWhiteboardOpen && !isWhiteboardHiddenLocally && !pinnedPeer;
+
+    const handleToggleWhiteboardDock = async () => {
+      if (!isRoomWhiteboardOpen) {
+        setPinnedPeerId(null);
+        setIsWhiteboardHiddenLocally(false);
+        await setRoomWhiteboardOpen(true);
+      } else if (isWhiteboardHiddenLocally || pinnedPeer) {
+        setPinnedPeerId(null);
+        setIsWhiteboardHiddenLocally(false);
+      } else {
+        await setRoomWhiteboardOpen(false);
+      }
+    };
+
     // Active screen sharers ordered stably by join time
     const screenSharers = participantsList
       .filter((p) => Boolean(getScreenStreamForPeer(p)))
@@ -752,7 +1047,10 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     let bottomStripPeers: MeetingParticipant[] = [];
     let isSplitScreenMode = false;
 
-    if (pinnedPeer) {
+    if (isWhiteboardVisible) {
+      mainStagePeers = [];
+      bottomStripPeers = sortBottomStripPeers(participantsList);
+    } else if (pinnedPeer) {
       mainStagePeers = [pinnedPeer];
       bottomStripPeers = sortBottomStripPeers(
         participantsList.filter((p) => p.peerId !== pinnedPeer.peerId)
@@ -826,6 +1124,42 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       : undefined;
 
     const roomSummaries = summaries.filter((s) => s.roomId === activeRoom.id);
+
+    const speakerDeviceItems: ActionMenuItem[] = canSelectAudioOutput
+      ? [
+          {
+            key: '__default_speaker__',
+            label: 'Mặc định hệ thống',
+            icon: <Volume2 className="w-3.5 h-3.5" />,
+            active: !selectedAudioOutputDeviceId,
+            badge: !selectedAudioOutputDeviceId ? (
+              <Check className="w-3.5 h-3.5 text-[#1890FF]" />
+            ) : undefined,
+            onClick: () => selectAudioOutputDevice(''),
+          },
+          ...audioOutputDevices
+            .filter((d) => Boolean(d.deviceId && d.deviceId.trim()))
+            .map((d, idx) => ({
+              key: d.deviceId,
+              label: d.label || `Loa ${idx + 1}`,
+              icon: <Volume2 className="w-3.5 h-3.5" />,
+              active: selectedAudioOutputDeviceId === d.deviceId,
+              badge:
+                selectedAudioOutputDeviceId === d.deviceId ? (
+                  <Check className="w-3.5 h-3.5 text-[#1890FF]" />
+                ) : undefined,
+              onClick: () => selectAudioOutputDevice(d.deviceId),
+            })),
+        ]
+      : [
+          {
+            key: '__unsupported_speaker__',
+            label: 'Trình duyệt dùng loa mặc định của thiết bị',
+            icon: <Volume2 className="w-3.5 h-3.5" />,
+            disabled: true,
+            onClick: () => {},
+          },
+        ];
 
     const micDeviceItems: ActionMenuItem[] = [
       {
@@ -1103,24 +1437,54 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               </SahoStatusTag>
             )}
 
-            <button
-              type="button"
-              onClick={() => handleCopyRoomLink(activeRoom.id)}
-              className="h-7 px-2.5 rounded-[6px] bg-[#F3F4F7] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.12)] text-[#838899] hover:text-[#1890FF] text-[11.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer"
-              title="Sao chép link mời họp"
-            >
-              {copiedRoomId === activeRoom.id ? (
-                <>
-                  <Check className="w-3 h-3 text-[#0AB185]" />
-                  <span className="text-[#0AB185]">Đã chép link</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3 h-3" />
-                  <span className="hidden sm:inline">Copy link</span>
-                </>
-              )}
-            </button>
+            <SahoTooltip content="Sao chép link mời họp" placement="bottom">
+              <button
+                type="button"
+                onClick={() => handleCopyRoomLink(activeRoom.id)}
+                className="h-7 px-2.5 rounded-[6px] bg-[#F3F4F7] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.12)] text-[#838899] hover:text-[#1890FF] text-[11.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer"
+              >
+                {copiedRoomId === activeRoom.id ? (
+                  <>
+                    <Check className="w-3 h-3 text-[#0AB185]" />
+                    <span className="text-[#0AB185]">Đã chép link</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3" />
+                    <span className="hidden sm:inline">Copy link</span>
+                  </>
+                )}
+              </button>
+            </SahoTooltip>
+
+            {isRoomWhiteboardOpen && !isWhiteboardVisible && (
+              <SahoTooltip content="Quay lại xem bảng vẽ chung đang mở" placement="bottom">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPinnedPeerId(null);
+                    setIsWhiteboardHiddenLocally(false);
+                  }}
+                  className="h-7 px-2.5 rounded-[6px] bg-[rgba(24,144,255,0.12)] hover:bg-[rgba(24,144,255,0.2)] border border-[#1890FF]/35 text-[#1890FF] text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <PenTool className="w-3 h-3" />
+                  <span>Bảng vẽ đang mở · Xem</span>
+                </button>
+              </SahoTooltip>
+            )}
+
+            {activeRoomSchedule && (
+              <div
+                className="hidden md:inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[6px] bg-[rgba(10,177,133,0.10)] border border-[#0AB185]/30 text-[#088E6A] dark:text-emerald-300 text-[11.5px] font-semibold max-w-[260px]"
+                title={`Đang họp theo lịch: ${activeRoomSchedule.schedule.topic} (${activeRoomSchedule.schedule.startTime} – ${activeRoomSchedule.schedule.endTime})`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185] animate-pulse shrink-0" />
+                <span className="truncate">{activeRoomSchedule.schedule.topic}</span>
+                <span className="font-mono text-[10.5px] opacity-80 shrink-0 tabular-nums">
+                  {activeRoomSchedule.schedule.startTime}–{activeRoomSchedule.schedule.endTime}
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Right Status: Recording indicator or Live Call Clock */}
@@ -1159,6 +1523,44 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
           </div>
         </div>
 
+        {/* Tier-2 Soft Suggestion Banner after stopping AI Record during an active scheduled meeting */}
+        {endScheduleSuggestion && (
+          <div className="px-3.5 py-2 rounded-[10px] bg-[#F0F7FF] dark:bg-[#1890FF]/14 border border-[#BAE0FF] dark:border-[#1890FF]/35 flex items-center justify-between gap-2.5 flex-wrap shrink-0">
+            <div className="flex items-center gap-2 text-[12px] text-[#1D202A] dark:text-slate-100 min-w-0">
+              <CheckCircle2 className="w-4 h-4 text-[#1890FF] shrink-0" />
+              <span className="truncate">
+                <span className="font-semibold">{endScheduleSuggestion.reasonText}.</span>{' '}
+                Kết thúc lịch họp{' '}
+                <span className="font-semibold text-[#1890FF]">
+                  &ldquo;{endScheduleSuggestion.schedule.topic}&rdquo;
+                </span>
+                ? (Thành viên khác vẫn có thể ở lại phòng)
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = endScheduleSuggestion;
+                  setEndScheduleSuggestion(null);
+                  await completeSchedule(target.schedule.id, target.dateKey, target.summaryId);
+                }}
+                className="h-7 px-3 rounded-[7px] bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[11.5px] font-semibold inline-flex items-center gap-1 transition cursor-pointer active:scale-95"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Kết thúc lịch họp</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setEndScheduleSuggestion(null)}
+                className="h-7 px-2.5 rounded-[7px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 text-[#5B6070] dark:text-slate-300 text-[11.5px] font-medium hover:bg-[#F3F4F7] dark:hover:bg-slate-700 transition cursor-pointer"
+              >
+                Để sau
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* MAIN WORKSPACE: Left (Adaptive Bento Stage + Bottom Participant Strip + Control Dock) | Right (Chat / Participants / Notes Panel) */}
         {/* stageContainerRef wraps BOTH stage & side panel so opening Chat/Participants/Notes stays inside Fullscreen! */}
         <div
@@ -1178,9 +1580,24 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               <LayoutGroup id="saho-meeting-bento">
                 <div
                   onClick={handleFullscreenStageTap}
+                  onPointerMove={handleFullscreenPointerMove}
                   className="relative flex-1 min-h-0 flex flex-col gap-2.5"
                 >
-                  {/* MAIN BENTO GRID */}
+                  {/* MAIN STAGE: Collaborative Whiteboard OR Adaptive Bento Grid */}
+                  {isWhiteboardVisible && currentUser && myPeerId ? (
+                    <MeetingWhiteboard
+                      roomId={activeRoom.id}
+                      roomTitle={activeRoom.title}
+                      myPeerId={myPeerId}
+                      currentUserAccount={currentUser.account}
+                      currentUserName={currentUser.name || currentUser.account}
+                      openedByName={activeRoom.whiteboardMeta?.openedByName}
+                      isInFullscreen={isInFullscreen}
+                      onToggleFullscreen={handleToggleFullscreen}
+                      onHideLocally={() => setIsWhiteboardHiddenLocally(true)}
+                      onCloseForRoom={() => setRoomWhiteboardOpen(false)}
+                    />
+                  ) : (
                   <motion.div
                     layout
                     transition={FACETIME_SPRING}
@@ -1438,6 +1855,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                       </div>
                     )}
                   </motion.div>
+                  )}
 
                   {/* BOTTOM COMPACT BENTO STRIP (2nd person in 2-person call, others during screen share, 3rd+ screen sharers, Raised Hand auto-first!) */}
                   <AnimatePresence initial={false}>
@@ -1595,9 +2013,18 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                     )}
                   </AnimatePresence>
 
-                  {/* FULLSCREEN FLOATING CONTROLS OVERLAY (tap anywhere on fullscreen stage to toggle! Light/Dark theme aware) */}
+                  {/* FULLSCREEN FLOATING CONTROLS OVERLAY (hover/move mouse on desktop, tap on mobile; Light/Dark theme aware) */}
                   {isInFullscreen && (
                     <div
+                      onMouseEnter={() => {
+                        isHoveringFsDockRef.current = true;
+                        if (fsHideTimerRef.current) clearTimeout(fsHideTimerRef.current);
+                        setShowFsControls(true);
+                      }}
+                      onMouseLeave={() => {
+                        isHoveringFsDockRef.current = false;
+                        scheduleFsControlsHide();
+                      }}
                       onClick={(e) => {
                         e.stopPropagation();
                         scheduleFsControlsHide();
@@ -1609,94 +2036,250 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                       }`}
                     >
                       <div className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-2 rounded-full bg-white/95 dark:bg-[#202124]/95 border border-[#E8E9EF] dark:border-[#323438] backdrop-blur-md shadow-[0_12px_32px_rgba(29,32,42,0.18)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.48)]">
-                        <button
-                          type="button"
-                          onClick={toggleSpeakerMute}
-                          title={isSpeakerMuted ? 'Bật loa' : 'Tắt loa'}
-                          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
-                            isSpeakerMuted
-                              ? 'bg-[rgba(255,77,79,0.12)] border-[#FF4D4F]/30 text-[#FF4D4F]'
-                              : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
+                        <SahoTooltip content={isSpeakerMuted ? 'Bật loa' : 'Tắt loa'} placement="top">
+                          <button
+                            type="button"
+                            onClick={toggleSpeakerMute}
+                            aria-label={isSpeakerMuted ? 'Bật loa' : 'Tắt loa'}
+                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                              isSpeakerMuted
+                                ? 'bg-[rgba(255,77,79,0.12)] border-[#FF4D4F]/30 text-[#FF4D4F]'
+                                : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
+                            }`}
+                          >
+                            {isSpeakerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                          </button>
+                        </SahoTooltip>
+
+                        <SahoTooltip content={isMuted ? 'Bật micro' : 'Tắt micro'} placement="top">
+                          <button
+                            type="button"
+                            onClick={toggleMute}
+                            aria-label={isMuted ? 'Bật micro' : 'Tắt micro'}
+                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                              isMuted
+                                ? 'bg-[#FF4D4F] border-[#FF4D4F] text-white shadow-xs'
+                                : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
+                            }`}
+                          >
+                            {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                          </button>
+                        </SahoTooltip>
+
+                        <SahoTooltip content={isCameraOn ? 'Tắt camera' : 'Bật camera'} placement="top">
+                          <button
+                            type="button"
+                            onClick={toggleCamera}
+                            aria-label={isCameraOn ? 'Tắt camera' : 'Bật camera'}
+                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                              isCameraOn
+                                ? 'bg-[#1890FF] border-[#1890FF] text-white shadow-xs'
+                                : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
+                            }`}
+                          >
+                            {isCameraOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
+                          </button>
+                        </SahoTooltip>
+
+                        <SahoTooltip content="Rời phòng họp" placement="top">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsCssFullscreen(false);
+                              if (document.fullscreenElement) {
+                                document.exitFullscreen?.().catch(() => {});
+                              }
+                              leaveRoom();
+                            }}
+                            aria-label="Rời phòng họp"
+                            className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#FF4D4F] hover:bg-[#ff7875] text-white flex items-center justify-center shadow-[0_4px_12px_rgba(255,77,79,0.35)] transition cursor-pointer active:scale-95"
+                          >
+                            <PhoneOff className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
+                          </button>
+                        </SahoTooltip>
+
+                        {/* Screen Share split-pill (same as main dock: chevron = pick/switch source, button = start/stop) */}
+                        <div
+                          className={`inline-flex items-center h-9 sm:h-10 rounded-full border p-0.5 transition ${
+                            isScreenSharing
+                              ? 'bg-[rgba(24,144,255,0.12)] dark:bg-[#162C46] border-[#1890FF]/45'
+                              : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700'
                           }`}
                         >
-                          {isSpeakerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={toggleMute}
-                          title={isMuted ? 'Bật micro' : 'Tắt micro'}
-                          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
-                            isMuted
-                              ? 'bg-[#FF4D4F] border-[#FF4D4F] text-white shadow-xs'
-                              : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
-                          }`}
-                        >
-                          {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={toggleCamera}
-                          title={isCameraOn ? 'Tắt camera' : 'Bật camera'}
-                          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
-                            isCameraOn
-                              ? 'bg-[#1890FF] border-[#1890FF] text-white shadow-xs'
-                              : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
-                          }`}
-                        >
-                          {isCameraOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsCssFullscreen(false);
-                            if (document.fullscreenElement) {
-                              document.exitFullscreen?.().catch(() => {});
+                          <ActionMenu
+                            items={screenShareMenuItems}
+                            align="left"
+                            preferredPlacement="top"
+                            menuWidth={268}
+                            onOpen={() => {
+                              isHoveringFsDockRef.current = true;
+                              if (fsHideTimerRef.current) clearTimeout(fsHideTimerRef.current);
+                              setShowFsControls(true);
+                            }}
+                            onClose={() => {
+                              isHoveringFsDockRef.current = false;
+                              scheduleFsControlsHide();
+                            }}
+                            title="Tùy chọn chia sẻ màn hình"
+                            ariaLabel="Chọn hoặc đổi nguồn chia sẻ màn hình"
+                            buttonClassName={`w-6 sm:w-7 h-8 sm:h-9 !rounded-l-full !rounded-r-none ${
+                              isScreenSharing
+                                ? 'text-[#1890FF] hover:bg-[rgba(24,144,255,0.14)]'
+                                : 'text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-100 hover:bg-black/5 dark:hover:bg-white/5'
+                            }`}
+                            activeButtonClassName={`w-6 sm:w-7 h-8 sm:h-9 !rounded-l-full !rounded-r-none ${
+                              isScreenSharing
+                                ? 'bg-[rgba(24,144,255,0.18)] text-[#1890FF]'
+                                : 'bg-black/5 dark:bg-white/10 text-[#1890FF]'
+                            }`}
+                            triggerIcon={(open) => (
+                              <ChevronUp
+                                className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                                  open ? 'rotate-180' : ''
+                                }`}
+                              />
+                            )}
+                            header={
+                              <span className="text-[11px] font-bold uppercase tracking-wider text-[#838899]">
+                                {isScreenSharing ? 'Đang chia sẻ màn hình' : 'Nguồn chia sẻ màn hình'}
+                              </span>
                             }
-                            leaveRoom();
-                          }}
-                          title="Rời phòng họp"
-                          className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#FF4D4F] hover:bg-[#ff7875] text-white flex items-center justify-center shadow-[0_4px_12px_rgba(255,77,79,0.35)] transition cursor-pointer active:scale-95"
-                        >
-                          <PhoneOff className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
-                        </button>
+                          />
+                          <SahoTooltip
+                            content={isScreenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
+                            placement="top"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => toggleScreenShare()}
+                              aria-label={isScreenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
+                              className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
+                                isScreenSharing
+                                  ? 'bg-[#1890FF] text-white shadow-[0_2px_6px_rgba(24,144,255,0.3)]'
+                                  : 'bg-white dark:bg-slate-900 text-[#1D202A] dark:text-slate-100 shadow-xs hover:text-[#1890FF]'
+                              }`}
+                            >
+                              {isScreenSharing ? (
+                                <MonitorOff className="w-4 h-4" />
+                              ) : (
+                                <MonitorUp className="w-4 h-4" />
+                              )}
+                            </button>
+                          </SahoTooltip>
+                        </div>
 
-                        <button
-                          type="button"
-                          onClick={toggleHandRaise}
-                          title={isHandRaised ? 'Hạ tay xuống' : 'Giơ tay phát biểu'}
-                          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
-                            isHandRaised
-                              ? 'bg-[rgba(255,169,64,0.18)] border-[#FFA940] text-[#D46B08]'
-                              : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#FFA940] hover:text-[#D46B08]'
-                          }`}
+                        {/* Whiteboard toggle in Fullscreen Dock */}
+                        <SahoTooltip
+                          content={
+                            isWhiteboardVisible
+                              ? 'Đóng bảng vẽ chung'
+                              : isRoomWhiteboardOpen
+                              ? 'Hiện lại bảng vẽ đang mở'
+                              : 'Mở bảng vẽ phác thảo'
+                          }
+                          placement="top"
                         >
-                          <Hand className="w-4 h-4" />
-                        </button>
+                          <button
+                            type="button"
+                            onClick={handleToggleWhiteboardDock}
+                            aria-label="Bảng vẽ phác thảo"
+                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                              isRoomWhiteboardOpen
+                                ? 'bg-[rgba(24,144,255,0.14)] border-[#1890FF]/45 text-[#1890FF]'
+                                : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
+                            }`}
+                          >
+                            <PenTool className="w-4 h-4" />
+                          </button>
+                        </SahoTooltip>
 
-                        <button
-                          type="button"
-                          onClick={() => setShowSidePanel((prev) => !prev)}
-                          title={showSidePanel ? 'Ẩn Chat / Thành viên / Ghi chú' : 'Mở Chat / Thành viên / Ghi chú'}
-                          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full border flex items-center justify-center transition cursor-pointer active:scale-95 ${
-                            showSidePanel
-                              ? 'bg-[rgba(24,144,255,0.14)] border-[#1890FF]/45 text-[#1890FF]'
-                              : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
-                          }`}
-                        >
-                          <MessageSquare className="w-4 h-4" />
-                        </button>
+                        {/* Local Record toggle / source selector menu (same as main dock) */}
+                        {isRecording ? (
+                          <SahoTooltip
+                            content={`Đang quay (${recordingLabel || 'Màn hình'}) — bấm để dừng`}
+                            placement="top"
+                          >
+                            <button
+                              type="button"
+                              onClick={handleStopLocalRecordingWithPrompt}
+                              aria-label="Dừng quay màn hình"
+                              className="w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 bg-[rgba(255,77,79,0.14)] border-[#FF4D4F] text-[#FF4D4F]"
+                            >
+                              <Square className="w-3.5 h-3.5 fill-current" />
+                            </button>
+                          </SahoTooltip>
+                        ) : (
+                          <SahoTooltip content="Quay màn hình & âm thanh phòng họp" placement="top">
+                            <ActionMenu
+                              items={recordMenuItems}
+                              align="left"
+                              preferredPlacement="top"
+                              menuWidth={298}
+                              onOpen={() => {
+                                isHoveringFsDockRef.current = true;
+                                if (fsHideTimerRef.current) clearTimeout(fsHideTimerRef.current);
+                                setShowFsControls(true);
+                              }}
+                              onClose={() => {
+                                isHoveringFsDockRef.current = false;
+                                scheduleFsControlsHide();
+                              }}
+                              ariaLabel="Chọn nguồn quay màn hình"
+                              buttonClassName="w-9 h-9 sm:w-10 sm:h-10 !rounded-full border bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#FF4D4F] hover:text-[#FF4D4F]"
+                              activeButtonClassName="w-9 h-9 sm:w-10 sm:h-10 !rounded-full border bg-[rgba(255,77,79,0.10)] border-[#FF4D4F]/60 text-[#FF4D4F]"
+                              triggerIcon={<CircleDot className="w-4 h-4" />}
+                              header={
+                                <span className="text-[11px] font-bold uppercase tracking-wider text-[#838899]">
+                                  Chọn nguồn quay màn hình
+                                </span>
+                              }
+                            />
+                          </SahoTooltip>
+                        )}
 
-                        <button
-                          type="button"
-                          onClick={handleToggleFullscreen}
-                          title="Thu nhỏ màn hình"
-                          className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#F3F4F7] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF] flex items-center justify-center transition cursor-pointer active:scale-95"
+                        <SahoTooltip content={isHandRaised ? 'Hạ tay xuống' : 'Giơ tay phát biểu'} placement="top">
+                          <button
+                            type="button"
+                            onClick={toggleHandRaise}
+                            aria-label={isHandRaised ? 'Hạ tay xuống' : 'Giơ tay phát biểu'}
+                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                              isHandRaised
+                                ? 'bg-[rgba(255,169,64,0.18)] border-[#FFA940] text-[#D46B08]'
+                                : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#FFA940] hover:text-[#D46B08]'
+                            }`}
+                          >
+                            <Hand className="w-4 h-4" />
+                          </button>
+                        </SahoTooltip>
+
+                        <SahoTooltip
+                          content={showSidePanel ? 'Ẩn Chat / Thành viên / Ghi chú' : 'Mở Chat / Thành viên / Ghi chú'}
+                          placement="top"
                         >
-                          <Minimize2 className="w-4 h-4" />
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowSidePanel((prev) => !prev)}
+                            aria-label="Khung Chat và Thành viên"
+                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full border flex items-center justify-center transition cursor-pointer active:scale-95 ${
+                              showSidePanel
+                                ? 'bg-[rgba(24,144,255,0.14)] border-[#1890FF]/45 text-[#1890FF]'
+                                : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
+                            }`}
+                          >
+                            <MessageSquare className="w-4 h-4" />
+                          </button>
+                        </SahoTooltip>
+
+                        <SahoTooltip content="Thu nhỏ màn hình" placement="top">
+                          <button
+                            type="button"
+                            onClick={handleToggleFullscreen}
+                            aria-label="Thu nhỏ màn hình"
+                            className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#F3F4F7] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF] flex items-center justify-center transition cursor-pointer active:scale-95"
+                          >
+                            <Minimize2 className="w-4 h-4" />
+                          </button>
+                        </SahoTooltip>
                       </div>
                     </div>
                   )}
@@ -1710,18 +2293,75 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                 isInFullscreen ? 'hidden' : 'flex'
               } bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[14px] px-2 sm:px-4 py-1.5 sm:py-2.5 items-center justify-center gap-1.5 sm:gap-2.5 flex-wrap shrink-0 shadow-[0_1px_2px_rgba(29,32,42,0.03)]`}
             >
-              {/* 1. Speaker toggle */}
-              <button
-                type="button"
-                onClick={toggleSpeakerMute}
-                title={isSpeakerMuted ? 'Bật loa' : 'Tắt loa'}
-                className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${isSpeakerMuted
-                  ? 'bg-[rgba(255,77,79,0.12)] border-[#FF4D4F]/30 text-[#FF4D4F]'
-                  : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF] hover:text-[#1890FF]'
+              {/* 1. Speaker split-pill (Left chevron = select Speaker output + test chime, Right button = mute/unmute) */}
+              <div
+                className={`inline-flex items-center h-10 rounded-full border p-0.5 transition ${isSpeakerMuted
+                  ? 'bg-[rgba(255,77,79,0.12)] dark:bg-[#3A1D22] border-[#FF4D4F]/35'
+                  : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700'
                   }`}
               >
-                {isSpeakerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-              </button>
+                <ActionMenu
+                  items={speakerDeviceItems}
+                  align="left"
+                  preferredPlacement="top"
+                  menuWidth={280}
+                  onOpen={() => refreshMediaDevices()}
+                  title="Chọn nguồn loa phát"
+                  ariaLabel="Chọn nguồn loa phát"
+                  buttonClassName={`w-7 h-9 !rounded-l-full !rounded-r-none ${isSpeakerMuted
+                    ? 'text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.14)]'
+                    : 'text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-100 hover:bg-black/5 dark:hover:bg-white/5'
+                    }`}
+                  activeButtonClassName={`w-7 h-9 !rounded-l-full !rounded-r-none ${isSpeakerMuted
+                    ? 'bg-[rgba(255,77,79,0.18)] text-[#FF4D4F]'
+                    : 'bg-black/5 dark:bg-white/10 text-[#1890FF]'
+                    }`}
+                  triggerIcon={(open) => (
+                    <ChevronUp
+                      className={`w-3.5 h-3.5 transition-transform duration-150 ${open ? 'rotate-180' : ''
+                        }`}
+                    />
+                  )}
+                  header={
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#838899]">
+                        Nguồn Loa phát
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => refreshMediaDevices()}
+                        title="Làm mới danh sách loa"
+                        className="p-1 rounded hover:bg-[#F3F4F7] dark:hover:bg-slate-800 text-[#838899] hover:text-[#1890FF] transition cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                      </button>
+                    </div>
+                  }
+                  footer={
+                    <button
+                      type="button"
+                      onClick={() => testSpeakerOutput()}
+                      className="w-full h-8 px-2.5 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800/80 hover:border-[#1890FF] hover:text-[#1890FF] text-[#1D202A] dark:text-slate-200 text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>Kiểm tra loa</span>
+                    </button>
+                  }
+                />
+                <SahoTooltip content={isSpeakerMuted ? 'Bật loa' : 'Tắt loa'} placement="top">
+                  <button
+                    type="button"
+                    onClick={toggleSpeakerMute}
+                    aria-label={isSpeakerMuted ? 'Bật loa' : 'Tắt loa'}
+                    className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${isSpeakerMuted
+                      ? 'bg-[#FF4D4F] text-white shadow-[0_2px_6px_rgba(255,77,79,0.3)]'
+                      : 'bg-white dark:bg-slate-900 text-[#1D202A] dark:text-slate-100 shadow-xs hover:text-[#1890FF]'
+                      }`}
+                  >
+                    {isSpeakerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  </button>
+                </SahoTooltip>
+              </div>
 
               {/* 2. Mic split-pill (Left chevron = select Mic source, Right button = mute/unmute) */}
               <div
@@ -1881,17 +2521,19 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                     </div>
                   }
                 />
-                <button
-                  type="button"
-                  onClick={toggleMute}
-                  title={isMuted ? 'Bật micro' : 'Tắt micro'}
-                  className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${isMuted
-                    ? 'bg-[#FF4D4F] hover:bg-[#ff7875] text-white shadow-xs'
-                    : 'bg-white dark:bg-slate-700/90 text-[#1D202A] dark:text-slate-100 hover:text-[#1890FF] shadow-xs'
-                    }`}
-                >
-                  {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                </button>
+                <SahoTooltip content={isMuted ? 'Bật micro' : 'Tắt micro'} placement="top">
+                  <button
+                    type="button"
+                    onClick={toggleMute}
+                    aria-label={isMuted ? 'Bật micro' : 'Tắt micro'}
+                    className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${isMuted
+                      ? 'bg-[#FF4D4F] hover:bg-[#ff7875] text-white shadow-xs'
+                      : 'bg-white dark:bg-slate-700/90 text-[#1D202A] dark:text-slate-100 hover:text-[#1890FF] shadow-xs'
+                      }`}
+                  >
+                    {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                  </button>
+                </SahoTooltip>
               </div>
 
               {/* 3. Camera split-pill (Left chevron = select Camera source, Right button = toggle camera) */}
@@ -1964,28 +2606,32 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                     ) : undefined
                   }
                 />
-                <button
-                  type="button"
-                  onClick={toggleCamera}
-                  title={isCameraOn ? 'Tắt camera' : 'Bật camera (tùy chọn)'}
-                  className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${isCameraOn
-                    ? 'bg-[#1890FF] hover:bg-[#40A9FF] text-white shadow-xs'
-                    : 'bg-white dark:bg-slate-700/90 text-[#1D202A] dark:text-slate-100 hover:text-[#1890FF] shadow-xs'
-                    }`}
-                >
-                  {isCameraOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
-                </button>
+                <SahoTooltip content={isCameraOn ? 'Tắt camera' : 'Bật camera'} placement="top">
+                  <button
+                    type="button"
+                    onClick={toggleCamera}
+                    aria-label={isCameraOn ? 'Tắt camera' : 'Bật camera'}
+                    className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${isCameraOn
+                      ? 'bg-[#1890FF] hover:bg-[#40A9FF] text-white shadow-xs'
+                      : 'bg-white dark:bg-slate-700/90 text-[#1D202A] dark:text-slate-100 hover:text-[#1890FF] shadow-xs'
+                      }`}
+                  >
+                    {isCameraOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
+                  </button>
+                </SahoTooltip>
               </div>
 
               {/* 4. BIG RED LEAVE / END CALL BUTTON (Center anchor) */}
-              <button
-                type="button"
-                onClick={() => leaveRoom()}
-                title="Rời phòng họp"
-                className="w-12 h-12 mx-1 rounded-full bg-[#FF4D4F] hover:bg-[#ff7875] text-white flex items-center justify-center shadow-[0_4px_14px_rgba(255,77,79,0.35)] transition cursor-pointer active:scale-95"
-              >
-                <PhoneOff className="w-5 h-5" />
-              </button>
+              <SahoTooltip content="Rời phòng họp" placement="top">
+                <button
+                  type="button"
+                  onClick={() => leaveRoom()}
+                  aria-label="Rời phòng họp"
+                  className="w-12 h-12 mx-1 rounded-full bg-[#FF4D4F] hover:bg-[#ff7875] text-white flex items-center justify-center shadow-[0_4px_14px_rgba(255,77,79,0.35)] transition cursor-pointer active:scale-95"
+                >
+                  <PhoneOff className="w-5 h-5" />
+                </button>
+              </SahoTooltip>
 
               {/* 5. Share Screen split-pill (Left chevron = share this tab / switch source, Right button = start/stop share) */}
               <div
@@ -2021,94 +2667,141 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                     </span>
                   }
                 />
+                <SahoTooltip
+                  content={isScreenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
+                  placement="top"
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleScreenShare()}
+                    aria-label={isScreenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
+                    className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${isScreenSharing
+                      ? 'bg-[#1890FF] hover:bg-[#40A9FF] text-white shadow-xs'
+                      : 'bg-white dark:bg-slate-700/90 text-[#1D202A] dark:text-slate-100 hover:text-[#1890FF] shadow-xs'
+                      }`}
+                  >
+                    {isScreenSharing ? (
+                      <MonitorOff className="w-4 h-4" />
+                    ) : (
+                      <MonitorUp className="w-4 h-4" />
+                    )}
+                  </button>
+                </SahoTooltip>
+              </div>
+
+              {/* 5b. Collaborative Whiteboard toggle */}
+              <SahoTooltip
+                content={
+                  isWhiteboardVisible
+                    ? 'Đóng bảng vẽ chung'
+                    : isRoomWhiteboardOpen
+                    ? 'Hiện lại bảng vẽ đang mở'
+                    : 'Mở bảng vẽ phác thảo'
+                }
+                placement="top"
+              >
                 <button
                   type="button"
-                  onClick={() => toggleScreenShare()}
-                  title={isScreenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
-                  className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${isScreenSharing
-                    ? 'bg-[#1890FF] hover:bg-[#40A9FF] text-white shadow-xs'
-                    : 'bg-white dark:bg-slate-700/90 text-[#1D202A] dark:text-slate-100 hover:text-[#1890FF] shadow-xs'
-                    }`}
+                  onClick={handleToggleWhiteboardDock}
+                  aria-label="Bảng vẽ phác thảo"
+                  className={`relative w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                    isRoomWhiteboardOpen
+                      ? 'bg-[rgba(24,144,255,0.14)] border-[#1890FF]/45 text-[#1890FF]'
+                      : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF] hover:text-[#1890FF]'
+                  }`}
                 >
-                  {isScreenSharing ? (
-                    <MonitorOff className="w-4 h-4" />
-                  ) : (
-                    <MonitorUp className="w-4 h-4" />
+                  <PenTool className="w-4 h-4" />
+                  {isRoomWhiteboardOpen && !isWhiteboardVisible && (
+                    <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#1890FF] ring-2 ring-white dark:ring-slate-900" />
                   )}
                 </button>
-              </div>
+              </SahoTooltip>
 
               {/* 6. Local Recording toggle / source selector menu */}
               {isRecording ? (
-                <button
-                  type="button"
-                  onClick={stopLocalRecording}
-                  title={`Đang quay (${recordingLabel || 'Màn hình'}) — bấm để dừng & tải về`}
-                  className="w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 bg-[rgba(255,77,79,0.14)] border-[#FF4D4F] text-[#FF4D4F]"
+                <SahoTooltip
+                  content={`Đang quay (${recordingLabel || 'Màn hình'}) — bấm để dừng`}
+                  placement="top"
                 >
-                  <Square className="w-3.5 h-3.5 fill-current" />
-                </button>
+                  <button
+                    type="button"
+                    onClick={handleStopLocalRecordingWithPrompt}
+                    aria-label="Dừng quay màn hình"
+                    className="w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 bg-[rgba(255,77,79,0.14)] border-[#FF4D4F] text-[#FF4D4F]"
+                  >
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                  </button>
+                </SahoTooltip>
               ) : (
-                <ActionMenu
-                  items={recordMenuItems}
-                  align="left"
-                  preferredPlacement="top"
-                  menuWidth={298}
-                  title="Quay màn hình + âm thanh phòng họp (Miễn phí)"
-                  ariaLabel="Chọn nguồn quay màn hình"
-                  buttonClassName="w-10 h-10 !rounded-full border bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#FF4D4F] hover:text-[#FF4D4F]"
-                  activeButtonClassName="w-10 h-10 !rounded-full border bg-[rgba(255,77,79,0.10)] border-[#FF4D4F]/60 text-[#FF4D4F]"
-                  triggerIcon={<CircleDot className="w-4 h-4" />}
-                  header={
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#838899]">
-                        Chọn nguồn quay video
-                      </span>
-                      <span className="text-[10px] font-medium text-[#0AB185]">Miễn phí</span>
-                    </div>
-                  }
-                  footer={
-                    <div className="text-[10.5px] text-[#838899] leading-snug">
-                      Tự động thu đủ tiếng nói cả phòng & âm thanh tab đang share, lưu file{' '}
-                      <span className="font-mono">.webm</span> về máy.
-                    </div>
-                  }
-                />
+                <SahoTooltip content="Quay màn hình & âm thanh phòng họp" placement="top">
+                  <ActionMenu
+                    items={recordMenuItems}
+                    align="left"
+                    preferredPlacement="top"
+                    menuWidth={298}
+                    ariaLabel="Chọn nguồn quay màn hình"
+                    buttonClassName="w-10 h-10 !rounded-full border bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#FF4D4F] hover:text-[#FF4D4F]"
+                    activeButtonClassName="w-10 h-10 !rounded-full border bg-[rgba(255,77,79,0.10)] border-[#FF4D4F]/60 text-[#FF4D4F]"
+                    triggerIcon={<CircleDot className="w-4 h-4" />}
+                    header={
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-[#838899]">
+                          Chọn nguồn quay video
+                        </span>
+                        <span className="text-[10px] font-medium text-[#0AB185]">Miễn phí</span>
+                      </div>
+                    }
+                    footer={
+                      <div className="text-[10.5px] text-[#838899] leading-snug">
+                        Tự động thu đủ tiếng nói cả phòng & âm thanh tab đang share, lưu file{' '}
+                        <span className="font-mono">.webm</span> về máy.
+                      </div>
+                    }
+                  />
+                </SahoTooltip>
               )}
 
               {/* 7. Raise Hand toggle */}
-              <button
-                type="button"
-                onClick={toggleHandRaise}
-                title={isHandRaised ? 'Hạ tay xuống' : 'Giơ tay phát biểu'}
-                className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${isHandRaised
-                  ? 'bg-[rgba(255,169,64,0.18)] border-[#FFA940] text-[#D46B08]'
-                  : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#FFA940] hover:text-[#D46B08]'
-                  }`}
-              >
-                <Hand className="w-4 h-4" />
-              </button>
+              <SahoTooltip content={isHandRaised ? 'Hạ tay xuống' : 'Giơ tay phát biểu'} placement="top">
+                <button
+                  type="button"
+                  onClick={toggleHandRaise}
+                  aria-label={isHandRaised ? 'Hạ tay xuống' : 'Giơ tay phát biểu'}
+                  className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${isHandRaised
+                    ? 'bg-[rgba(255,169,64,0.18)] border-[#FFA940] text-[#D46B08]'
+                    : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#FFA940] hover:text-[#D46B08]'
+                    }`}
+                >
+                  <Hand className="w-4 h-4" />
+                </button>
+              </SahoTooltip>
 
               {/* 8. Toggle Right Side Panel */}
-              <button
-                type="button"
-                onClick={() => setShowSidePanel((prev) => !prev)}
-                title={showSidePanel ? 'Ẩn khung Chat / Thành viên / Ghi chú' : 'Mở khung Chat / Thành viên / Ghi chú'}
-                className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${showSidePanel
-                  ? 'bg-[rgba(24,144,255,0.12)] border-[#1890FF]/40 text-[#1890FF]'
-                  : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF] hover:text-[#1890FF]'
-                  }`}
+              <SahoTooltip
+                content={showSidePanel ? 'Ẩn Chat / Thành viên / Ghi chú' : 'Mở Chat / Thành viên / Ghi chú'}
+                placement="top"
               >
-                <MessageSquare className="w-4 h-4" />
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSidePanel((prev) => !prev)}
+                  aria-label="Khung Chat và Thành viên"
+                  className={`w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${showSidePanel
+                    ? 'bg-[rgba(24,144,255,0.12)] border-[#1890FF]/40 text-[#1890FF]'
+                    : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF] hover:text-[#1890FF]'
+                    }`}
+                >
+                  <MessageSquare className="w-4 h-4" />
+                </button>
+              </SahoTooltip>
 
               {/* 10. More Menu (Shared ActionMenu) */}
-              <ActionMenu
-                items={moreMenuItems}
-                size="md"
-                buttonClassName="w-10 h-10 !rounded-full border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800"
-                title="Tùy chọn thêm"
-              />
+              <SahoTooltip content="Tùy chọn thêm" placement="top">
+                <ActionMenu
+                  items={moreMenuItems}
+                  size="md"
+                  buttonClassName="w-10 h-10 !rounded-full border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800"
+                />
+              </SahoTooltip>
             </div>
           </div>
 
@@ -2136,7 +2829,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                   <span className="w-10 h-1 rounded-full bg-[#D0D5DF] dark:bg-slate-600" />
                 </div>
 
-                {/* Segmented Tab Header matching screenshot ("Chat [12]" | "Participants [24]" | "Ghi chú") */}
+                {/* Segmented Tab Header ("Chat" | "Thành viên [N]" | "Ghi chú") */}
                 <div
                   {...sidePanelSwipeHandlers}
                   className="px-3 py-2 sm:py-2.5 border-b border-[#E8E9EF] dark:border-slate-800 flex items-center gap-1 shrink-0 touch-pan-x"
@@ -2149,15 +2842,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                     : 'text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200'
                     }`}
                 >
+                  <MessageSquare className="w-3.5 h-3.5 shrink-0" />
                   <span>Chat</span>
-                  <span
-                    className={`min-w-[20px] h-[18px] px-1.5 rounded-[5px] text-[10.5px] font-bold inline-flex items-center justify-center tabular-nums ${sideTab === 'CHAT'
-                      ? 'bg-[#1890FF] text-white'
-                      : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#838899]'
-                      }`}
-                  >
-                    {chatMessages.length}
-                  </span>
                 </button>
 
                 <button
@@ -2202,28 +2888,30 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                 </button>
               </div>
 
-              {/* TAB 1: CHAT */}
+              {/* TAB 1: CHAT (Clean bubble layout + @mention + rich link metadata previews) */}
               {sideTab === 'CHAT' && (
                 <>
-                  <div className="flex-1 overflow-y-auto p-3.5 space-y-3 min-h-0">
+                  <div className="flex-1 overflow-y-auto overflow-x-hidden p-3.5 space-y-3 min-h-0 custom-scrollbar">
                     {chatMessages.length === 0 ? (
                       <div className="h-full flex flex-col items-center justify-center text-center text-[#838899] dark:text-slate-400 px-4 py-8 gap-2">
                         <MessageSquare className="w-8 h-8 text-[#C7CBD6] dark:text-slate-600" />
                         <p className="text-[12.5px] font-medium">Chưa có tin nhắn nào trong phòng</p>
                         <p className="text-[11px] text-[#A2A6B4]">
-                          Gửi link Figma, tài liệu hoặc ghi nhanh nội dung trao đổi tại đây.
+                          Gửi link Figma, tài liệu hoặc gõ @ để tag thành viên tại đây.
                         </p>
                       </div>
                     ) : (
                       chatMessages.map((msg, idx) => {
-                        const isSelf =
+                        const isSelf = Boolean(
                           currentUser?.account &&
-                          msg.senderAccount.toLowerCase() === currentUser.account.toLowerCase();
+                            msg.senderAccount.toLowerCase() === currentUser.account.toLowerCase()
+                        );
                         const senderObj = usersByAccountMap.get(msg.senderAccount.toLowerCase());
                         const curDayKey = getDateKey(new Date(msg.createdAt));
                         const prevDayKey =
                           idx > 0 ? getDateKey(new Date(chatMessages[idx - 1].createdAt)) : null;
                         const showDateDivider = idx === 0 || curDayKey !== prevDayKey;
+                        const messageUrls = extractUniqueUrls(msg.text, 2);
 
                         return (
                           <React.Fragment key={msg.id}>
@@ -2235,8 +2923,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                               </div>
                             )}
                             <div
-                              className={`flex items-start gap-2 ${isSelf ? 'flex-row-reverse' : 'flex-row'
-                                }`}
+                              className={`flex items-start gap-2 ${
+                                isSelf ? 'flex-row-reverse' : 'flex-row'
+                              }`}
                             >
                               <div className="mt-0.5 shrink-0">
                                 <UserAvatar
@@ -2247,22 +2936,38 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                                 />
                               </div>
                               <div
-                                className={`max-w-[78%] rounded-[12px] px-3 py-2 text-[12.5px] leading-relaxed ${isSelf
-                                  ? 'bg-[#1890FF] text-white rounded-tr-[4px]'
-                                  : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#1D202A] dark:text-slate-100 rounded-tl-[4px]'
-                                  }`}
+                                className={`max-w-[82%] rounded-[12px] px-3 py-2 text-[12.5px] leading-relaxed min-w-0 ${
+                                  isSelf
+                                    ? 'bg-[#1890FF] text-white rounded-tr-[4px]'
+                                    : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#1D202A] dark:text-slate-100 rounded-tl-[4px]'
+                                }`}
                               >
                                 {!isSelf && (
                                   <div className="text-[10.5px] font-semibold text-[#838899] dark:text-slate-400 mb-0.5">
                                     {msg.senderName}
                                   </div>
                                 )}
-                                <div className="whitespace-pre-wrap break-words">
-                                  {renderMessageWithLinks(msg.text, Boolean(isSelf))}
+                                <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                  {renderChatMessageContent(msg.text, isSelf, users)}
                                 </div>
+                                {messageUrls.length > 0 && (
+                                  <div className="space-y-1.5">
+                                    {messageUrls.map((url) => (
+                                      <ChatLinkMetadataCard
+                                        key={url}
+                                        url={url}
+                                        isSelf={isSelf}
+                                        tasks={tasks}
+                                        weeklyArchives={weeklyArchives}
+                                        rooms={rooms}
+                                      />
+                                    ))}
+                                  </div>
+                                )}
                                 <div
-                                  className={`text-[10px] mt-1 text-right ${isSelf ? 'text-white/75' : 'text-[#A2A6B4]'
-                                    }`}
+                                  className={`text-[10px] mt-1 text-right ${
+                                    isSelf ? 'text-white/75' : 'text-[#A2A6B4]'
+                                  }`}
                                 >
                                   {formatMessageTime(msg.createdAt)}
                                 </div>
@@ -2275,23 +2980,40 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                     <div ref={chatEndRef} />
                   </div>
 
-                  {/* Chat Composer matching screenshot */}
+                  {/* Clean single-row Chat Composer with @mention autocomplete */}
                   <form
                     onSubmit={handleSendChat}
-                    className="p-3 border-t border-[#E8E9EF] dark:border-slate-800 flex items-center gap-2 shrink-0 bg-[#F8FAFB]/60 dark:bg-slate-900"
+                    className="p-3 border-t border-[#E8E9EF] dark:border-slate-800 flex items-end gap-2 shrink-0 bg-[#F8FAFB]/60 dark:bg-slate-900"
                   >
-                    <input
-                      type="text"
+                    <MentionInput
+                      as="textarea"
+                      rows={1}
+                      autoGrow
+                      size="md"
+                      maxAutoGrowHeight={96}
                       value={chatInput}
-                      onChange={(e) => setChatInput(e.target.value)}
-                      placeholder="Nhập tin nhắn..."
-                      className="flex-1 h-9 px-3 rounded-[10px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 text-[12.5px] text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:outline-none focus:border-[#1890FF] focus:ring-2 focus:ring-[#1890FF]/15 transition"
+                      onChange={setChatInput}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          handleSendChat();
+                        }
+                      }}
+                      users={users}
+                      mentionPlacement="top"
+                      dropdownClassName="left-0 right-0 w-full"
+                      mentionContext={{
+                        currentUser,
+                        taskRole: activeRoom?.roleCode,
+                        activeChatters: chatMentionActiveChatters,
+                      }}
+                      placeholder="Nhập tin nhắn... (@ để tag)"
                     />
                     <button
                       type="submit"
                       disabled={!chatInput.trim()}
                       className="w-9 h-9 rounded-full bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-40 text-white flex items-center justify-center shrink-0 transition cursor-pointer active:scale-95"
-                      title="Gửi tin nhắn"
+                      title="Gửi tin nhắn (Enter)"
                     >
                       <Send className="w-4 h-4" />
                     </button>
@@ -2537,7 +3259,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                       <button
                         type="button"
                         disabled={isGeneratingSummary}
-                        onClick={() => generateAiSummary()}
+                        onClick={handleGenerateAiSummaryWithPrompt}
                         className="flex-1 h-8 px-2.5 rounded-[8px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 text-white text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95"
                       >
                         {isGeneratingSummary ? (
@@ -3146,7 +3868,25 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         </div>
 
         {/* Meeting Rows List */}
-        {matchingRooms.length === 0 ? (
+        {!isRoomsLoaded && rooms.length === 0 ? (
+          <div className="space-y-2.5">
+            {[0, 1, 2, 3, 4].map((skeletonIdx) => (
+              <div
+                key={skeletonIdx}
+                className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] px-4 py-3.5 flex items-center justify-between gap-3 animate-pulse"
+              >
+                <div className="flex items-center gap-3 min-w-0 flex-1">
+                  <div className="w-10 h-10 rounded-[10px] bg-[#F3F4F7] dark:bg-slate-800 shrink-0" />
+                  <div className="space-y-2 flex-1 max-w-[260px]">
+                    <div className="h-3.5 rounded bg-[#E8E9EF] dark:bg-slate-800 w-3/4" />
+                    <div className="h-2.5 rounded bg-[#F3F4F7] dark:bg-slate-800/80 w-1/2" />
+                  </div>
+                </div>
+                <div className="h-8 w-24 rounded-[8px] bg-[#F3F4F7] dark:bg-slate-800 shrink-0" />
+              </div>
+            ))}
+          </div>
+        ) : matchingRooms.length === 0 ? (
           <div className="bg-white dark:bg-slate-900 border border-dashed border-[#D0D5DF] dark:border-slate-700 rounded-[12px] p-10 text-center space-y-2">
             <Video className="w-8 h-8 text-[#C7CBD6] mx-auto" />
             <p className="text-[13px] font-semibold text-[#1D202A] dark:text-slate-200">
@@ -3367,12 +4107,31 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                       sc.createdByAccount &&
                       sc.createdByAccount.toLowerCase() === currentUser.account.toLowerCase())
                   );
-                  const statusBadgeLabel =
-                    sc.recurrence === 'weekly'
-                      ? 'Hàng tuần'
-                      : sc.recurrence === 'monthly'
-                        ? 'Hàng tháng'
-                        : 'Đã lên lịch';
+                  const occurrenceState = sc.completedOccurrences?.[selectedDateKey] || null;
+                  const isCompleted = occurrenceState?.status === 'completed';
+                  const activeMatchForCard =
+                    !isCompleted && selectedDateKey === getDateKey(new Date(nowClockMs))
+                      ? getActiveScheduleForRoom(sc.roomId, [sc], nowClockMs)
+                      : null;
+                  const targetRoomLiveCount = Object.keys(targetRoom?.participants || {}).length;
+                  const isLiveInProgress =
+                    !isCompleted &&
+                    (occurrenceState?.status === 'in-progress' ||
+                      Boolean(activeMatchForCard && targetRoomLiveCount > 0));
+                  const linkedSummary = findMatchingSummaryForSchedule(
+                    sc,
+                    selectedDateKey,
+                    summaries
+                  );
+                  const statusBadgeLabel = isCompleted
+                    ? 'Đã kết thúc'
+                    : isLiveInProgress
+                      ? 'Đang diễn ra'
+                      : sc.recurrence === 'weekly'
+                        ? 'Hàng tuần'
+                        : sc.recurrence === 'monthly'
+                          ? 'Hàng tháng'
+                          : 'Đã lên lịch';
                   const roomDisplayTitle = targetRoom?.title || sc.roomTitle || 'Vào phòng';
                   const extraCount = sc.invitedAccounts.length - 4;
 
@@ -3385,15 +4144,37 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                         setIsBookModalOpen(true);
                       }}
                       title="Bấm để xem chi tiết lịch họp"
-                      className="group p-3.5 rounded-[12px] bg-[rgba(10,177,133,0.06)] dark:bg-emerald-950/25 border border-[#0AB185]/25 hover:border-[#0AB185]/60 space-y-2.5 transition cursor-pointer"
+                      className={`group p-3.5 rounded-[12px] border space-y-2.5 transition cursor-pointer ${
+                        isCompleted
+                          ? 'bg-[#F8FAFB] dark:bg-[#202124] border-[#E8E9EF] dark:border-[#323438] hover:border-[#C7CBD6] dark:hover:border-slate-600'
+                          : 'bg-[rgba(10,177,133,0.06)] dark:bg-emerald-950/25 border-[#0AB185]/25 hover:border-[#0AB185]/60'
+                      }`}
                     >
-                      {/* Row 1: Meeting Topic + Subtle Edit/Delete Actions */}
+                      {/* Row 1: Meeting Topic + Subtle Actions */}
                       <div className="flex items-start justify-between gap-2">
                         <h4 className="text-[13.5px] font-bold text-[#1D202A] dark:text-slate-100 leading-snug line-clamp-1">
                           {sc.topic}
                         </h4>
                         {canManageSchedule && (
                           <div className="flex items-center gap-0.5 shrink-0 -mt-0.5 -mr-1">
+                            {isCompleted && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  confirmDialog({
+                                    title: 'Mở lại lịch họp',
+                                    message: `Chuyển lịch họp "${sc.topic}" về trạng thái chưa kết thúc?`,
+                                    confirmText: 'Mở lại',
+                                    onConfirm: () => reopenSchedule(sc.id, selectedDateKey),
+                                  });
+                                }}
+                                title="Mở lại lịch họp"
+                                className="w-6 h-6 rounded-[6px] text-[#838899] hover:text-[#1890FF] hover:bg-white/80 dark:hover:bg-slate-800 flex items-center justify-center transition cursor-pointer"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={(e) => {
@@ -3430,7 +4211,12 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
 
                       {/* Row 2: Status Pill (SahoStatusTag) + Large Clear Clock & Time */}
                       <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <SahoStatusTag variant="success" showDot shape="pill" size="md">
+                        <SahoStatusTag
+                          variant={isCompleted ? 'neutral' : isLiveInProgress ? 'info' : 'success'}
+                          showDot
+                          shape="pill"
+                          size="md"
+                        >
                           {statusBadgeLabel}
                         </SahoStatusTag>
 
@@ -3455,12 +4241,12 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                         </p>
                       )}
 
-                      {/* Row 4: Participants Label + Avatar Stack (Left) & Saho "Vào phòng" Button (Right) */}
+                      {/* Row 4: Participants Label + Avatar Stack (Left) & Actions (Right) */}
                       <div className="space-y-1.5 pt-0.5">
                         <div className="text-[11px] font-medium text-[#838899]">
                           Thành viên
                         </div>
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
                           {sc.invitedAccounts.length > 0 ? (
                             <div className="flex items-center -space-x-2 min-w-0">
                               {sc.invitedAccounts.slice(0, 4).map((acc) => {
@@ -3490,36 +4276,104 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                             <span className="text-[11px] text-[#838899] italic">Mở cho cả team</span>
                           )}
 
+                          {!isCompleted ? (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  confirmDialog({
+                                    title: 'Kết thúc lịch họp',
+                                    message: linkedSummary
+                                      ? `Đánh dấu cuộc họp "${sc.topic}" đã kết thúc? Hệ thống sẽ tự động gắn biên bản họp AI lúc ${formatMessageTime(linkedSummary.createdAt)} vào lịch họp này.`
+                                      : `Đánh dấu cuộc họp "${sc.topic}" đã kết thúc? Khi có biên bản họp AI tương ứng, hệ thống sẽ tự động liên kết vào lịch này.`,
+                                    confirmText: 'Kết thúc',
+                                    onConfirm: () =>
+                                      completeSchedule(sc.id, selectedDateKey, linkedSummary?.id),
+                                  });
+                                }}
+                                title="Đánh dấu cuộc họp này đã kết thúc"
+                                className="h-8 px-2.5 rounded-[8px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#0AB185] hover:text-[#088E6A] dark:hover:text-emerald-300 text-[#5B6070] dark:text-slate-200 text-[11.5px] font-semibold inline-flex items-center gap-1 shrink-0 transition cursor-pointer active:scale-95"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>Kết thúc</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (sc.roomId === activeRoomId) {
+                                    setIsRoomMinimized(false);
+                                  } else {
+                                    joinRoom(sc.roomId, targetRoom);
+                                  }
+                                }}
+                                title={`Vào phòng "${roomDisplayTitle}"`}
+                                className={`h-8 px-3 rounded-[8px] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 shrink-0 transition-all duration-150 cursor-pointer active:scale-95 ${
+                                  sc.roomId === activeRoomId
+                                    ? 'bg-[#1890FF] hover:bg-[#40A9FF] ring-2 ring-[#1890FF]/30 shadow-[0_2px_8px_rgba(24,144,255,0.3)]'
+                                    : 'bg-[#1890FF] hover:bg-[#40A9FF] shadow-[0_2px_6px_rgba(24,144,255,0.24)]'
+                                }`}
+                              >
+                                {sc.roomId === activeRoomId ? (
+                                  <>
+                                    <Maximize2 className="w-3.5 h-3.5" />
+                                    <span>Quay lại</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Video className="w-3.5 h-3.5" />
+                                    <span>Vào phòng</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          ) : occurrenceState?.endedAt ? (
+                            <span className="text-[11px] text-[#838899] tabular-nums shrink-0">
+                              Xong lúc {formatMessageTime(occurrenceState.endedAt)}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      {/* Row 5: Auto-linked Meeting Note on Completed Schedule */}
+                      {isCompleted && (
+                        linkedSummary ? (
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              if (sc.roomId === activeRoomId) {
-                                setIsRoomMinimized(false);
-                              } else {
-                                joinRoom(sc.roomId, targetRoom);
-                              }
+                              setViewingSummary(linkedSummary);
                             }}
-                            title={`Vào phòng "${roomDisplayTitle}"`}
-                            className={`h-8 px-3.5 rounded-[8px] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 shrink-0 transition-all duration-150 cursor-pointer active:scale-95 ${sc.roomId === activeRoomId
-                              ? 'bg-[#1890FF] hover:bg-[#40A9FF] ring-2 ring-[#1890FF]/30 shadow-[0_2px_8px_rgba(24,144,255,0.3)]'
-                              : 'bg-[#1890FF] hover:bg-[#40A9FF] shadow-[0_2px_6px_rgba(24,144,255,0.24)]'
-                              }`}
+                            className="w-full px-2.5 py-2 rounded-[9px] bg-white dark:bg-[#17181B] border border-[#BAE0FF] dark:border-[#1890FF]/35 hover:border-[#1890FF] hover:bg-[#F0F7FF]/60 dark:hover:bg-[#1890FF]/12 flex items-center justify-between gap-2 text-left transition cursor-pointer group/note"
+                            title="Mở biên bản họp AI đã gắn với lịch họp này"
                           >
-                            {sc.roomId === activeRoomId ? (
-                              <>
-                                <Maximize2 className="w-3.5 h-3.5" />
-                                <span>Quay lại phòng</span>
-                              </>
-                            ) : (
-                              <>
-                                <Video className="w-3.5 h-3.5" />
-                                <span>Vào phòng</span>
-                              </>
-                            )}
+                            <div className="flex items-center gap-2 min-w-0">
+                              <div className="w-6 h-6 rounded-[6px] bg-[rgba(24,144,255,0.12)] text-[#1890FF] flex items-center justify-center shrink-0">
+                                <FileText className="w-3.5 h-3.5" />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="text-[11.5px] font-semibold text-[#1890FF] truncate leading-tight">
+                                  Biên bản họp AI
+                                </div>
+                                <div className="text-[10.5px] text-[#838899] truncate tabular-nums leading-tight">
+                                  {formatMessageTime(linkedSummary.createdAt)}
+                                  {linkedSummary.durationSec
+                                    ? ` · ${Math.max(1, Math.round(linkedSummary.durationSec / 60))} phút`
+                                    : ''}
+                                </div>
+                              </div>
+                            </div>
+                            <ExternalLink className="w-3.5 h-3.5 text-[#1890FF] shrink-0 opacity-75 group-hover/note:opacity-100 transition" />
                           </button>
-                        </div>
-                      </div>
+                        ) : (
+                          <div className="px-2.5 py-1.5 rounded-[8px] bg-white/70 dark:bg-[#17181B]/60 border border-dashed border-[#D0D5DF] dark:border-[#323438] text-[11px] text-[#838899] flex items-center gap-1.5">
+                            <FileText className="w-3 h-3 shrink-0 opacity-70" />
+                            <span>Chưa có biên bản họp AI gắn kèm</span>
+                          </div>
+                        )
+                      )}
                     </div>
                   );
                 })}
@@ -3834,6 +4688,20 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         initialDateStr={selectedDateKey}
         editingSchedule={editingSchedule}
         readOnly={isBookModalReadOnly}
+        occurrenceState={
+          editingSchedule ? editingSchedule.completedOccurrences?.[selectedDateKey] || null : null
+        }
+        linkedSummary={
+          editingSchedule
+            ? findMatchingSummaryForSchedule(editingSchedule, selectedDateKey, summaries)
+            : null
+        }
+        onOpenSummary={(sum) => {
+          setIsBookModalOpen(false);
+          setEditingSchedule(null);
+          setIsBookModalReadOnly(false);
+          setViewingSummary(sum);
+        }}
         rooms={rooms}
         schedules={schedules}
         users={users}

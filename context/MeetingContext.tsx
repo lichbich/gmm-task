@@ -22,6 +22,7 @@ import {
   IS_TEST_DB,
 } from '../lib/firebase';
 import { useApp } from './AppContext';
+import { sendPushNotification } from '../lib/notificationService';
 import {
   extractSpeechAudioChunksFromFile,
   checkBlobHasAudibleSpeech,
@@ -33,18 +34,24 @@ import {
   MeetingRoomKind,
   MeetingParticipant,
   MeetingChatMessage,
+  MeetingChatReplyTo,
   MeetingPublishedTrack,
   MeetingSummaryRecord,
   MeetingSummaryComment,
   MeetingSummaryEditLog,
   MeetingDialogueEntry,
   MeetingScheduleRecord,
+  MeetingScheduleOccurrenceState,
   MeetingRecurrence,
+  getMeetingDateKey,
+  findMatchingSummaryForSchedule,
+  findMatchingScheduleForSummary,
+  getActiveScheduleForRoom,
 } from '../types/meeting';
 
 // Completely isolated RTDB root node outside `/gmm-task` so meeting signaling & chat
 // NEVER trigger reloads on the main task tree.
-const MEETINGS_ROOT_NODE = IS_TEST_DB ? 'saho-meetings-test' : 'saho-meetings';
+export const MEETINGS_ROOT_NODE = IS_TEST_DB ? 'saho-meetings-test' : 'saho-meetings';
 
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const STALE_PARTICIPANT_MS = 90_000;
@@ -92,6 +99,7 @@ export interface CreateMeetingScheduleInput {
 
 interface MeetingContextValue {
   rooms: MeetingRoomRecord[];
+  isRoomsLoaded: boolean;
   summaries: MeetingSummaryRecord[];
   schedules: MeetingScheduleRecord[];
   totalActiveParticipants: number;
@@ -123,12 +131,17 @@ interface MeetingContextValue {
 
   // Audio/Video device selection & local mic gain / noise gate
   audioDevices: MediaDeviceInfo[];
+  audioOutputDevices: MediaDeviceInfo[];
   videoDevices: MediaDeviceInfo[];
   selectedAudioDeviceId: string;
+  selectedAudioOutputDeviceId: string;
   selectedVideoDeviceId: string;
+  canSelectAudioOutput: boolean;
   refreshMediaDevices: () => Promise<void>;
   selectAudioDevice: (deviceId: string) => Promise<void>;
+  selectAudioOutputDevice: (deviceId: string) => Promise<void>;
   selectVideoDevice: (deviceId: string) => Promise<void>;
+  testSpeakerOutput: () => Promise<void>;
   micVolume: number; // 0 to 2 (0% to 200%)
   micSensitivity: number; // Legacy kept for type compatibility
   micInputLevel: number; // 0 to 100 live denoised output meter
@@ -177,8 +190,11 @@ interface MeetingContextValue {
   switchScreenShare: (options?: ScreenShareOptions) => Promise<void>;
   toggleCamera: () => Promise<void>;
   toggleHandRaise: () => void;
-  sendChatMessage: (text: string) => Promise<void>;
+  sendChatMessage: (text: string, replyTo?: MeetingChatReplyTo) => Promise<void>;
+  editChatMessage: (messageId: string, newText: string) => Promise<void>;
+  deleteChatMessage: (messageId: string) => Promise<void>;
   updateSharedNotes: (notes: string) => void;
+  setRoomWhiteboardOpen: (open: boolean) => Promise<void>;
   startLocalRecording: (options?: StartLocalRecordingOptions) => Promise<void>;
   stopLocalRecording: () => void;
   toggleAiAudioCapture: () => Promise<'started' | 'stopped-with-audio' | 'stopped-empty'>;
@@ -205,6 +221,12 @@ interface MeetingContextValue {
     updates: Partial<CreateMeetingScheduleInput>
   ) => Promise<boolean>;
   deleteSchedule: (scheduleId: string) => Promise<void>;
+  completeSchedule: (
+    scheduleId: string,
+    dateKey: string,
+    summaryId?: string
+  ) => Promise<boolean>;
+  reopenSchedule: (scheduleId: string, dateKey: string) => Promise<boolean>;
 }
 
 const MeetingContext = createContext<MeetingContextValue | undefined>(undefined);
@@ -400,6 +422,7 @@ function blobToBase64(blob: Blob): Promise<string> {
  * conflicting `a=extmap:` lines in subsequent SDPs.
  */
 const LOCAL_STORAGE_AUDIO_DEVICE = 'saho_meeting_audio_device_v1';
+const LOCAL_STORAGE_AUDIO_OUTPUT_DEVICE = 'saho_meeting_audio_output_device_v1';
 const LOCAL_STORAGE_VIDEO_DEVICE = 'saho_meeting_video_device_v1';
 const LOCAL_STORAGE_MIC_VOLUME = 'saho_meeting_mic_volume_v1';
 const LOCAL_STORAGE_MIC_SENSITIVITY = 'saho_meeting_mic_sensitivity_v2';
@@ -688,13 +711,111 @@ function sanitizeSdpExtmaps(sdp: string, idToUriMap: Map<number, string>): strin
   return out.join('\r\n');
 }
 
+const MEETING_ROOMS_CACHE_KEY = `saho_meeting_rooms_cache_v1_${MEETINGS_ROOT_NODE}`;
+const AUTH_SESSION_STORAGE_KEY = 'gmm_task_auth_session_v2';
+
+function getLocalMeetingRoomsCache(): Record<string, MeetingRoomRecord> {
+  if (typeof window === 'undefined') return {};
+  try {
+    // Only hydrate cached rooms when an auth session exists in this browser
+    if (!localStorage.getItem(AUTH_SESSION_STORAGE_KEY)) return {};
+    const raw = localStorage.getItem(MEETING_ROOMS_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed as Record<string, MeetingRoomRecord>;
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalMeetingRoomsCache(roomsMap: Record<string, MeetingRoomRecord>) {
+  if (typeof window === 'undefined') return;
+  try {
+    // Store only lightweight metadata (no live participants/messages) so reload is instant & fresh
+    const slim: Record<string, MeetingRoomRecord> = {};
+    Object.entries(roomsMap).forEach(([id, r]) => {
+      if (!r || typeof r !== 'object') return;
+      slim[id] = {
+        id: r.id || id,
+        title: r.title,
+        kind: r.kind,
+        roleCode: r.roleCode,
+        isPermanent: r.isPermanent,
+        description: r.description,
+        createdByAccount: r.createdByAccount,
+        createdByName: r.createdByName,
+        createdAt: r.createdAt,
+        participants: {},
+        messages: {},
+      };
+    });
+    localStorage.setItem(MEETING_ROOMS_CACHE_KEY, JSON.stringify(slim));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function applyAudioSinkId(el: HTMLAudioElement | null | undefined, sinkId: string) {
+  if (!el) return;
+  const anyEl = el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+  if (typeof anyEl.setSinkId !== 'function') return;
+  anyEl.setSinkId(sinkId || '').catch(() => {});
+}
+
+// Generate a pleasant 2-note chime WAV Blob in memory so speaker tests route strictly through `setSinkId`
+function createSpeakerTestChimeUrl(): string {
+  const sampleRate = 24000;
+  const durationSec = 0.42;
+  const numSamples = Math.floor(sampleRate * durationSec);
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    const isSecondNote = t >= 0.16;
+    const localT = isSecondNote ? t - 0.16 : t;
+    const freq = isSecondNote ? 880 : 659.25; // E5 -> A5
+    const attack = Math.min(1, localT / 0.015);
+    const decay = Math.exp(-localT * (isSecondNote ? 10 : 14));
+    const sample = Math.sin(2 * Math.PI * freq * localT) * attack * decay * 0.32;
+    view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, sample)) * 32767, true);
+  }
+
+  return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }));
+}
+
 export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { currentUser, roles, users, hasPermission } = useApp();
   const canUseMeetings = hasPermission('meeting_access', currentUser);
 
-  const [dbRoomsMap, setDbRoomsMap] = useState<Record<string, MeetingRoomRecord>>({});
+  const [dbRoomsMap, setDbRoomsMap] = useState<Record<string, MeetingRoomRecord>>(() =>
+    getLocalMeetingRoomsCache()
+  );
+  const [isRoomsLoaded, setIsRoomsLoaded] = useState<boolean>(false);
   const [summaries, setSummaries] = useState<MeetingSummaryRecord[]>([]);
   const [schedules, setSchedules] = useState<MeetingScheduleRecord[]>([]);
+  const [scheduleClockNow, setScheduleClockNow] = useState<number>(() => Date.now());
+  const schedulesRef = useRef<MeetingScheduleRecord[]>([]);
+  const summariesRef = useRef<MeetingSummaryRecord[]>([]);
+  const emptyRoomAutoEndTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   // Active call state
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
@@ -722,6 +843,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Device selection states
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
+  const [audioOutputDevices, setAudioOutputDevices] = useState<MediaDeviceInfo[]>([]);
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedAudioDeviceId, setSelectedAudioDeviceId] = useState<string>(() => {
     if (typeof window === 'undefined') return '';
@@ -731,6 +853,20 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return '';
     }
   });
+  const [selectedAudioOutputDeviceId, setSelectedAudioOutputDeviceId] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return localStorage.getItem(LOCAL_STORAGE_AUDIO_OUTPUT_DEVICE) || '';
+    } catch {
+      return '';
+    }
+  });
+  const selectedAudioOutputDeviceIdRef = useRef<string>(selectedAudioOutputDeviceId);
+  selectedAudioOutputDeviceIdRef.current = selectedAudioOutputDeviceId;
+  const canSelectAudioOutput =
+    typeof window !== 'undefined' &&
+    typeof HTMLMediaElement !== 'undefined' &&
+    typeof (HTMLMediaElement.prototype as any).setSinkId === 'function';
   const [selectedVideoDeviceId, setSelectedVideoDeviceId] = useState<string>(() => {
     if (typeof window === 'undefined') return '';
     try {
@@ -906,6 +1042,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const aiSegmentStartSecRef = useRef<number>(0);
   const aiCaptureStartedAtRef = useRef<number>(0);
   const aiSpeakerTimelineRef = useRef<Array<{ speaker: string; startSec: number; endSec: number }>>([]);
+  // Cumulative participants observed during the active room session (accountLower -> "Name (@Account)")
+  // Ensures anyone who joined via sidebar/lobby/schedule and left before AI summary is still counted!
+  const sessionParticipantsRef = useRef<Map<string, string>>(new Map());
   const activeParticipantsByPeerRef = useRef<Record<string, MeetingParticipant>>({});
   const notesDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const audioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
@@ -934,7 +1073,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Only opens listener for accounts permitted to access Meetings (zero overhead for others)
   useEffect(() => {
     if (!currentUser || !canUseMeetings) {
-      setDbRoomsMap({});
+      // If user is explicitly logged in without permission OR truly logged out (no stored session), clear state.
+      // Keep local cache intact during the brief 1-frame auth hydration on page reload so room names never flash!
+      const hasStoredSession =
+        typeof window !== 'undefined' && Boolean(localStorage.getItem(AUTH_SESSION_STORAGE_KEY));
+      if ((currentUser && !canUseMeetings) || (!currentUser && !hasStoredSession)) {
+        setDbRoomsMap({});
+        setIsRoomsLoaded(false);
+      }
       setSummaries([]);
       setSchedules([]);
       return;
@@ -944,6 +1090,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const unsubRooms = onValue(roomsRef, (snap) => {
       if (!snap.exists()) {
         setDbRoomsMap({});
+        setIsRoomsLoaded(true);
+        saveLocalMeetingRoomsCache({});
         return;
       }
       const raw = snap.val() as Record<string, MeetingRoomRecord>;
@@ -994,6 +1142,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       });
       setDbRoomsMap(cleaned);
+      setIsRoomsLoaded(true);
+      saveLocalMeetingRoomsCache(cleaned);
     });
 
     const summariesRef = ref(database, `${MEETINGS_ROOT_NODE}/summaries`);
@@ -1064,6 +1214,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           createdByAccount: String(item.createdByAccount || ''),
           createdByName: String(item.createdByName || ''),
           createdAt: Number(item.createdAt || 0),
+          completedOccurrences:
+            item.completedOccurrences && typeof item.completedOccurrences === 'object'
+              ? (item.completedOccurrences as Record<string, MeetingScheduleOccurrenceState>)
+              : undefined,
         }));
       list.sort((a, b) => {
         if (a.date !== b.date) return a.date.localeCompare(b.date);
@@ -1081,6 +1235,11 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Build combined list of permanent dynamic rooms (All-Hands + every Admin-configured role) + custom rooms
   const rooms = useMemo<MeetingRoomRecord[]>(() => {
+    // Never flash hardcoded default fallback names before Firebase (or local cache) has loaded real room titles
+    if (!isRoomsLoaded && Object.keys(dbRoomsMap).length === 0) {
+      return [];
+    }
+
     const permanentList: MeetingRoomRecord[] = [];
 
     // 1. All-Hands room
@@ -1145,7 +1304,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
 
     return [...permanentList, ...customRooms];
-  }, [dbRoomsMap, roles]);
+  }, [dbRoomsMap, roles, isRoomsLoaded]);
 
   const activeRoom = useMemo(
     () => (activeRoomId ? rooms.find((r) => r.id === activeRoomId) || dbRoomsMap[activeRoomId] || null : null),
@@ -1153,8 +1312,194 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   useEffect(() => {
-    activeParticipantsByPeerRef.current = activeRoom?.participants || {};
+    schedulesRef.current = schedules;
+  }, [schedules]);
+
+  useEffect(() => {
+    summariesRef.current = summaries;
+  }, [summaries]);
+
+  // Lightweight 15s clock tick so scheduled meetings automatically flip to "in-progress" right at startTime
+  useEffect(() => {
+    if (!canUseMeetings) return;
+    setScheduleClockNow(Date.now());
+    const id = setInterval(() => setScheduleClockNow(Date.now()), 15_000);
+    return () => clearInterval(id);
+  }, [canUseMeetings]);
+
+  // Auto-start scheduled meeting strictly at its configured startTime once participants are in the room,
+  // and continuously record actual attendees into `completedOccurrences/{dateKey}/attended/{safeKey}` (atomic update)
+  useEffect(() => {
+    if (!activeRoom || connectionState !== 'connected' || !canUseMeetings) return;
+    const active = getActiveScheduleForRoom(activeRoom.id, schedules, scheduleClockNow);
+    if (!active) return;
+    const existingOcc = active.schedule.completedOccurrences?.[active.dateKey];
+    if (existingOcc?.status === 'completed') return;
+
+    const toSafeKey = (acc: string) => acc.trim().toLowerCase().replace(/[.#$/\[\]]/g, '_');
+    const updates: Record<string, any> = {};
+
+    if (existingOcc?.status !== 'in-progress') {
+      updates.status = 'in-progress';
+      updates.startedAt = active.startMs;
+    }
+
+    const existingAttended = existingOcc?.attended || {};
+    Object.values(activeRoom.participants || {}).forEach((p) => {
+      if (!p?.account) return;
+      const safeKey = toSafeKey(p.account);
+      if (!safeKey || existingAttended[safeKey]) return;
+      updates[`attended/${safeKey}`] = {
+        account: p.account,
+        name: p.name || p.account,
+        joinedAt: p.joinedAt || Date.now(),
+      };
+    });
+
+    if (Object.keys(updates).length === 0) return;
+
+    update(
+      ref(
+        database,
+        `${MEETINGS_ROOT_NODE}/schedules/${active.schedule.id}/completedOccurrences/${active.dateKey}`
+      ),
+      updates
+    ).catch(() => {});
+  }, [activeRoom, connectionState, schedules, scheduleClockNow, canUseMeetings]);
+
+  // Case 2 safety net: if an "in-progress" scheduled meeting's room becomes empty (e.g. last person closed tab),
+  // wait 20s grace (protects against quick F5 reload) and auto-complete it (preserving `attended`).
+  useEffect(() => {
+    if (!canUseMeetings || !currentUser) return;
+    const todayKey = getMeetingDateKey(Date.now());
+    const activeTimerKeys = new Set<string>();
+
+    schedules.forEach((sc) => {
+      const occ = sc.completedOccurrences?.[todayKey];
+      if (occ?.status !== 'in-progress') return;
+      const room = rooms.find((r) => r.id === sc.roomId);
+      const participantCount = Object.keys(room?.participants || {}).length;
+      const timerKey = `${sc.id}::${todayKey}`;
+
+      if (participantCount === 0) {
+        activeTimerKeys.add(timerKey);
+        if (!emptyRoomAutoEndTimersRef.current.has(timerKey)) {
+          const timer = setTimeout(() => {
+            emptyRoomAutoEndTimersRef.current.delete(timerKey);
+            const latestSched = schedulesRef.current.find((s) => s.id === sc.id);
+            const latestOcc = latestSched?.completedOccurrences?.[todayKey];
+            if (!latestSched || latestOcc?.status !== 'in-progress') return;
+            const matchedSum = findMatchingSummaryForSchedule(
+              latestSched,
+              todayKey,
+              summariesRef.current
+            );
+            const completedUpdates: Record<string, any> = {
+              status: 'completed',
+              endedAt: Date.now(),
+              endedByAccount: currentUser.account,
+              endedByName: 'Tự động (mọi người đã rời phòng)',
+              ...(latestOcc.startedAt ? { startedAt: latestOcc.startedAt } : {}),
+              ...(matchedSum ? { summaryId: matchedSum.id } : {}),
+            };
+            update(
+              ref(
+                database,
+                `${MEETINGS_ROOT_NODE}/schedules/${latestSched.id}/completedOccurrences/${todayKey}`
+              ),
+              completedUpdates
+            ).catch(() => {});
+            if (matchedSum) {
+              update(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${matchedSum.id}`), {
+                scheduleId: latestSched.id,
+                scheduleDate: todayKey,
+                scheduleTopic: latestSched.topic,
+              }).catch(() => {});
+            }
+          }, 20_000);
+          emptyRoomAutoEndTimersRef.current.set(timerKey, timer);
+        }
+      }
+    });
+
+    // Clear timers for rooms that got participants back or completed manually
+    emptyRoomAutoEndTimersRef.current.forEach((timer, key) => {
+      if (!activeTimerKeys.has(key)) {
+        clearTimeout(timer);
+        emptyRoomAutoEndTimersRef.current.delete(key);
+      }
+    });
+  }, [rooms, schedules, canUseMeetings, currentUser]);
+
+  useEffect(() => {
+    const timersMap = emptyRoomAutoEndTimersRef.current;
+    return () => {
+      timersMap.forEach((t) => clearTimeout(t));
+      timersMap.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const pMap = activeRoom?.participants || {};
+    activeParticipantsByPeerRef.current = pMap;
+    Object.values(pMap).forEach((p) => {
+      if (!p?.account) return;
+      const key = p.account.trim().toLowerCase();
+      if (!key) return;
+      sessionParticipantsRef.current.set(key, `${p.name || p.account} (@${p.account})`);
+    });
   }, [activeRoom?.participants]);
+
+  // Helper: deduplicate & resolve all real participants (session roster + speakers + chatters + AI transcript)
+  const buildAccurateParticipantsList = useCallback(
+    (
+      rawLabels: string[],
+      dialogueTurns?: MeetingDialogueEntry[]
+    ): string[] => {
+      const byAccount = new Map<string, (typeof users)[number]>();
+      const byName = new Map<string, (typeof users)[number]>();
+      (users || []).forEach((u) => {
+        if (u?.account) byAccount.set(u.account.trim().toLowerCase(), u);
+        if (u?.name) byName.set(u.name.trim().toLowerCase(), u);
+      });
+
+      const merged: string[] = [];
+      const seen = new Set<string>();
+
+      const addCandidate = (raw?: string) => {
+        const clean = (raw || '').trim();
+        if (!clean) return;
+        const accMatch = /@([A-Za-z0-9._-]+)/.exec(clean);
+        let user = accMatch ? byAccount.get(accMatch[1].toLowerCase()) : undefined;
+        if (!user) {
+          user = byAccount.get(clean.toLowerCase()) || byName.get(clean.toLowerCase());
+        }
+        if (!user && clean.includes('(')) {
+          user = byName.get(clean.split('(')[0].trim().toLowerCase());
+        }
+        const account = user?.account || accMatch?.[1];
+        const displayName = user?.name || clean.replace(/\s*\(@[^)]+\)\s*$/, '').trim() || clean;
+        const key = account ? `acc:${account.toLowerCase()}` : `name:${displayName.toLowerCase()}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        merged.push(account ? `${displayName} (@${account})` : displayName);
+      };
+
+      rawLabels.forEach(addCandidate);
+      (dialogueTurns || []).forEach((turn) => {
+        const sp = (turn?.speaker || '').trim();
+        if (!sp) return;
+        if (sp.includes(',') && !sp.includes('(')) {
+          sp.split(',').forEach((part) => addCandidate(part));
+        } else {
+          addCandidate(sp);
+        }
+      });
+
+      return merged;
+    },
+    [users]
+  );
 
   const knownProjectMembersList = useMemo(() => {
     return (users || [])
@@ -1605,14 +1950,16 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [ensureAudioMixer, stopMicTest, wireMicNoiseFilterGraph, ensureRnnoiseNode]
   );
 
-  // Enumerate connected microphones & cameras (deduplicated & excluding empty unpermitted stubs)
+  // Enumerate connected microphones, speakers & cameras (deduplicated & excluding empty unpermitted stubs)
   const refreshMediaDevices = useCallback(async () => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       const seenMicIds = new Set<string>();
+      const seenSpeakerIds = new Set<string>();
       const seenCamIds = new Set<string>();
       const mics: MediaDeviceInfo[] = [];
+      const speakers: MediaDeviceInfo[] = [];
       const cams: MediaDeviceInfo[] = [];
 
       for (const d of devices) {
@@ -1621,6 +1968,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (d.kind === 'audioinput' && !seenMicIds.has(id)) {
           seenMicIds.add(id);
           mics.push(d);
+        } else if (
+          d.kind === 'audiooutput' &&
+          id !== 'default' &&
+          !seenSpeakerIds.has(id)
+        ) {
+          seenSpeakerIds.add(id);
+          speakers.push(d);
         } else if (d.kind === 'videoinput' && !seenCamIds.has(id)) {
           seenCamIds.add(id);
           cams.push(d);
@@ -1628,11 +1982,19 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       setAudioDevices(mics);
+      setAudioOutputDevices(speakers);
       setVideoDevices(cams);
 
       setSelectedAudioDeviceId((prev) => {
         if (prev && mics.some((m) => m.deviceId === prev)) return prev;
         return mics[0]?.deviceId || '';
+      });
+      setSelectedAudioOutputDeviceId((prev) => {
+        if (!prev) return '';
+        if (speakers.some((s) => s.deviceId === prev)) return prev;
+        selectedAudioOutputDeviceIdRef.current = '';
+        audioElementsRef.current.forEach((el) => applyAudioSinkId(el, ''));
+        return '';
       });
       setSelectedVideoDeviceId((prev) => {
         if (prev && cams.some((c) => c.deviceId === prev)) return prev;
@@ -1787,6 +2149,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         const audioEl = new Audio(url);
         audioEl.volume = 1;
+        applyAudioSinkId(audioEl, selectedAudioOutputDeviceIdRef.current);
         micTestAudioElRef.current = audioEl;
         micTestStateRef.current = 'playing';
         setMicTestState('playing');
@@ -2019,6 +2382,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       audioEl.muted = isSpeakerMuted || peerMuted;
       audioEl.volume = Math.max(0, Math.min(1, vol));
       audioEl.srcObject = stream;
+      applyAudioSinkId(audioEl, selectedAudioOutputDeviceIdRef.current);
       audioEl.play().catch(() => {
         // Autoplay policy will resume on next interaction
       });
@@ -3013,6 +3377,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const rId = activeRoomIdRef.current;
     const pId = myPeerIdRef.current;
+    const remainingOtherPeersCount = Object.keys(activeParticipantsByPeerRef.current || {}).filter(
+      (peerKey) => peerKey !== pId
+    ).length;
+
     activeRoomIdRef.current = null;
     myPeerIdRef.current = null;
     isJoiningRef.current = false;
@@ -3025,6 +3393,67 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       try {
         await remove(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`));
       } catch {}
+
+      // Case 2: If the departing user is the LAST person in the room and a scheduled meeting
+      // had already reached its configured startTime (and isn't completed yet), auto-end it & persist attendees!
+      if (remainingOtherPeersCount === 0) {
+        const activeSched = getActiveScheduleForRoom(rId, schedulesRef.current, Date.now());
+        if (activeSched) {
+          const matchedSum = findMatchingSummaryForSchedule(
+            activeSched.schedule,
+            activeSched.dateKey,
+            summariesRef.current
+          );
+          const existingAttended =
+            activeSched.schedule.completedOccurrences?.[activeSched.dateKey]?.attended || {};
+          const toSafeKey = (acc: string) => acc.trim().toLowerCase().replace(/[.#$/\[\]]/g, '_');
+          const completedUpdates: Record<string, any> = {
+            status: 'completed',
+            startedAt: activeSched.startMs,
+            endedAt: Date.now(),
+            endedByAccount: currentUser?.account || 'system',
+            endedByName: 'Tự động (mọi người đã rời phòng)',
+            ...(matchedSum ? { summaryId: matchedSum.id } : {}),
+          };
+          // Ensure every participant observed in this session is also saved into `attended`
+          sessionParticipantsRef.current.forEach((formattedLabel, accLower) => {
+            const safeKey = toSafeKey(accLower);
+            if (!safeKey || existingAttended[safeKey]) return;
+            const accMatch = /@([A-Za-z0-9._-]+)/.exec(formattedLabel);
+            const acc = accMatch?.[1] || accLower;
+            const name = formattedLabel.replace(/\s*\(@[^)]+\)\s*$/, '').trim() || acc;
+            completedUpdates[`attended/${safeKey}`] = {
+              account: acc,
+              name,
+              joinedAt: Date.now(),
+            };
+          });
+          if (currentUser?.account) {
+            const myKey = toSafeKey(currentUser.account);
+            if (myKey && !existingAttended[myKey] && !completedUpdates[`attended/${myKey}`]) {
+              completedUpdates[`attended/${myKey}`] = {
+                account: currentUser.account,
+                name: currentUser.name || currentUser.account,
+                joinedAt: Date.now(),
+              };
+            }
+          }
+          update(
+            ref(
+              database,
+              `${MEETINGS_ROOT_NODE}/schedules/${activeSched.schedule.id}/completedOccurrences/${activeSched.dateKey}`
+            ),
+            completedUpdates
+          ).catch(() => {});
+          if (matchedSum) {
+            update(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${matchedSum.id}`), {
+              scheduleId: activeSched.schedule.id,
+              scheduleDate: activeSched.dateKey,
+              scheduleTopic: activeSched.schedule.topic,
+            }).catch(() => {});
+          }
+        }
+      }
     }
 
     if (pubPcRef.current) {
@@ -3134,6 +3563,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     prevParticipantAccountsRef.current = new Set();
     presenceSoundInitializedForRoomRef.current = null;
     lastHandledMuteCmdRef.current = 0;
+    sessionParticipantsRef.current.clear();
   }, [stopLocalRecording, stopAiAudioCapture, unregisterAudioStreamForPeer]);
 
   useEffect(() => {
@@ -3588,18 +4018,23 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setIsSpeakerMuted((prev) => !prev);
   }, []);
 
-  const captureScreenDisplayStream = useCallback((options?: ScreenShareOptions) => {
+  const captureScreenDisplayStream = useCallback(async (options?: ScreenShareOptions) => {
     const preferCurrentTab = Boolean(options?.preferCurrentTab);
-    return navigator.mediaDevices.getDisplayMedia({
+    const stream = await navigator.mediaDevices.getDisplayMedia({
       video: {
         frameRate: { ideal: 15, max: 20 },
         width: { ideal: 1920, max: 1920 },
         height: { ideal: 1080, max: 1080 },
       },
-      // Disable voice-only DSP on shared tab/app audio so music, videos & UI sounds stay stereo
-      // and crystal-clear while `restrictOwnAudio: true` excludes Saho Task voices at OS level.
-      // When explicitly sharing THIS Saho Task tab (`preferCurrentTab`), disable tab audio so
-      // remote voices played in this tab are never echoed back.
+      // Google Meet Web echo-prevention strategy:
+      // 1. Regular picker excludes THIS Saho Task tab (`selfBrowserSurface: 'exclude'`) so users
+      //    never accidentally share this meeting tab with tab audio enabled.
+      // 2. Dedicated "Chia sẻ chính tab Saho Task này" (`preferCurrentTab: true`) forces `audio: false`.
+      // 3. For other browser tabs (YouTube, Figma, Web apps), browser isolates that tab's audio cleanly
+      //    with zero remote voice echo (`suppressLocalAudioPlayback: false` keeps local sound working).
+      // 4. For Entire Screen / Window captures, request `restrictOwnAudio: true` (Chrome/Edge 141+);
+      //    if the browser does not confirm OS-level self-audio exclusion, strip the loopback audio track
+      //    so remote participants NEVER hear their own voices echoed back.
       audio: preferCurrentTab
         ? false
         : {
@@ -3608,12 +4043,35 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             autoGainControl: false,
             channelCount: 2,
             restrictOwnAudio: true,
+            suppressLocalAudioPlayback: false,
           },
       systemAudio: 'include',
       windowAudio: 'window',
-      selfBrowserSurface: 'include',
+      selfBrowserSurface: preferCurrentTab ? 'include' : 'exclude',
       ...(preferCurrentTab ? { preferCurrentTab: true } : {}),
     } as any);
+
+    const videoTrack = stream.getVideoTracks()[0];
+    const audioTrack = stream.getAudioTracks()[0];
+    if (videoTrack && audioTrack) {
+      const videoSettings = (videoTrack.getSettings?.() || {}) as Record<string, any>;
+      const audioSettings = (audioTrack.getSettings?.() || {}) as Record<string, any>;
+      const displaySurface = videoSettings.displaySurface as string | undefined;
+      const isIsolatedBrowserTab = displaySurface === 'browser';
+      const hasOwnAudioExclusion = audioSettings.restrictOwnAudio === true;
+
+      if (!isIsolatedBrowserTab && !hasOwnAudioExclusion) {
+        console.info(
+          '[Meeting] Stripped system/window loopback audio (restrictOwnAudio unsupported) to prevent remote voice echo.'
+        );
+        stream.removeTrack(audioTrack);
+        try {
+          audioTrack.stop();
+        } catch {}
+      }
+    }
+
+    return stream;
   }, []);
 
   const attachScreenEndedHandler = useCallback(
@@ -4066,6 +4524,51 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [isCameraOn, refreshMediaDevices]
   );
 
+  const selectAudioOutputDevice = useCallback(async (deviceId: string) => {
+    setSelectedAudioOutputDeviceId(deviceId);
+    selectedAudioOutputDeviceIdRef.current = deviceId;
+    try {
+      localStorage.setItem(LOCAL_STORAGE_AUDIO_OUTPUT_DEVICE, deviceId);
+    } catch {}
+
+    // Route all live remote voice & remote screen-audio elements immediately to the chosen speaker
+    audioElementsRef.current.forEach((audioEl) => {
+      applyAudioSinkId(audioEl, deviceId);
+    });
+    if (micTestAudioElRef.current) {
+      applyAudioSinkId(micTestAudioElRef.current, deviceId);
+    }
+    const anyCtx = audioContextRef.current as
+      | (AudioContext & { setSinkId?: (id: string) => Promise<void> })
+      | null;
+    if (anyCtx && typeof anyCtx.setSinkId === 'function') {
+      anyCtx.setSinkId(deviceId || '').catch(() => {});
+    }
+  }, []);
+
+  const testSpeakerOutput = useCallback(async () => {
+    if (typeof window === 'undefined') return;
+    try {
+      const url = createSpeakerTestChimeUrl();
+      const testEl = new Audio(url);
+      testEl.volume = 0.85;
+      const anyEl = testEl as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+      if (typeof anyEl.setSinkId === 'function') {
+        try {
+          await anyEl.setSinkId(selectedAudioOutputDeviceIdRef.current || '');
+        } catch {}
+      }
+      const cleanup = () => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {}
+      };
+      testEl.onended = cleanup;
+      testEl.onerror = cleanup;
+      await testEl.play();
+    } catch {}
+  }, []);
+
   const toggleHandRaise = useCallback(() => {
     const rId = activeRoomIdRef.current;
     const pId = myPeerIdRef.current;
@@ -4154,11 +4657,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (activeRoomIdRef.current === roomId) {
       await leaveRoom();
     }
-    await remove(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}`));
+    await Promise.all([
+      remove(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}`)),
+      remove(ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}`)).catch(() => {}),
+    ]);
   }, [leaveRoom]);
 
   const sendChatMessage = useCallback(
-    async (text: string) => {
+    async (text: string, replyTo?: MeetingChatReplyTo) => {
       const rId = activeRoomIdRef.current;
       if (!rId || !currentUser || !text.trim()) return;
       const msgId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -4170,7 +4676,36 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         text: text.trim(),
         createdAt: Date.now(),
       };
+      if (replyTo) {
+        msg.replyTo = {
+          messageId: replyTo.messageId,
+          senderAccount: replyTo.senderAccount,
+          senderName: replyTo.senderName,
+          text: replyTo.text.slice(0, 160),
+        };
+      }
       await set(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/messages/${msgId}`), msg);
+    },
+    [currentUser]
+  );
+
+  const editChatMessage = useCallback(
+    async (messageId: string, newText: string) => {
+      const rId = activeRoomIdRef.current;
+      if (!rId || !currentUser || !messageId || !newText.trim()) return;
+      await update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/messages/${messageId}`), {
+        text: newText.trim(),
+        editedAt: Date.now(),
+      });
+    },
+    [currentUser]
+  );
+
+  const deleteChatMessage = useCallback(
+    async (messageId: string) => {
+      const rId = activeRoomIdRef.current;
+      if (!rId || !currentUser || !messageId) return;
+      await remove(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/messages/${messageId}`));
     },
     [currentUser]
   );
@@ -4187,6 +4722,26 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           sharedNotesUpdatedAt: Date.now(),
         }).catch(() => {});
       }, 350);
+    },
+    [currentUser]
+  );
+
+  const setRoomWhiteboardOpen = useCallback(
+    async (open: boolean) => {
+      const rId = activeRoomIdRef.current;
+      if (!rId || !currentUser) return;
+      const now = Date.now();
+      await update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/whiteboardMeta`), {
+        isOpen: open,
+        ...(open
+          ? {
+              openedByAccount: currentUser.account,
+              openedByName: currentUser.name || currentUser.account,
+              openedAt: now,
+            }
+          : {}),
+        updatedAt: now,
+      });
     },
     [currentUser]
   );
@@ -4548,13 +5103,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setIsGeneratingSummary(true);
     setAiSummaryStatusText('Đang chuẩn bị dữ liệu cuộc họp...');
     try {
-      const participantNames = Array.from(
-        new Set(
-          Object.values(activeRoom.participants || {}).map(
-            (p) => `${p.name} (@${p.account})`
-          )
-        )
-      );
+      const baseParticipantLabels = [
+        ...Array.from(sessionParticipantsRef.current.values()),
+        ...Object.values(activeRoom.participants || {}).map((p) => `${p.name || p.account} (@${p.account})`),
+        ...aiSpeakerTimelineRef.current.flatMap((item) => item.speaker.split(',').map((s) => s.trim())),
+      ];
+      const participantNames = buildAccurateParticipantsList(baseParticipantLabels);
 
       const formattedSpeakerTimeline = aiSpeakerTimelineRef.current
         .filter((item) => item.endSec - item.startSec >= 1 || aiSpeakerTimelineRef.current.length <= 20)
@@ -4662,25 +5216,70 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       const summaryId = `sum-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const dialogueList: MeetingDialogueEntry[] = Array.isArray(data.dialogueHighlights)
+        ? data.dialogueHighlights
+        : [];
+      const finalParticipants = buildAccurateParticipantsList(
+        [
+          ...participantNames,
+          ...chatList.map((m) => `${m.senderName} (@${m.senderAccount})`),
+        ],
+        dialogueList
+      );
+      const createdAtMs = Date.now();
+      const durationSecVal = callStartedAt
+        ? Math.max(1, Math.round((createdAtMs - callStartedAt) / 1000))
+        : undefined;
+
+      const matchedScheduleInfo = findMatchingScheduleForSummary(
+        {
+          roomId: activeRoom.id,
+          roomTitle: activeRoom.title,
+          createdAt: createdAtMs,
+          durationSec: durationSecVal,
+        },
+        schedules
+      );
+
       const record: MeetingSummaryRecord = {
         id: summaryId,
         roomId: activeRoom.id,
         roomTitle: activeRoom.title,
         roomKind: activeRoom.kind,
         roleCode: activeRoom.roleCode || '',
-        createdAt: Date.now(),
+        ...(matchedScheduleInfo
+          ? {
+              scheduleId: matchedScheduleInfo.schedule.id,
+              scheduleDate: matchedScheduleInfo.dateKey,
+              scheduleTopic: matchedScheduleInfo.schedule.topic,
+            }
+          : {}),
+        createdAt: createdAtMs,
         createdByAccount: currentUser.account,
         createdByName: currentUser.name || currentUser.account,
-        durationSec: callStartedAt ? Math.max(1, Math.round((Date.now() - callStartedAt) / 1000)) : undefined,
-        participants: participantNames,
+        durationSec: durationSecVal,
+        participants: finalParticipants,
         summary: data.summary || '',
-        dialogueHighlights: Array.isArray(data.dialogueHighlights) ? data.dialogueHighlights : [],
+        dialogueHighlights: dialogueList,
         decisions: Array.isArray(data.decisions) ? data.decisions : [],
         actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
         rawNotes: activeRoom.sharedNotes || '',
       };
 
       await set(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`), record);
+      if (
+        matchedScheduleInfo &&
+        matchedScheduleInfo.schedule.completedOccurrences?.[matchedScheduleInfo.dateKey]?.status ===
+          'completed'
+      ) {
+        update(
+          ref(
+            database,
+            `${MEETINGS_ROOT_NODE}/schedules/${matchedScheduleInfo.schedule.id}/completedOccurrences/${matchedScheduleInfo.dateKey}`
+          ),
+          { summaryId }
+        ).catch(() => {});
+      }
       aiAudioChunksRef.current = [];
       aiAudioSegmentsRef.current = [];
       aiSpeakerTimelineRef.current = [];
@@ -4703,6 +5302,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     stopAiAudioCapture,
     callStartedAt,
     knownProjectMembersList,
+    buildAccurateParticipantsList,
+    schedules,
   ]);
 
   // Process any `.webm` / `.mp4` / `.mp3` / `.wav` / `.m4a` / `.ogg` / `.txt` meeting file locally on
@@ -4730,15 +5331,16 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           options?.roomTitle || activeRoom?.title || cleanFileTitle || 'Cuộc họp từ thông tin tải lên';
         const targetRoleCode = options?.roleCode || activeRoom?.roleCode || '';
 
-        const participantNames = activeRoom
-          ? Array.from(
-              new Set(
-                Object.values(activeRoom.participants || {}).map(
-                  (p) => `${p.name} (@${p.account})`
-                )
-              )
-            )
-          : [`${currentUser.name || currentUser.account} (@${currentUser.account})`];
+        const participantNames = buildAccurateParticipantsList(
+          activeRoom
+            ? [
+                ...Array.from(sessionParticipantsRef.current.values()),
+                ...Object.values(activeRoom.participants || {}).map(
+                  (p) => `${p.name || p.account} (@${p.account})`
+                ),
+              ]
+            : [`${currentUser.name || currentUser.account} (@${currentUser.account})`]
+        );
 
         let directAudioBlob: Blob | null = null;
         let directAudioMime = 'audio/mpeg';
@@ -4812,25 +5414,60 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
 
         const summaryId = `sum-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const dialogueList: MeetingDialogueEntry[] = Array.isArray(data.dialogueHighlights)
+          ? data.dialogueHighlights
+          : [];
+        const finalParticipants = buildAccurateParticipantsList(participantNames, dialogueList);
+        const createdAtMs = Date.now();
+        const matchedScheduleInfo = findMatchingScheduleForSummary(
+          {
+            roomId: targetRoomId,
+            roomTitle: targetRoomTitle,
+            createdAt: createdAtMs,
+            durationSec,
+          },
+          schedules
+        );
+
         const record: MeetingSummaryRecord = {
           id: summaryId,
           roomId: targetRoomId,
           roomTitle: targetRoomTitle,
           roomKind: activeRoom?.kind || 'team',
           roleCode: targetRoleCode,
-          createdAt: Date.now(),
+          ...(matchedScheduleInfo
+            ? {
+                scheduleId: matchedScheduleInfo.schedule.id,
+                scheduleDate: matchedScheduleInfo.dateKey,
+                scheduleTopic: matchedScheduleInfo.schedule.topic,
+              }
+            : {}),
+          createdAt: createdAtMs,
           createdByAccount: currentUser.account,
           createdByName: currentUser.name || currentUser.account,
           durationSec,
-          participants: participantNames,
+          participants: finalParticipants,
           summary: data.summary || '',
-          dialogueHighlights: Array.isArray(data.dialogueHighlights) ? data.dialogueHighlights : [],
+          dialogueHighlights: dialogueList,
           decisions: Array.isArray(data.decisions) ? data.decisions : [],
           actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
           rawNotes: `Phân tích từ file: ${file.name}`,
         };
 
         await set(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`), record);
+        if (
+          matchedScheduleInfo &&
+          matchedScheduleInfo.schedule.completedOccurrences?.[matchedScheduleInfo.dateKey]?.status ===
+            'completed'
+        ) {
+          update(
+            ref(
+              database,
+              `${MEETINGS_ROOT_NODE}/schedules/${matchedScheduleInfo.schedule.id}/completedOccurrences/${matchedScheduleInfo.dateKey}`
+            ),
+            { summaryId }
+          ).catch(() => {});
+        }
         return record;
       } catch (err: any) {
         console.warn('[Meeting] File AI summary failed:', err);
@@ -4841,7 +5478,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setAiSummaryStatusText('');
       }
     },
-    [currentUser, isGeneratingSummary, activeRoom, knownProjectMembersList]
+    [
+      currentUser,
+      isGeneratingSummary,
+      activeRoom,
+      knownProjectMembersList,
+      buildAccurateParticipantsList,
+      schedules,
+    ]
   );
 
   const updateSummary = useCallback(
@@ -4983,6 +5627,24 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         createdAt: Date.now(),
       };
       await set(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`), record);
+
+      // Notify every invited member (excluding creator) via in-app bell + web push
+      const displayDate = /^\d{4}-\d{2}-\d{2}$/.test(record.date)
+        ? record.date.split('-').reverse().join('/')
+        : record.date;
+      record.invitedAccounts.forEach((acc) => {
+        if (!acc || acc.toLowerCase() === currentUser.account.toLowerCase()) return;
+        sendPushNotification({
+          targetAccount: acc,
+          title: `📅 Lịch họp mới: ${record.topic}`,
+          body: `${currentUser.name || currentUser.account} đã mời bạn họp lúc ${record.startTime}–${record.endTime} ngày ${displayDate} tại ${record.roomTitle}.`,
+          url: `/meetings/${encodeURIComponent(record.roomId)}`,
+          senderAccount: currentUser.account,
+          senderName: currentUser.name || currentUser.account,
+          type: 'GENERAL',
+        }).catch(() => {});
+      });
+
       return record;
     },
     [currentUser, canUseMeetings]
@@ -5019,10 +5681,91 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     await remove(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`));
   }, []);
 
+  const completeSchedule = useCallback(
+    async (scheduleId: string, dateKey: string, summaryId?: string): Promise<boolean> => {
+      if (!currentUser || !canUseMeetings || !scheduleId || !dateKey) return false;
+      const targetSchedule = schedules.find((s) => s.id === scheduleId);
+      const matchedSummary = summaryId
+        ? summaries.find((s) => s.id === summaryId) || null
+        : targetSchedule
+          ? findMatchingSummaryForSchedule(targetSchedule, dateKey, summaries)
+          : null;
+
+      const existingOcc = targetSchedule?.completedOccurrences?.[dateKey];
+      const existingAttended = existingOcc?.attended || {};
+      const toSafeKey = (acc: string) => acc.trim().toLowerCase().replace(/[.#$/\[\]]/g, '_');
+      const occUpdates: Record<string, any> = {
+        status: 'completed',
+        ...(existingOcc?.startedAt ? { startedAt: existingOcc.startedAt } : {}),
+        endedAt: Date.now(),
+        endedByAccount: currentUser.account,
+        endedByName: currentUser.name || currentUser.account,
+        ...(matchedSummary ? { summaryId: matchedSummary.id } : {}),
+      };
+
+      // If ending a schedule for the room currently joined (or with live participants), capture all attendees
+      const targetRoomObj = targetSchedule
+        ? rooms.find((r) => r.id === targetSchedule.roomId)
+        : undefined;
+      Object.values(targetRoomObj?.participants || {}).forEach((p) => {
+        if (!p?.account) return;
+        const safeKey = toSafeKey(p.account);
+        if (!safeKey || existingAttended[safeKey]) return;
+        occUpdates[`attended/${safeKey}`] = {
+          account: p.account,
+          name: p.name || p.account,
+          joinedAt: p.joinedAt || Date.now(),
+        };
+      });
+      if (targetSchedule && activeRoomIdRef.current === targetSchedule.roomId) {
+        sessionParticipantsRef.current.forEach((formattedLabel, accLower) => {
+          const safeKey = toSafeKey(accLower);
+          if (!safeKey || existingAttended[safeKey] || occUpdates[`attended/${safeKey}`]) return;
+          const accMatch = /@([A-Za-z0-9._-]+)/.exec(formattedLabel);
+          const acc = accMatch?.[1] || accLower;
+          const name = formattedLabel.replace(/\s*\(@[^)]+\)\s*$/, '').trim() || acc;
+          occUpdates[`attended/${safeKey}`] = {
+            account: acc,
+            name,
+            joinedAt: Date.now(),
+          };
+        });
+      }
+
+      await update(
+        ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}/completedOccurrences/${dateKey}`),
+        occUpdates
+      );
+
+      // Stamp reverse link on the matched Meeting Note so both directions stay linked
+      if (matchedSummary && targetSchedule) {
+        await update(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${matchedSummary.id}`), {
+          scheduleId: targetSchedule.id,
+          scheduleDate: dateKey,
+          scheduleTopic: targetSchedule.topic,
+        }).catch(() => {});
+      }
+      return true;
+    },
+    [currentUser, canUseMeetings, schedules, summaries, rooms]
+  );
+
+  const reopenSchedule = useCallback(
+    async (scheduleId: string, dateKey: string): Promise<boolean> => {
+      if (!currentUser || !canUseMeetings || !scheduleId || !dateKey) return false;
+      await remove(
+        ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}/completedOccurrences/${dateKey}`)
+      );
+      return true;
+    },
+    [currentUser, canUseMeetings]
+  );
+
   return (
     <MeetingContext.Provider
       value={{
         rooms,
+        isRoomsLoaded,
         summaries,
         schedules,
         totalActiveParticipants,
@@ -5048,12 +5791,17 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         remoteMediaMap,
         speakingPeerIds,
         audioDevices,
+        audioOutputDevices,
         videoDevices,
         selectedAudioDeviceId,
+        selectedAudioOutputDeviceId,
         selectedVideoDeviceId,
+        canSelectAudioOutput,
         refreshMediaDevices,
         selectAudioDevice,
+        selectAudioOutputDevice,
         selectVideoDevice,
+        testSpeakerOutput,
         micVolume,
         micSensitivity,
         micInputLevel,
@@ -5093,7 +5841,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         toggleCamera,
         toggleHandRaise,
         sendChatMessage,
+        editChatMessage,
+        deleteChatMessage,
         updateSharedNotes,
+        setRoomWhiteboardOpen,
         startLocalRecording,
         stopLocalRecording,
         toggleAiAudioCapture,
@@ -5107,6 +5858,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         createSchedule,
         updateSchedule,
         deleteSchedule,
+        completeSchedule,
+        reopenSchedule,
       }}
     >
       {children}

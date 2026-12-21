@@ -30,6 +30,7 @@ import {
   Megaphone,
   ChevronDown,
   Video,
+  Search,
 } from 'lucide-react';
 import { AppNotification } from '../types/notification';
 import {
@@ -53,10 +54,13 @@ interface HeaderProps {
   onChangeAwardsSubTab?: (sub: 'LEADERBOARD' | 'BONUS_MINUS') => void;
   onSelectTask?: (taskId: string, notification?: AppNotification) => void;
   onCreateTask?: () => void;
+  onOpenGlobalSearch?: () => void;
   onOpenWhatsNew?: () => void;
   onOpenMobileMenu?: () => void;
   isProfileModalOpenExternal?: boolean;
   setIsProfileModalOpenExternal?: (open: boolean) => void;
+  profileTargetAccount?: string | null;
+  setProfileTargetAccount?: (account: string | null) => void;
 }
 
 const SECTION_LABELS: Record<MainSectionType, string> = {
@@ -94,10 +98,13 @@ export const Header: React.FC<HeaderProps> = ({
   onChangeAwardsSubTab,
   onSelectTask,
   onCreateTask,
+  onOpenGlobalSearch,
   onOpenWhatsNew,
   onOpenMobileMenu,
   isProfileModalOpenExternal,
   setIsProfileModalOpenExternal,
+  profileTargetAccount,
+  setProfileTargetAccount,
 }) => {
   const {
     currentUser,
@@ -269,7 +276,7 @@ export const Header: React.FC<HeaderProps> = ({
     <>
       {/* Saho Page Header (Breadcrumb Left, Actions Right) */}
       <header className="sticky top-0 z-20 bg-[#F3F4F7]/90 dark:bg-[#1B1B1C]/92 backdrop-blur-md border-b border-[#E8E9EF] dark:border-[#2E3033]">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 lg:px-6 h-[56px] flex items-center justify-between gap-3">
+        <div className="w-full px-3 sm:px-4 lg:px-5 h-[56px] flex items-center justify-between gap-3">
           {/* Left: Mobile Drawer Trigger + Saho Breadcrumb */}
           <div className="flex items-center gap-2.5 min-w-0">
             {onOpenMobileMenu && (
@@ -342,8 +349,37 @@ export const Header: React.FC<HeaderProps> = ({
             </nav>
           </div>
 
-          {/* Right: Quick Create Task + Sheet Week Indicator + Notification + Theme + Profile */}
+          {/* Center: Global Search Trigger Pill (Desktop) */}
+          {currentUser && onOpenGlobalSearch && (
+            <button
+              type="button"
+              onClick={onOpenGlobalSearch}
+              title="Tìm kiếm nhanh toàn hệ thống (Ctrl + K)"
+              className="hidden md:flex flex-1 max-w-[420px] xl:max-w-[480px] mx-2 h-[34px] px-3 rounded-[10px] bg-white/90 dark:bg-[#202124] border border-[#E8E9EF] dark:border-[#323438] hover:border-[#1890FF]/60 dark:hover:border-[#1890FF]/60 items-center justify-between gap-2 text-left transition cursor-pointer group shadow-[0_1px_2px_rgba(29,32,42,0.03)]"
+            >
+              <span className="flex items-center gap-2 min-w-0 text-[12px] text-[#838899] group-hover:text-[#5B6070] dark:group-hover:text-slate-300 truncate">
+                <Search className="w-3.5 h-3.5 text-[#838899] group-hover:text-[#1890FF] transition shrink-0" />
+                <span className="truncate">Tìm task, chưa gán, thành viên, phòng họp...</span>
+              </span>
+              <kbd className="px-1.5 py-0.5 rounded-[5px] bg-[#F3F4F7] dark:bg-[#292A2D] border border-[#E8E9EF] dark:border-[#3C4043] text-[10px] font-mono font-semibold text-[#838899] shrink-0">
+                Ctrl K
+              </kbd>
+            </button>
+          )}
+
+          {/* Right: Quick Search (Mobile) + Quick Create Task + Sheet Week Indicator + Notification + Theme + Profile */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {currentUser && onOpenGlobalSearch && (
+              <button
+                type="button"
+                onClick={onOpenGlobalSearch}
+                title="Tìm kiếm toàn hệ thống (Ctrl + K)"
+                aria-label="Tìm kiếm toàn hệ thống"
+                className="md:hidden w-8 h-8 rounded-[8px] bg-white dark:bg-[#202124] border border-[#E8E9EF] dark:border-[#323438] text-[#5B6070] dark:text-slate-300 hover:border-[#1890FF] hover:text-[#1890FF] flex items-center justify-center transition cursor-pointer shrink-0 active:scale-95"
+              >
+                <Search className="w-3.5 h-3.5" />
+              </button>
+            )}
             {currentUser && onCreateTask && (
               <button
                 type="button"
@@ -614,7 +650,10 @@ export const Header: React.FC<HeaderProps> = ({
             {currentUser && (
               <button
                 type="button"
-                onClick={() => setProfileOpen(true)}
+                onClick={() => {
+                  setProfileTargetAccount?.(null);
+                  setProfileOpen(true);
+                }}
                 title="Hồ sơ cá nhân"
                 className="lg:hidden h-8 px-1.5 rounded-[8px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 flex items-center gap-1.5 cursor-pointer"
               >
@@ -745,10 +784,15 @@ export const Header: React.FC<HeaderProps> = ({
         </nav>
       )}
 
-      {/* Shared Profile & Password Modal */}
+      {/* Shared Profile & Password Modal (supports both own profile & `/profile/:account`) */}
       <UserProfileModal
         isOpen={isProfileOpen}
-        onClose={() => setProfileOpen(false)}
+        targetAccount={profileTargetAccount}
+        onSwitchAccount={(acc) => setProfileTargetAccount?.(acc)}
+        onClose={() => {
+          setProfileOpen(false);
+          setProfileTargetAccount?.(null);
+        }}
       />
     </>
   );

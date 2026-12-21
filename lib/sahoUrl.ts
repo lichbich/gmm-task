@@ -23,6 +23,7 @@ export type SahoModalRouteKind =
   | 'user-detail'
   | 'user-edit'
   | 'profile'
+  | 'search'
   | 'ai-summary';
 
 export interface ParsedSahoRoute {
@@ -42,6 +43,8 @@ export interface ParsedSahoRoute {
     role?: string;
     parentId?: string;
     week?: number;
+    filter?: string;
+    query?: string;
   };
 }
 
@@ -187,9 +190,25 @@ export function parseSahoRoute(pathname: string, search = ''): ParsedSahoRoute {
     return { isLogin: true };
   }
 
-  // /profile
+  // /profile and /profile/:account
   if (lowerFirst === 'profile') {
-    return { modal: { kind: 'profile' } };
+    return {
+      modal: {
+        kind: 'profile',
+        id: second ? decodeURIComponent(second) : undefined,
+      },
+    };
+  }
+
+  // /search?filter=...&q=...
+  if (lowerFirst === 'search') {
+    return {
+      modal: {
+        kind: 'search',
+        filter: params.get('filter') || undefined,
+        query: params.get('q') || undefined,
+      },
+    };
   }
 
   // /work-schedules
@@ -373,6 +392,7 @@ type ModalPopListener = (fullUrl: string, parsed: ParsedSahoRoute) => boolean;
 type RoutePopListener = (event: SahoRoutePopEvent) => void;
 
 const modalPopListeners = new Set<ModalPopListener>();
+const activeModalCloseHandlers = new Set<() => void>();
 const routePopListeners = new Set<RoutePopListener>();
 let globalPopStateAttached = false;
 
@@ -430,10 +450,38 @@ export function subscribeSahoRoutePopState(listener: RoutePopListener): () => vo
   };
 }
 
+let modalTransitionUntilMs = 0;
+
+/**
+ * Call right before transitioning from one modal directly to another (e.g. TaskDetail -> TaskEdit,
+ * GlobalSearch -> TaskDetail / Profile) so closing the outgoing modal does NOT overwrite its
+ * browser history entry with `replaceState(base)` — keeping Back/Forward 100% intact!
+ */
+export function markModalTransitionPending(durationMs = 450) {
+  modalTransitionUntilMs = Date.now() + durationMs;
+}
+
+/**
+ * Cleanly closes any other currently-open URL-synced modals WITHOUT wiping their browser
+ * history entries, so modal-to-modal navigation (e.g. Task A -> Global Search -> Task B / Profile)
+ * never leaves stacked duplicate modals AND keeps Browser Back/Forward 100% deterministic.
+ */
+export function closeOtherActiveModals(exceptCloseFn?: () => void) {
+  markModalTransitionPending(500);
+  Array.from(activeModalCloseHandlers).forEach((fn) => {
+    if (fn !== exceptCloseFn) {
+      try {
+        fn();
+      } catch {}
+    }
+  });
+}
+
 function scheduleBaseUrlRestoreIfUnchanged(prevPushed: string) {
   if (typeof window === 'undefined') return;
   queueMicrotask(() => {
     if (typeof window === 'undefined') return;
+    if (Date.now() < modalTransitionUntilMs) return;
     const nowFull = window.location.pathname + window.location.search;
     // Only restore base URL if no other modal pushed a new URL in the same render commit
     if (nowFull === prevPushed) {
@@ -453,11 +501,13 @@ export function useSyncModalUrl(
   modalUrl: string | null,
   onCloseFromPopState?: () => void,
   modalTitle?: string,
-  onNavigateFromPopState?: (fullUrl: string, parsed: ParsedSahoRoute) => boolean
+  onNavigateFromPopState?: (fullUrl: string, parsed: ParsedSahoRoute) => boolean,
+  options?: { replaceOnUpdate?: boolean }
 ) {
   const pushedUrlRef = useRef<string | null>(null);
   const onCloseRef = useRef(onCloseFromPopState);
   const onNavigateRef = useRef(onNavigateFromPopState);
+  const replaceOnUpdate = Boolean(options?.replaceOnUpdate);
 
   useEffect(() => {
     onCloseRef.current = onCloseFromPopState;
@@ -474,11 +524,19 @@ export function useSyncModalUrl(
       ensureGlobalPopStateAttached();
       const currentFull = window.location.pathname + window.location.search;
       if (currentFull !== modalUrl) {
-        window.history.pushState(
-          { sahoModalUrl: modalUrl, sahoBasePath: getCurrentBasePath() },
-          '',
-          modalUrl
-        );
+        if (replaceOnUpdate && pushedUrlRef.current) {
+          window.history.replaceState(
+            { sahoModalUrl: modalUrl, sahoBasePath: getCurrentBasePath() },
+            '',
+            modalUrl
+          );
+        } else {
+          window.history.pushState(
+            { sahoModalUrl: modalUrl, sahoBasePath: getCurrentBasePath() },
+            '',
+            modalUrl
+          );
+        }
       }
       pushedUrlRef.current = modalUrl;
 
@@ -504,16 +562,23 @@ export function useSyncModalUrl(
         return false;
       };
 
+      const closeSelfForTransition = () => {
+        pushedUrlRef.current = null;
+        onCloseRef.current?.();
+      };
+
       modalPopListeners.add(handleModalPop);
+      activeModalCloseHandlers.add(closeSelfForTransition);
       return () => {
         modalPopListeners.delete(handleModalPop);
+        activeModalCloseHandlers.delete(closeSelfForTransition);
       };
     } else if (!isOpen && pushedUrlRef.current) {
       const prevPushed = pushedUrlRef.current;
       pushedUrlRef.current = null;
       scheduleBaseUrlRestoreIfUnchanged(prevPushed);
     }
-  }, [isOpen, modalUrl, modalTitle]);
+  }, [isOpen, modalUrl, modalTitle, replaceOnUpdate]);
 
   // Ensure URL cleans up cleanly on unmount if modal unmounts while still open
   useEffect(() => {
