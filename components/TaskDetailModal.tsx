@@ -989,47 +989,20 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
       onClose={onClose}
       onRequestClose={checkDirtyAndConfirmClose}
       size="6xl"
+      headerClassName="!pb-2 !border-b-0"
       bodyClassName="space-y-5"
       eyebrow={
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="px-2.5 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/80 text-indigo-600 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/80 text-xs font-semibold">
+        <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+          <span className="px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/80 text-indigo-600 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/80 text-xs font-semibold shrink-0">
             {task.role}
           </span>
 
           {isGroupTask && (
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/80 text-[#1890FF] dark:text-[#40A9FF] border border-[rgba(24,144,255,0.28)] dark:border-sky-800/80 text-xs font-semibold">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/80 text-[#1890FF] dark:text-[#40A9FF] border border-[rgba(24,144,255,0.28)] dark:border-sky-800/80 text-xs font-semibold shrink-0">
               <FolderOpen className="w-3 h-3" />
               <span>Main task</span>
             </span>
           )}
-
-          {/* Priority badge */}
-          {priority === 'High' ? (
-            <span className="px-2.5 py-0.5 rounded-lg bg-rose-50 dark:bg-rose-950/80 text-rose-600 dark:text-rose-300 border border-rose-200/80 dark:border-rose-800/80 text-xs font-semibold flex items-center gap-1">
-              <Flame className="w-3 h-3 text-rose-500" /> Ưu tiên Cao
-            </span>
-          ) : priority === 'Low' ? (
-            <span className="px-2.5 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-xs font-semibold">
-              Ưu tiên Thấp
-            </span>
-          ) : (
-            <span className="px-2.5 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/80 text-amber-600 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/80 text-xs font-semibold">
-              Ưu tiên Trung bình
-            </span>
-          )}
-
-          {/* Status badge */}
-          <span
-            className={`px-2.5 py-0.5 rounded-lg text-xs font-semibold border ${
-              effectiveDisplayStatus === 'Done'
-                ? 'bg-emerald-50 dark:bg-emerald-950/80 text-emerald-600 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-800/80'
-                : effectiveDisplayStatus === 'In Progress'
-                ? 'bg-blue-50 dark:bg-blue-950/80 text-blue-600 dark:text-blue-300 border-blue-200/80 dark:border-blue-800/80'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-            }`}
-          >
-            {effectiveDisplayStatus}
-          </span>
 
           <button
             type="button"
@@ -1038,7 +1011,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
               setCopiedTaskCode(true);
               setTimeout(() => setCopiedTaskCode(false), 2000);
             }}
-            className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/80 hover:bg-[rgba(24,144,255,0.20)] text-[#1890FF] dark:text-sky-300 text-xs font-mono font-bold rounded-[6px] transition cursor-pointer active:scale-95 shrink-0"
+            className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-0.5 bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/80 hover:bg-[rgba(24,144,255,0.20)] text-[#1890FF] dark:text-sky-300 text-xs font-mono font-bold rounded-[6px] transition cursor-pointer active:scale-95 shrink-0"
             title="Bấm để sao chép mã task"
           >
             <span>{effectiveTaskCode}</span>
@@ -1061,34 +1034,36 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
           )}
         </div>
       }
-      title={
-        <div className="text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-100 tracking-tight leading-snug break-words pt-1">
-          <FormattedTaskTitle title={task.title} />
+      subHeader={
+        <div className="px-5 sm:px-6 pb-3.5 pt-0.5 border-b saho-modal-header shrink-0">
+          <div className="text-[16px] sm:text-xl font-bold text-slate-900 dark:text-slate-100 tracking-tight leading-snug break-words">
+            <FormattedTaskTitle title={task.title} />
+          </div>
         </div>
       }
       headerExtra={<TaskShareButton task={task} variant="button" align="right" />}
+      footerClassName="!px-3.5 sm:!px-6 !py-3 sm:!py-4"
       footer={
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center justify-between gap-2 w-full">
           {(userRoleInTask === 'Leader' || userRoleInTask === 'Advisor' || isUserAdminOrPM(currentUser) || (task && canDeleteTask(task))) ? (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleDelete}
-                className="px-3.5 h-[36px] text-[#FF4D4F] dark:text-rose-400 bg-[rgba(255,77,79,0.08)] hover:bg-[rgba(255,77,79,0.16)] border border-[rgba(255,77,79,0.28)] dark:border-rose-800/80 rounded-[8px] text-xs font-semibold transition flex items-center gap-1.5 active:scale-95 cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Chuyển vào thùng rác
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={handleDelete}
+              title="Chuyển vào thùng rác"
+              className="w-9 sm:w-auto sm:px-3.5 h-[36px] text-[#FF4D4F] dark:text-rose-400 bg-[rgba(255,77,79,0.08)] hover:bg-[rgba(255,77,79,0.16)] border border-[rgba(255,77,79,0.28)] dark:border-rose-800/80 rounded-[8px] text-xs font-semibold whitespace-nowrap transition flex items-center justify-center gap-1.5 shrink-0 active:scale-95 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Chuyển vào thùng rác</span>
+            </button>
           ) : (
             <div />
           )}
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             <button
               type="button"
               onClick={handleRequestClose}
-              className="saho-modal-btn-secondary"
+              className="saho-modal-btn-secondary !px-3 sm:!px-4 whitespace-nowrap shrink-0"
             >
               Đóng
             </button>
@@ -1108,9 +1083,10 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                     },
                   });
                 }}
-                className="saho-modal-btn-primary px-4 font-semibold flex items-center gap-1.5"
+                className="saho-modal-btn-primary !px-3 sm:!px-4 font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <span>✋ Xin Nhận Task (Tuần {selectedWeek})</span>
+                <span className="hidden sm:inline">✋ Xin Nhận Task (Tuần {selectedWeek})</span>
+                <span className="sm:hidden">✋ Nhận task</span>
               </button>
             )}
 
@@ -1118,10 +1094,11 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
               <button
                 type="button"
                 onClick={() => handleNavigateTo(() => onEditTask(liveTask))}
-                className="saho-modal-btn-primary px-4 font-semibold flex items-center gap-1.5"
+                className="saho-modal-btn-primary !px-3 sm:!px-4 font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <Edit3 className="w-3.5 h-3.5" />
-                <span>Chỉnh Sửa / Phân Công</span>
+                <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Chỉnh Sửa / Phân Công</span>
+                <span className="sm:hidden">Sửa</span>
               </button>
             )}
 
@@ -1129,10 +1106,11 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
               <button
                 type="button"
                 onClick={() => handleNavigateTo(() => onOpenReport(liveTask))}
-                className="h-[36px] px-5 bg-[#0AB185] hover:bg-[#088E6A] text-white text-xs font-semibold rounded-[8px] shadow-sm shadow-[#0AB185]/20 transition flex items-center gap-1.5 active:scale-95 cursor-pointer"
+                className="h-[36px] px-3 sm:px-5 bg-[#0AB185] hover:bg-[#088E6A] text-white text-xs font-semibold rounded-[8px] shadow-sm shadow-[#0AB185]/20 transition flex items-center gap-1.5 whitespace-nowrap shrink-0 active:scale-95 cursor-pointer"
               >
-                <Clock className="w-3.5 h-3.5" />
-                Nộp Báo Cáo Tiến Độ
+                <Clock className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Nộp Báo Cáo Tiến Độ</span>
+                <span className="sm:hidden">Báo cáo</span>
               </button>
             )}
           </div>

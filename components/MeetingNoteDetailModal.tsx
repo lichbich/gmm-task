@@ -128,6 +128,7 @@ export const MeetingNoteDetailModal: React.FC<MeetingNoteDetailModalProps> = ({
   onCreateTaskFromActionItem,
 }) => {
   const [activeTab, setActiveTab] = useState<NoteTab>('summary');
+  const [mobilePane, setMobilePane] = useState<'doc' | 'info'>('doc');
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isEditing, setIsEditing] = useState(false);
@@ -151,6 +152,7 @@ export const MeetingNoteDetailModal: React.FC<MeetingNoteDetailModalProps> = ({
   useEffect(() => {
     if (!summary) return;
     setIsEditing(false);
+    setMobilePane('doc');
     setIsSearchOpen(false);
     setSearchQuery('');
     setShowAllEditLogs(false);
@@ -346,9 +348,9 @@ export const MeetingNoteDetailModal: React.FC<MeetingNoteDetailModalProps> = ({
       noBodyScroll
       size="6xl"
     >
-      <div className="flex flex-col h-[86vh] max-h-[820px] bg-white dark:bg-[#202124] overflow-hidden">
+      <div className="flex flex-col h-[90dvh] sm:h-[86vh] max-h-[820px] bg-white dark:bg-[#202124] overflow-hidden">
         {/* TOP BREADCRUMB HEADER BAR (matching reference Image 1) */}
-        <div className="h-14 px-5 border-b border-[#E8E9EF] dark:border-[#323438] flex items-center justify-between gap-3 shrink-0 bg-white dark:bg-[#202124]">
+        <div className="h-12 sm:h-14 px-3.5 sm:px-5 border-b border-[#E8E9EF] dark:border-[#323438] flex items-center justify-between gap-2.5 sm:gap-3 shrink-0 bg-white dark:bg-[#202124]">
           <div className="flex items-center gap-2 min-w-0 text-[13px]">
             <span className="inline-flex items-center gap-1.5 text-[#838899] shrink-0">
               <FolderOpen className="w-4 h-4" />
@@ -405,12 +407,88 @@ export const MeetingNoteDetailModal: React.FC<MeetingNoteDetailModalProps> = ({
           </div>
         </div>
 
+        {/* MOBILE-ONLY 3-TAB BAR (prevents vertical pane squishing on phones < lg) */}
+        <div className="lg:hidden px-3 border-b border-[#E8E9EF] dark:border-[#323438] flex items-center justify-between gap-1 shrink-0 bg-white dark:bg-[#202124]">
+          <div className="flex items-center gap-3 overflow-x-auto no-scrollbar">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('summary');
+                setMobilePane('doc');
+              }}
+              className={`relative py-2.5 text-[12.5px] font-semibold whitespace-nowrap transition cursor-pointer ${
+                mobilePane === 'doc' && activeTab === 'summary'
+                  ? 'text-[#1890FF]'
+                  : 'text-[#838899]'
+              }`}
+            >
+              <span>Tóm tắt</span>
+              {mobilePane === 'doc' && activeTab === 'summary' && (
+                <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[#1890FF]" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('transcript');
+                setMobilePane('doc');
+              }}
+              className={`relative py-2.5 text-[12.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1 transition cursor-pointer ${
+                mobilePane === 'doc' && activeTab === 'transcript'
+                  ? 'text-[#1890FF]'
+                  : 'text-[#838899]'
+              }`}
+            >
+              <span>Trao đổi</span>
+              {(summary.dialogueHighlights?.length || 0) > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-[#F3F4F7] dark:bg-[#323438] text-[10px] font-bold text-[#838899] tabular-nums">
+                  {summary.dialogueHighlights!.length}
+                </span>
+              )}
+              {mobilePane === 'doc' && activeTab === 'transcript' && (
+                <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[#1890FF]" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobilePane('info')}
+              className={`relative py-2.5 text-[12.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1 transition cursor-pointer ${
+                mobilePane === 'info' ? 'text-[#1890FF]' : 'text-[#838899]'
+              }`}
+            >
+              <span>Thông tin &amp; Bình luận</span>
+              {commentsList.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-[rgba(24,144,255,0.12)] text-[10px] font-bold text-[#1890FF] tabular-nums">
+                  {commentsList.length}
+                </span>
+              )}
+              {mobilePane === 'info' && (
+                <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[#1890FF]" />
+              )}
+            </button>
+          </div>
+          {canEditNote && !isEditing && mobilePane === 'doc' && (
+            <button
+              type="button"
+              onClick={() => setIsEditing(true)}
+              title="Chỉnh sửa biên bản"
+              className="w-7 h-7 rounded-[6px] text-[#838899] hover:text-[#1890FF] flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
         {/* 2-COLUMN BODY: Left (Summary / Transcript Document) | Right (Room Info + Comments) */}
-        <div className="flex-1 min-h-0 flex flex-col lg:flex-row divide-y lg:divide-y-0 lg:divide-x divide-[#E8E9EF] dark:divide-[#323438] overflow-hidden">
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row lg:divide-x divide-[#E8E9EF] dark:divide-[#323438] overflow-hidden">
           {/* LEFT PANE: Tabs + Metadata + Summary/Transcript Document */}
-          <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-white dark:bg-[#202124]">
-            {/* Sub-header Tab Bar (Summary | Transcript + Search & Edit icons) */}
-            <div className="px-6 border-b border-[#E8E9EF] dark:border-[#323438] flex items-center justify-between gap-3 shrink-0">
+          <div
+            className={`${
+              mobilePane === 'doc' ? 'flex' : 'hidden'
+            } lg:flex flex-1 min-w-0 min-h-0 flex-col bg-white dark:bg-[#202124]`}
+          >
+            {/* Desktop Sub-header Tab Bar (Summary | Transcript + Search & Edit icons) */}
+            <div className="hidden lg:flex px-6 border-b border-[#E8E9EF] dark:border-[#323438] items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-5">
                 <button
                   type="button"
@@ -499,7 +577,7 @@ export const MeetingNoteDetailModal: React.FC<MeetingNoteDetailModalProps> = ({
             </div>
 
             {/* Scrollable Document Area */}
-            <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5 custom-scrollbar">
+            <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-4 sm:py-5 space-y-5 custom-scrollbar">
               {/* Document Metadata Block (exact clean style from Image 1 & 2) */}
               <div className="space-y-2 pb-5 border-b border-[#F0F1F5] dark:border-[#2e3033] text-[13px]">
                 <div className="text-[#1D202A] dark:text-slate-100">
@@ -772,9 +850,13 @@ export const MeetingNoteDetailModal: React.FC<MeetingNoteDetailModalProps> = ({
           </div>
 
           {/* RIGHT PANE: Room Information (replaces Video!) + Comments Section */}
-          <div className="w-full lg:w-[390px] xl:w-[420px] shrink-0 min-h-0 flex flex-col bg-[#FAFBFD] dark:bg-[#1B1B1C]">
+          <div
+            className={`${
+              mobilePane === 'info' ? 'flex' : 'hidden'
+            } lg:flex w-full lg:w-[390px] xl:w-[420px] shrink-0 flex-1 lg:flex-initial min-h-0 flex-col bg-[#FAFBFD] dark:bg-[#1B1B1C] overflow-y-auto lg:overflow-hidden`}
+          >
             {/* Top Section: Room Info Card (replaces video block per user request) */}
-            <div className="p-5 border-b border-[#E8E9EF] dark:border-[#323438] space-y-3.5 bg-white dark:bg-[#202124] shrink-0">
+            <div className="p-4 sm:p-5 border-b border-[#E8E9EF] dark:border-[#323438] space-y-3.5 bg-white dark:bg-[#202124] shrink-0">
               {/* Room Header + Share/Copy Button (exact Image 1 top-right alignment) */}
               <div className="flex items-start justify-between gap-2.5">
                 <div className="min-w-0 space-y-1">

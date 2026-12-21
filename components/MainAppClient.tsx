@@ -861,10 +861,12 @@ function MainApp() {
             </main>
           </div>
 
-          {/* Quick Resource Floating Action Button */}
-          <QuickResourceFloatingButton
-            onNavigateToResourceManager={() => handleSetActiveMainSection('resources')}
-          />
+          {/* Quick Resource Floating Action Button (hidden on mobile phones to keep call/modal space clear) */}
+          <div className="hidden md:block">
+            <QuickResourceFloatingButton
+              onNavigateToResourceManager={() => handleSetActiveMainSection('resources')}
+            />
+          </div>
 
           {/* Scroll To Top Floating Button */}
           <ScrollToTopButton />

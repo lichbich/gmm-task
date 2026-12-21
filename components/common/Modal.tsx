@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { useModalAnimation } from '../../hooks/useModalAnimation';
+import { useSwipeDownToClose } from '../../hooks/useSwipeDownToClose';
 
 export interface ModalProps {
   isOpen: boolean;
@@ -70,6 +71,11 @@ export const Modal: React.FC<ModalProps> = ({
     onRequestClose
   );
 
+  const { sheetStyle: modalSwipeStyle, swipeHandlers: modalSwipeHandlers } = useSwipeDownToClose({
+    onClose: handleClose,
+    enabled: isOpen,
+  });
+
   if (!mounted || !isRendered || typeof document === 'undefined') return null;
 
   const sizeClasses = {
@@ -96,20 +102,31 @@ export const Modal: React.FC<ModalProps> = ({
           handleBackdropClick(e);
         }
       }}
-      className={`fixed inset-0 ${zIndex} saho-modal-backdrop flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto modal-backdrop-transition ${
+      className={`fixed inset-0 ${zIndex} saho-modal-backdrop flex items-start sm:items-center justify-center p-2 sm:p-4 overflow-y-auto modal-backdrop-transition ${
         isVisible ? 'modal-backdrop-open' : 'modal-backdrop-closed'
       } ${containerClassName}`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`my-auto saho-modal-surface border rounded-[12px] w-full ${sizeClasses} max-h-[92vh] flex flex-col p-0 relative modal-dialog-transition overflow-hidden ${
+        style={modalSwipeStyle}
+        className={`my-auto saho-modal-surface border rounded-[12px] w-full ${sizeClasses} max-h-[92dvh] flex flex-col p-0 relative modal-dialog-transition overflow-hidden ${
           isVisible ? 'modal-dialog-open' : 'modal-dialog-closed'
         } ${className}`}
       >
-        {/* Full-bleed Header */}
+        {/* Mobile Swipe-Down Grab Handle */}
+        <div
+          {...modalSwipeHandlers}
+          className="sm:hidden w-full pt-2 pb-1 flex items-center justify-center shrink-0 touch-none cursor-grab active:cursor-grabbing"
+          aria-hidden="true"
+        >
+          <span className="w-10 h-1 rounded-full bg-[#D0D5DF] dark:bg-slate-600" />
+        </div>
+
+        {/* Full-bleed Header (also swipeable downward on mobile) */}
         {!hideHeader && hasHeaderContent && (
           <div
-            className={`flex items-start justify-between gap-3 px-5 py-4 sm:px-6 sm:py-4 border-b saho-modal-header shrink-0 ${headerClassName}`}
+            {...modalSwipeHandlers}
+            className={`flex items-start justify-between gap-3 px-5 py-3.5 sm:px-6 sm:py-4 border-b saho-modal-header shrink-0 touch-pan-x ${headerClassName}`}
           >
             <div className="flex items-start gap-3 flex-1 min-w-0">
               {icon && <div className="shrink-0 mt-0.5">{icon}</div>}

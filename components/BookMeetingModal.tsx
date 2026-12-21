@@ -15,6 +15,7 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   Repeat,
   Search,
 } from 'lucide-react';
@@ -145,6 +146,9 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
   const [quickRoomDesc, setQuickRoomDesc] = useState('');
   const [isCreatingQuickRoom, setIsCreatingQuickRoom] = useState(false);
 
+  // Mobile collapsible toggle for Day Timeline (always visible on desktop `lg:`)
+  const [showMobileTimeline, setShowMobileTimeline] = useState(false);
+
   const timelineScrollRef = useRef<HTMLDivElement>(null);
 
   const resetForm = () => {
@@ -154,6 +158,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     setQuickRoomDesc('');
     setIsMemberPickerOpen(false);
     setMemberSearch('');
+    setShowMobileTimeline(false);
 
     if (editingSchedule) {
       setTopic(editingSchedule.topic || '');
@@ -549,12 +554,12 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
         ) : undefined
       }
     >
-      <div className="flex flex-col lg:flex-row bg-white dark:bg-[#202124] min-h-[460px]">
+      <div className="flex flex-col lg:flex-row bg-white dark:bg-[#202124] lg:min-h-[460px]">
         {/* LEFT COLUMN: Compact Icon-Rail Form (or clean Read-Only Detail View) */}
         <form
           id="saho-book-meeting-form"
           onSubmit={readOnly ? (e) => e.preventDefault() : handleSubmit}
-          className="flex-1 min-w-0 p-5 sm:p-6 flex flex-col justify-between gap-4"
+          className="flex-1 min-w-0 p-4 sm:p-6 flex flex-col justify-between gap-4"
         >
           <div className="space-y-3.5">
             {!readOnly && formError && (
@@ -997,14 +1002,14 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="h-9 px-4 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#292a2d] hover:bg-[#F8FAFB] dark:hover:bg-[#323438] text-[#1D202A] dark:text-slate-200 text-[13px] font-semibold transition cursor-pointer"
+                className="flex-1 sm:flex-initial h-10 sm:h-9 px-4 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#292a2d] hover:bg-[#F8FAFB] dark:hover:bg-[#323438] text-[#1D202A] dark:text-slate-200 text-[13px] font-semibold transition cursor-pointer"
               >
                 Hủy
               </button>
               <button
                 type="submit"
                 disabled={isSubmitting || !topic.trim() || !roomId}
-                className="h-9 px-5 rounded-[8px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 disabled:cursor-not-allowed text-white text-[13px] font-semibold inline-flex items-center gap-1.5 shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition cursor-pointer active:scale-[0.98]"
+                className="flex-1 sm:flex-initial h-10 sm:h-9 px-5 rounded-[8px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 disabled:cursor-not-allowed text-white text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition cursor-pointer active:scale-[0.98]"
               >
                 {isSubmitting ? (
                   <>
@@ -1019,8 +1024,29 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
           )}
         </form>
 
-        {/* RIGHT COLUMN: Live Day Timeline (interactive in create/edit, read-only in view mode) */}
+        {/* RIGHT COLUMN: Live Day Timeline (collapsible on mobile < lg, always visible on desktop lg:) */}
         <div className="w-full lg:w-[276px] xl:w-[292px] shrink-0 border-t lg:border-t-0 lg:border-l border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] flex flex-col">
+          {/* Mobile Collapsible Bar */}
+          <button
+            type="button"
+            onClick={() => setShowMobileTimeline((prev) => !prev)}
+            className="lg:hidden w-full px-4 py-3 flex items-center justify-between gap-2 text-left cursor-pointer"
+          >
+            <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+              <Clock className="w-4 h-4 text-[#1890FF]" />
+              <span>
+                Lịch ngày {selectedDateObj.getDate()}/{selectedDateObj.getMonth() + 1} (
+                {dayExistingSchedules.length} cuộc họp)
+              </span>
+            </div>
+            <ChevronDown
+              className={`w-4 h-4 text-[#838899] transition-transform duration-200 ${
+                showMobileTimeline ? 'rotate-180 text-[#1890FF]' : ''
+              }`}
+            />
+          </button>
+
+          <div className={`${showMobileTimeline ? 'flex' : 'hidden'} lg:flex flex-col flex-1 min-h-0`}>
           {/* Timeline Day Header */}
           <div className="px-4 py-3 border-b border-[#E8E9EF] dark:border-[#323438] flex items-center justify-between gap-2">
             <div>
@@ -1161,6 +1187,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                 </div>
               </div>
             </div>
+          </div>
           </div>
         </div>
       </div>

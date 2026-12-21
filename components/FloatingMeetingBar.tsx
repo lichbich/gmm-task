@@ -98,8 +98,8 @@ export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
       </Modal>
 
       {showBar && activeRoom && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[90] max-w-[calc(100vw-24px)]">
-      <div className="flex items-center gap-2.5 sm:gap-3 px-3.5 py-2 rounded-[14px] bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-[#E8E9EF] dark:border-slate-700/90 shadow-[0_12px_32px_rgba(29,32,42,0.16)]">
+        <div className="fixed bottom-3 sm:bottom-4 left-3 right-3 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-[90] sm:max-w-[calc(100vw-24px)]">
+      <div className="flex items-center justify-between sm:justify-start gap-2 sm:gap-3 px-3 sm:px-3.5 py-2 rounded-[14px] bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-[#E8E9EF] dark:border-slate-700/90 shadow-[0_12px_32px_rgba(29,32,42,0.16)]">
         {/* Room Live Status */}
         <button
           type="button"
@@ -121,7 +121,7 @@ export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
           </span>
 
           <div className="min-w-0">
-            <div className="text-[12.5px] font-semibold text-[#1D202A] dark:text-slate-100 truncate max-w-[150px] sm:max-w-[220px] group-hover:text-[#1890FF] transition-colors">
+            <div className="text-[12.5px] font-semibold text-[#1D202A] dark:text-slate-100 truncate max-w-[130px] sm:max-w-[220px] group-hover:text-[#1890FF] transition-colors">
               {activeRoom.title}
             </div>
             <div className="flex items-center gap-2 text-[11px] text-[#838899] dark:text-slate-400">
@@ -164,7 +164,7 @@ export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
             type="button"
             onClick={() => toggleScreenShare()}
             title={isScreenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
-            className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
+            className={`hidden sm:flex w-8 h-8 rounded-full items-center justify-center transition cursor-pointer active:scale-95 ${
               isScreenSharing
                 ? 'bg-[#1890FF] text-white hover:bg-[#40A9FF]'
                 : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#1D202A] dark:text-slate-200 hover:bg-[#E8E9EF] dark:hover:bg-slate-700'

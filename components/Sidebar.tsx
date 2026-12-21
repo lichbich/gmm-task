@@ -354,6 +354,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   const IconComp = item.Icon;
                   const isActive =
                     activeMainSection === 'tasks' && activeTaskTab === item.id;
+                  const isDesktopOnlyTab =
+                    item.id === 'kanban' || item.id === 'history' || item.id === 'trash';
 
                   return (
                     <button
@@ -362,7 +364,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       data-tour={item.dataTour}
                       title={isCompact ? item.label : undefined}
                       onClick={() => handleSelectTaskTab(item.id)}
-                      className={`w-full h-[36px] flex items-center ${
+                      className={`w-full h-[36px] ${
+                        isDesktopOnlyTab ? 'hidden md:flex' : 'flex'
+                      } items-center ${
                         isCompact ? 'justify-center px-2' : 'justify-between px-2.5'
                       } rounded-[8px] text-[13.5px] transition-all duration-150 cursor-pointer relative group ${
                         isActive
@@ -623,10 +627,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </>
             )}
 
-            <div className="h-px bg-[#E8E9EF] dark:bg-slate-800/80 mx-1" />
+            <div className="hidden md:block h-px bg-[#E8E9EF] dark:bg-slate-800/80 mx-1" />
 
-            {/* GROUP 2: QUẢN LÝ RESOURCE */}
-            <div className="space-y-1.5">
+            {/* GROUP 2: QUẢN LÝ RESOURCE (desktop/tablet only to keep mobile lightweight) */}
+            <div className="hidden md:block space-y-1.5">
               {!isCompact && (
                 <div className="px-2">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-[#A2A6B4] dark:text-slate-500">
@@ -725,7 +729,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onCloseMobile();
               }}
               title={isCompact ? 'AI Trợ Lý Dự Án' : 'Mở hoặc đóng trợ lý AI dự án'}
-              className={`w-full h-[38px] relative overflow-hidden rounded-[10px] bg-gradient-to-r from-[#096DD9] via-[#1890FF] to-[#40A9FF] hover:from-[#1890FF] hover:to-[#69C0FF] text-white font-semibold text-[13px] shadow-[0_4px_12px_rgba(24,144,255,0.25)] transition-all duration-150 active:scale-[0.98] flex items-center ${
+              className={`hidden md:flex w-full h-[38px] relative overflow-hidden rounded-[10px] bg-gradient-to-r from-[#096DD9] via-[#1890FF] to-[#40A9FF] hover:from-[#1890FF] hover:to-[#69C0FF] text-white font-semibold text-[13px] shadow-[0_4px_12px_rgba(24,144,255,0.25)] transition-all duration-150 active:scale-[0.98] items-center ${
                 isCompact ? 'justify-center px-2' : 'justify-between px-3'
               } cursor-pointer group`}
             >

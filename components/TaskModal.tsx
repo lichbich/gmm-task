@@ -2749,25 +2749,26 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               </div>
 
               {/* Fixed Footer */}
-              <div className="px-5 py-3.5 sm:px-6 sm:py-4 border-t saho-modal-footer shrink-0 flex items-center justify-between gap-3 rounded-b-[12px]">
+              <div className="px-3.5 py-3 sm:px-6 sm:py-4 border-t saho-modal-footer shrink-0 flex items-center justify-between gap-2 rounded-b-[12px]">
                 {task && (userRoleInTaskSpec === 'Leader' || userRoleInTaskSpec === 'Advisor' || currentUser?.role === 'Admin' || isUserAdminOrPM(currentUser) || canDeleteTask(task)) ? (
                   <button
                     type="button"
                     onClick={handleDelete}
-                    className="h-[36px] px-3.5 text-[#FF4D4F] dark:text-rose-400 hover:bg-[rgba(255,77,79,0.12)] border border-[#FF4D4F]/35 rounded-[8px] text-xs font-medium transition flex items-center gap-1.5 active:scale-95 cursor-pointer"
+                    title="Chuyển vào thùng rác"
+                    className="w-9 sm:w-auto sm:px-3.5 h-[36px] text-[#FF4D4F] dark:text-rose-400 bg-[rgba(255,77,79,0.08)] hover:bg-[rgba(255,77,79,0.14)] border border-[#FF4D4F]/35 rounded-[8px] text-xs font-semibold whitespace-nowrap transition flex items-center justify-center gap-1.5 shrink-0 active:scale-95 cursor-pointer"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Chuyển vào thùng rác</span>
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden sm:inline">Chuyển vào thùng rác</span>
                   </button>
                 ) : (
                   <div />
                 )}
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5 sm:gap-2">
                   <button
                     type="button"
                     onClick={handleRequestClose}
-                    className="saho-modal-btn-secondary"
+                    className="saho-modal-btn-secondary !px-3 sm:!px-4 whitespace-nowrap shrink-0"
                   >
                     Hủy
                   </button>
@@ -2779,14 +2780,23 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                         ? 'Vui lòng thêm ít nhất 1 subtask hoặc tạo subtask mới trước khi lưu Main task'
                         : undefined
                     }
-                    className="flex items-center gap-2 h-[36px] px-5 bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-medium rounded-[8px] shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition active:scale-95 cursor-pointer"
+                    className="flex items-center gap-1.5 sm:gap-2 h-[36px] px-3.5 sm:px-5 bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-[8px] shadow-[0_2px_8px_rgba(24,144,255,0.28)] whitespace-nowrap shrink-0 transition active:scale-95 cursor-pointer"
                   >
-                    <Save className="w-4 h-4" />
-                    {task
-                      ? task.assignmentRequestedBy && (!task.assigneeAccount || task.assignmentRequestStatus === 'PENDING')
-                        ? 'Duyệt & Phân Công Task'
-                        : 'Cập Nhật Task'
-                      : 'Lưu & Phân Công'}
+                    <Save className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                    <span className="hidden sm:inline">
+                      {task
+                        ? task.assignmentRequestedBy && (!task.assigneeAccount || task.assignmentRequestStatus === 'PENDING')
+                          ? 'Duyệt & Phân Công Task'
+                          : 'Cập Nhật Task'
+                        : 'Lưu & Phân Công'}
+                    </span>
+                    <span className="sm:hidden">
+                      {task
+                        ? task.assignmentRequestedBy && (!task.assigneeAccount || task.assignmentRequestStatus === 'PENDING')
+                          ? 'Duyệt'
+                          : 'Cập nhật'
+                        : 'Lưu task'}
+                    </span>
                   </button>
                 </div>
               </div>

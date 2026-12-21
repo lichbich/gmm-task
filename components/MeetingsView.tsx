@@ -14,6 +14,7 @@ import {
 } from '../types/meeting';
 import { BookMeetingModal } from './BookMeetingModal';
 import { MeetingNoteDetailModal } from './MeetingNoteDetailModal';
+import { useSwipeDownToClose } from '../hooks/useSwipeDownToClose';
 import { isUserAdminOrPM, Specialization } from '../types/task';
 import { UserAvatar } from './common/UserAvatar';
 import { SahoStatusTag } from './common/SahoControls';
@@ -311,6 +312,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
 
   // Lobby states
   const [searchQuery, setSearchQuery] = useState('');
+  const [mobileLobbyTab, setMobileLobbyTab] = useState<'ROOMS' | 'CALENDAR'>('ROOMS');
   const [calendarMonth, setCalendarMonth] = useState<Date>(() => {
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
@@ -414,15 +416,27 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   const [newRoomDesc, setNewRoomDesc] = useState('');
   const [isCreatingRoom, setIsCreatingRoom] = useState(false);
 
-  // Active Room UI states
+  // Active Room UI states (side panel starts closed on mobile < 1024px so call stage is full-screen)
   const [sideTab, setSideTab] = useState<RoomSideTab>('CHAT');
-  const [showSidePanel, setShowSidePanel] = useState<boolean>(true);
+  const [showSidePanel, setShowSidePanel] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
   const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
   const [chatInput, setChatInput] = useState('');
   const [localNotesDraft, setLocalNotesDraft] = useState('');
   const [callElapsedSec, setCallElapsedSec] = useState(0);
   const [copiedRoomId, setCopiedRoomId] = useState<string | null>(null);
   const [isStageFullscreen, setIsStageFullscreen] = useState(false);
+  const [isCssFullscreen, setIsCssFullscreen] = useState(false);
+  const [showFsControls, setShowFsControls] = useState(true);
+  const fsHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isInFullscreen = isStageFullscreen || isCssFullscreen;
+
+  const { sheetStyle: sidePanelSwipeStyle, swipeHandlers: sidePanelSwipeHandlers } =
+    useSwipeDownToClose({
+      onClose: () => setShowSidePanel(false),
+      enabled: showSidePanel,
+    });
 
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -496,22 +510,77 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     }
   }, [chatMessages.length, sideTab]);
 
-  // Listen to fullscreen exit via Esc
+  // Listen to fullscreen exit via Esc (plus Escape key for CSS fullscreen fallback on iOS)
   useEffect(() => {
     const onFsChange = () => {
-      setIsStageFullscreen(Boolean(document.fullscreenElement));
+      const active = Boolean(document.fullscreenElement);
+      setIsStageFullscreen(active);
+      if (active) setShowFsControls(true);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isCssFullscreen) {
+        setIsCssFullscreen(false);
+      }
     };
     document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, []);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isCssFullscreen]);
+
+  const scheduleFsControlsHide = () => {
+    if (fsHideTimerRef.current) clearTimeout(fsHideTimerRef.current);
+    fsHideTimerRef.current = setTimeout(() => {
+      setShowFsControls(false);
+    }, 3800);
+  };
+
+  useEffect(() => {
+    if (!isInFullscreen) {
+      if (fsHideTimerRef.current) clearTimeout(fsHideTimerRef.current);
+      setShowFsControls(true);
+      return;
+    }
+    setShowFsControls(true);
+    scheduleFsControlsHide();
+    return () => {
+      if (fsHideTimerRef.current) clearTimeout(fsHideTimerRef.current);
+    };
+  }, [isInFullscreen]);
+
+  const handleFullscreenStageTap = () => {
+    if (!isInFullscreen) return;
+    setShowFsControls((prev) => {
+      const next = !prev;
+      if (next) {
+        scheduleFsControlsHide();
+      } else if (fsHideTimerRef.current) {
+        clearTimeout(fsHideTimerRef.current);
+      }
+      return next;
+    });
+  };
 
   const handleToggleFullscreen = () => {
     const el = stageContainerRef.current;
     if (!el) return;
-    if (!document.fullscreenElement) {
-      el.requestFullscreen?.().catch(() => { });
+    if (isInFullscreen) {
+      setIsCssFullscreen(false);
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.().catch(() => {});
+      }
+      return;
+    }
+    if (typeof el.requestFullscreen === 'function') {
+      el.requestFullscreen().catch(() => {
+        setIsCssFullscreen(true);
+        setShowFsControls(true);
+      });
     } else {
-      document.exitFullscreen?.().catch(() => { });
+      setIsCssFullscreen(true);
+      setShowFsControls(true);
     }
   };
 
@@ -970,24 +1039,21 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       },
       {
         key: 'fullscreen',
-        label: isStageFullscreen ? 'Thoát toàn màn hình' : 'Phóng to màn hình chính',
-        icon: <Maximize2 className="w-3.5 h-3.5" />,
+        label: isInFullscreen ? 'Thoát toàn màn hình' : 'Phóng to màn hình chính',
+        icon: isInFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />,
         onClick: handleToggleFullscreen,
       },
     ];
 
     return (
-      <div
-        style={{ height: 'calc(100dvh - 80px)' }}
-        className="flex flex-col gap-3 min-h-[540px] w-full"
-      >
-        {/* TOP MEETING INFO BAR (matches screenshot: "Invited to the call [N]" left, "Recording 00:00:00" right) */}
-        <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap shadow-[0_1px_2px_rgba(29,32,42,0.03)] shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+      <div className="flex flex-col gap-2 sm:gap-3 h-[calc(100dvh-132px)] sm:h-[calc(100dvh-136px)] lg:h-[calc(100dvh-80px)] min-h-[420px] sm:min-h-[500px] w-full">
+        {/* TOP MEETING INFO BAR (compact single-row on mobile, full metadata on desktop) */}
+        <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] px-2.5 sm:px-4 py-2 sm:py-2.5 flex items-center justify-between gap-2 sm:gap-3 shadow-[0_1px_2px_rgba(29,32,42,0.03)] shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => setIsRoomMinimized(true)}
-              className="h-8 px-2.5 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800 text-[#838899] hover:text-[#1890FF] hover:border-[#1890FF] text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+              className="h-8 px-2 sm:px-2.5 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800 text-[#838899] hover:text-[#1890FF] hover:border-[#1890FF] text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
               title="Thu nhỏ về danh sách phòng họp (không ngắt cuộc gọi)"
             >
               <Minimize2 className="w-3.5 h-3.5" />
@@ -997,14 +1063,14 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             <ActionMenu
               items={roomSwitcherItems}
               align="left"
-              menuWidth={296}
+              menuWidth={280}
               title="Chuyển nhanh sang phòng họp khác"
               ariaLabel="Chuyển nhanh phòng họp"
-              buttonClassName="!w-auto h-8 px-2.5 rounded-[8px] text-[#1D202A] dark:text-slate-100 hover:bg-[#F3F4F7] dark:hover:bg-slate-800 border border-transparent hover:border-[#E8E9EF] dark:hover:border-slate-700"
-              activeButtonClassName="!w-auto h-8 px-2.5 rounded-[8px] bg-[#F3F4F7] dark:bg-slate-800 text-[#1890FF] border border-[#1890FF]/40"
+              buttonClassName="!w-auto h-8 px-2 sm:px-2.5 rounded-[8px] text-[#1D202A] dark:text-slate-100 hover:bg-[#F3F4F7] dark:hover:bg-slate-800 border border-transparent hover:border-[#E8E9EF] dark:hover:border-slate-700"
+              activeButtonClassName="!w-auto h-8 px-2 sm:px-2.5 rounded-[8px] bg-[#F3F4F7] dark:bg-slate-800 text-[#1890FF] border border-[#1890FF]/40"
               triggerIcon={(open) => (
-                <span className="inline-flex items-center gap-1.5 max-w-[200px] sm:max-w-[320px]">
-                  <span className="text-[13.5px] font-semibold truncate">{activeRoom.title}</span>
+                <span className="inline-flex items-center gap-1.5 max-w-[130px] sm:max-w-[280px] md:max-w-[340px]">
+                  <span className="text-[13px] sm:text-[13.5px] font-semibold truncate">{activeRoom.title}</span>
                   <ChevronDown
                     className={`w-3.5 h-3.5 text-[#838899] shrink-0 transition-transform duration-150 ${open ? 'rotate-180 text-[#1890FF]' : ''
                       }`}
@@ -1029,7 +1095,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             />
 
             {activeRoom.roleCode && (
-              <SahoStatusTag variant="info" shape="tag" size="sm">
+              <SahoStatusTag variant="info" shape="tag" size="sm" className="hidden sm:inline-flex">
                 {activeRoom.roleCode}
               </SahoStatusTag>
             )}
@@ -1098,13 +1164,26 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         </div>
 
         {/* MAIN WORKSPACE: Left (Adaptive Bento Stage + Bottom Participant Strip + Control Dock) | Right (Chat / Participants / Notes Panel) */}
-        <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-4">
+        {/* stageContainerRef wraps BOTH stage & side panel so opening Chat/Participants/Notes stays inside Fullscreen! */}
+        <div
+          ref={stageContainerRef}
+          className={
+            isCssFullscreen
+              ? 'fixed inset-0 z-[120] bg-[#F3F4F7] dark:bg-[#141414] p-2.5 flex flex-col lg:flex-row gap-3'
+              : isStageFullscreen
+              ? 'relative flex-1 min-h-0 flex flex-col lg:flex-row gap-3 bg-[#F3F4F7] dark:bg-[#141414] p-2.5'
+              : 'flex-1 min-h-0 flex flex-col lg:flex-row gap-4'
+          }
+        >
           {/* LEFT COLUMN */}
           <div className="flex-1 min-w-0 min-h-0 flex flex-col gap-3">
             {/* ADAPTIVE BENTO STAGE + BOTTOM STRIP (Apple FaceTime Spring FLIP Layout) */}
             <MotionConfig reducedMotion="user">
               <LayoutGroup id="saho-meeting-bento">
-                <div ref={stageContainerRef} className="flex-1 min-h-0 flex flex-col gap-2.5">
+                <div
+                  onClick={handleFullscreenStageTap}
+                  className="relative flex-1 min-h-0 flex flex-col gap-2.5"
+                >
                   {/* MAIN BENTO GRID */}
                   <motion.div
                     layout
@@ -1327,9 +1406,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                                     type="button"
                                     onClick={handleToggleFullscreen}
                                     className="w-8 h-8 rounded-[8px] bg-[#1D202A]/70 hover:bg-[#1D202A]/90 backdrop-blur-md text-white flex items-center justify-center transition cursor-pointer"
-                                    title={isStageFullscreen ? 'Thu nhỏ' : 'Phóng to toàn màn hình'}
+                                    title={isInFullscreen ? 'Thu nhỏ' : 'Phóng to toàn màn hình'}
                                   >
-                                    {isStageFullscreen ? (
+                                    {isInFullscreen ? (
                                       <Minimize2 className="w-3.5 h-3.5" />
                                     ) : (
                                       <Maximize2 className="w-3.5 h-3.5" />
@@ -1374,10 +1453,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                         animate={{ opacity: 1, y: 0 }}
                         exit={{ opacity: 0, y: 14 }}
                         transition={FACETIME_SPRING}
-                        className={`shrink-0 flex items-center gap-2.5 py-0.5 px-0.5 ${bottomStripPeers.length > 4
-                          ? 'overflow-x-auto no-scrollbar'
-                          : 'overflow-visible'
-                          }`}
+                        className={`shrink-0 flex items-center gap-2 sm:gap-2.5 py-0.5 px-0.5 overflow-x-auto no-scrollbar ${
+                          bottomStripPeers.length <= 4 ? 'sm:overflow-visible' : ''
+                        }`}
                       >
                         <AnimatePresence mode="popLayout" initial={false}>
                           {bottomStripPeers.map((bp) => {
@@ -1409,7 +1487,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                                       ? `${bp.name} đang giơ tay phát biểu — bấm để ghim`
                                       : `${bp.name} — bấm để ghim phóng to`
                                 }
-                                className={`saho-bento-strip-card group relative shrink-0 w-[164px] sm:w-[184px] h-[96px] sm:h-[106px] overflow-hidden border cursor-pointer flex items-center justify-center shadow-[0_2px_8px_rgba(29,32,42,0.05)] will-change-transform ${bp.isHandRaised
+                                className={`saho-bento-strip-card group relative shrink-0 w-[124px] sm:w-[164px] md:w-[184px] h-[76px] sm:h-[96px] md:h-[106px] overflow-hidden border cursor-pointer flex items-center justify-center shadow-[0_2px_8px_rgba(29,32,42,0.05)] will-change-transform ${bp.isHandRaised
                                   ? 'border-[#FFA940] bg-[#FFFBE6]/90 dark:bg-[#261e12] ring-1 ring-[#FFA940]/40'
                                   : bpScreen
                                     ? 'border-[#1890FF]/65 bg-[#121212] ring-1 ring-[#1890FF]/25'
@@ -1520,12 +1598,122 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                       </motion.div>
                     )}
                   </AnimatePresence>
+
+                  {/* FULLSCREEN FLOATING CONTROLS OVERLAY (tap anywhere on fullscreen stage to toggle! Light/Dark theme aware) */}
+                  {isInFullscreen && (
+                    <div
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        scheduleFsControlsHide();
+                      }}
+                      className={`absolute bottom-5 left-1/2 -translate-x-1/2 z-50 max-w-[calc(100%-24px)] transition-all duration-200 ${
+                        showFsControls
+                          ? 'opacity-100 translate-y-0'
+                          : 'opacity-0 translate-y-4 pointer-events-none'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-2 rounded-full bg-white/95 dark:bg-[#202124]/95 border border-[#E8E9EF] dark:border-[#323438] backdrop-blur-md shadow-[0_12px_32px_rgba(29,32,42,0.18)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.48)]">
+                        <button
+                          type="button"
+                          onClick={toggleSpeakerMute}
+                          title={isSpeakerMuted ? 'Bật loa' : 'Tắt loa'}
+                          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                            isSpeakerMuted
+                              ? 'bg-[rgba(255,77,79,0.12)] border-[#FF4D4F]/30 text-[#FF4D4F]'
+                              : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
+                          }`}
+                        >
+                          {isSpeakerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={toggleMute}
+                          title={isMuted ? 'Bật micro' : 'Tắt micro'}
+                          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                            isMuted
+                              ? 'bg-[#FF4D4F] border-[#FF4D4F] text-white shadow-xs'
+                              : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
+                          }`}
+                        >
+                          {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={toggleCamera}
+                          title={isCameraOn ? 'Tắt camera' : 'Bật camera'}
+                          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                            isCameraOn
+                              ? 'bg-[#1890FF] border-[#1890FF] text-white shadow-xs'
+                              : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
+                          }`}
+                        >
+                          {isCameraOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsCssFullscreen(false);
+                            if (document.fullscreenElement) {
+                              document.exitFullscreen?.().catch(() => {});
+                            }
+                            leaveRoom();
+                          }}
+                          title="Rời phòng họp"
+                          className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#FF4D4F] hover:bg-[#ff7875] text-white flex items-center justify-center shadow-[0_4px_12px_rgba(255,77,79,0.35)] transition cursor-pointer active:scale-95"
+                        >
+                          <PhoneOff className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={toggleHandRaise}
+                          title={isHandRaised ? 'Hạ tay xuống' : 'Giơ tay phát biểu'}
+                          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                            isHandRaised
+                              ? 'bg-[rgba(255,169,64,0.18)] border-[#FFA940] text-[#D46B08]'
+                              : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#FFA940] hover:text-[#D46B08]'
+                          }`}
+                        >
+                          <Hand className="w-4 h-4" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setShowSidePanel((prev) => !prev)}
+                          title={showSidePanel ? 'Ẩn Chat / Thành viên / Ghi chú' : 'Mở Chat / Thành viên / Ghi chú'}
+                          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full border flex items-center justify-center transition cursor-pointer active:scale-95 ${
+                            showSidePanel
+                              ? 'bg-[rgba(24,144,255,0.14)] border-[#1890FF]/45 text-[#1890FF]'
+                              : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
+                          }`}
+                        >
+                          <MessageSquare className="w-4 h-4" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleToggleFullscreen}
+                          title="Thu nhỏ màn hình"
+                          className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#F3F4F7] dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF] flex items-center justify-center transition cursor-pointer active:scale-95"
+                        >
+                          <Minimize2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </LayoutGroup>
             </MotionConfig>
 
-            {/* BOTTOM CONTROL DOCK (exact centered circular button dock from reference image!) */}
-            <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[14px] px-4 py-2.5 flex items-center justify-center gap-2 sm:gap-3 flex-wrap shrink-0 shadow-[0_1px_2px_rgba(29,32,42,0.03)]">
+            {/* BOTTOM CONTROL DOCK (hidden in fullscreen since floating fullscreen dock is shown) */}
+            <div
+              className={`${
+                isInFullscreen ? 'hidden' : 'flex'
+              } bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[14px] px-2 sm:px-4 py-1.5 sm:py-2.5 items-center justify-center gap-1.5 sm:gap-2.5 flex-wrap shrink-0 shadow-[0_1px_2px_rgba(29,32,42,0.03)]`}
+            >
               {/* 1. Speaker toggle */}
               <button
                 type="button"
@@ -1928,11 +2116,35 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             </div>
           </div>
 
-          {/* RIGHT SIDE PANEL: Chat | Thành viên | Ghi chú AI (leaves clean clearance above Quick Resource FAB) */}
+          {/* RIGHT SIDE PANEL: Swipe-down bottom sheet on mobile (< lg), docked side panel on desktop (lg:) — stays inside Fullscreen! */}
           {showSidePanel && (
-            <div className="w-full lg:w-[330px] xl:w-[356px] lg:mb-[70px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[16px] flex flex-col min-h-[340px] lg:min-h-0 overflow-hidden shrink-0 shadow-[0_2px_10px_rgba(29,32,42,0.03)] tab-content-animate">
-              {/* Segmented Tab Header matching screenshot ("Chat [12]" | "Participants [24]" | "Ghi chú") */}
-              <div className="px-3 py-2.5 border-b border-[#E8E9EF] dark:border-slate-800 flex items-center gap-1 shrink-0">
+            <>
+              <div
+                onClick={() => setShowSidePanel(false)}
+                className={`${isInFullscreen ? 'absolute' : 'fixed'} inset-0 bg-black/40 z-[80] lg:hidden`}
+              />
+              <div
+                style={sidePanelSwipeStyle}
+                className={`${
+                  isInFullscreen
+                    ? 'absolute inset-x-0 bottom-0 top-[44px] lg:mb-0'
+                    : 'fixed inset-x-0 bottom-0 top-[56px] lg:mb-[70px]'
+                } z-[85] rounded-t-[18px] rounded-b-none lg:static lg:inset-auto lg:z-auto lg:w-[330px] xl:w-[356px] lg:rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 flex flex-col min-h-0 overflow-hidden shrink-0 shadow-[0_-8px_30px_rgba(0,0,0,0.16)] lg:shadow-[0_2px_10px_rgba(29,32,42,0.03)] tab-content-animate`}
+              >
+                {/* Mobile Swipe-Down Grabber Handle */}
+                <div
+                  {...sidePanelSwipeHandlers}
+                  className="lg:hidden w-full pt-2.5 pb-1 flex items-center justify-center shrink-0 touch-none cursor-grab active:cursor-grabbing"
+                  aria-hidden="true"
+                >
+                  <span className="w-10 h-1 rounded-full bg-[#D0D5DF] dark:bg-slate-600" />
+                </div>
+
+                {/* Segmented Tab Header matching screenshot ("Chat [12]" | "Participants [24]" | "Ghi chú") */}
+                <div
+                  {...sidePanelSwipeHandlers}
+                  className="px-3 py-2 sm:py-2.5 border-b border-[#E8E9EF] dark:border-slate-800 flex items-center gap-1 shrink-0 touch-pan-x"
+                >
                 <button
                   type="button"
                   onClick={() => setSideTab('CHAT')}
@@ -1982,6 +2194,15 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                 >
                   <FileText className="w-3.5 h-3.5" />
                   <span>Ghi chú</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowSidePanel(false)}
+                  title="Đóng bảng bên"
+                  className="lg:hidden w-8 h-8 rounded-[8px] text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-100 hover:bg-[#F3F4F7] dark:hover:bg-slate-800 flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <Minimize2 className="w-3.5 h-3.5" />
                 </button>
               </div>
 
@@ -2500,6 +2721,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                 </div>
               )}
             </div>
+            </>
           )}
         </div>
         {summaryDetailModal}
@@ -2865,9 +3087,41 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   };
 
   return (
-    <div className="flex flex-col xl:flex-row gap-5 items-start">
+    <div className="flex flex-col xl:flex-row gap-4 xl:gap-5 items-start pb-24 xl:pb-4">
+      {/* MOBILE / TABLET SEGMENTED SWITCHER (< xl): instant switch between Rooms and Calendar + AI Notes */}
+      <div className="xl:hidden w-full bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] p-1 flex items-center gap-1 shadow-[0_1px_3px_rgba(29,32,42,0.04)]">
+        <button
+          type="button"
+          onClick={() => setMobileLobbyTab('ROOMS')}
+          className={`flex-1 h-9 rounded-[9px] text-[12.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+            mobileLobbyTab === 'ROOMS'
+              ? 'bg-[#1890FF] text-white shadow-[0_2px_6px_rgba(24,144,255,0.25)]'
+              : 'text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200'
+          }`}
+        >
+          <Video className="w-3.5 h-3.5" />
+          <span>Phòng họp ({rooms.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileLobbyTab('CALENDAR')}
+          className={`flex-1 h-9 rounded-[9px] text-[12.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+            mobileLobbyTab === 'CALENDAR'
+              ? 'bg-[#1890FF] text-white shadow-[0_2px_6px_rgba(24,144,255,0.25)]'
+              : 'text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200'
+          }`}
+        >
+          <Calendar className="w-3.5 h-3.5" />
+          <span>Lịch họp &amp; Biên bản</span>
+        </button>
+      </div>
+
       {/* LEFT COLUMN: Header + Grouped Meeting Rows (exact clean layout from reference!) */}
-      <div className="flex-1 min-w-0 w-full space-y-4">
+      <div
+        className={`${
+          mobileLobbyTab === 'ROOMS' ? 'block' : 'hidden'
+        } xl:block flex-1 min-w-0 w-full space-y-4`}
+      >
         {/* Clean Header Row */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
@@ -2941,8 +3195,12 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         )}
       </div>
 
-      {/* RIGHT COLUMN: Calendar Card (pinned cleanly below sticky Header on desktop) */}
-      <aside className="w-full xl:w-[348px] 2xl:w-[368px] shrink-0 xl:sticky xl:top-[80px] xl:self-start">
+      {/* RIGHT COLUMN: Calendar Card (pinned cleanly below sticky Header on desktop, dedicated tab on mobile < xl) */}
+      <aside
+        className={`${
+          mobileLobbyTab === 'CALENDAR' ? 'block' : 'hidden'
+        } xl:block w-full xl:w-[348px] 2xl:w-[368px] shrink-0 xl:sticky xl:top-[80px] xl:self-start`}
+      >
         <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[16px] p-4 shadow-[0_2px_12px_rgba(29,32,42,0.04)] space-y-4 xl:max-h-[calc(100vh-104px)] xl:overflow-y-auto custom-scrollbar">
           {/* Calendar Header */}
           <div className="flex items-center justify-between gap-2">

@@ -66,6 +66,35 @@ const SECONDARY_GLOW_SHADERS = [
 ];
 
 const LoginAmbientBackdrop = React.memo(function LoginAmbientBackdrop() {
+  // Completely skip heavy continuous WebGL/WebGPU shaders on mobile screens (< 768px)
+  // or when reduced motion is enabled to save battery & eliminate frame lag on phones.
+  const [enableDesktopShaders, setEnableDesktopShaders] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mqDesktop = window.matchMedia('(min-width: 768px)');
+    const mqReduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => {
+      setEnableDesktopShaders(mqDesktop.matches && !mqReduced.matches);
+    };
+    sync();
+    mqDesktop.addEventListener?.('change', sync);
+    mqReduced.addEventListener?.('change', sync);
+    return () => {
+      mqDesktop.removeEventListener?.('change', sync);
+      mqReduced.removeEventListener?.('change', sync);
+    };
+  }, []);
+
+  if (!enableDesktopShaders) {
+    return (
+      <div
+        aria-hidden="true"
+        className="fixed inset-0 pointer-events-none select-none bg-gradient-to-br from-[#F3F4F7] via-[#EAF3FF] to-[#F3F4F7] dark:from-[#141414] dark:via-[#191D24] dark:to-[#141414]"
+      />
+    );
+  }
+
   return (
     <div
       aria-hidden="true"
@@ -293,7 +322,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       {/* Centered Single-Viewport Layout (Zero Internal Card Scroll) */}
       <div className="min-h-full w-full flex items-center justify-center p-4 sm:p-6 relative z-10">
         <div
-          className={`w-full max-w-[368px] backdrop-blur-[25px] bg-[rgba(248,250,251,0.68)] dark:bg-slate-900/80 border border-white/80 dark:border-slate-800 rounded-[12px] p-5 sm:p-6 shadow-[0_16px_44px_rgba(29,32,42,0.06)] text-[#1D202A] dark:text-slate-100 flex flex-col gap-6 relative transition-all duration-400 ease-out ${
+          className={`w-full max-w-[368px] bg-white dark:bg-[#202124] md:backdrop-blur-[25px] md:bg-[rgba(248,250,251,0.68)] md:dark:bg-slate-900/80 border border-[#E8E9EF] md:border-white/80 dark:border-slate-800 rounded-[14px] md:rounded-[12px] p-5 sm:p-6 shadow-[0_12px_32px_rgba(29,32,42,0.06)] text-[#1D202A] dark:text-slate-100 flex flex-col gap-6 relative transition-all duration-400 ease-out ${
             isExiting
               ? 'opacity-0 -translate-y-2 scale-[0.98]'
               : 'opacity-100 translate-y-0 scale-100 animate-in fade-in zoom-in-95 duration-300'
@@ -335,7 +364,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                   placeholder="Nhập Staff Code (VD: Admin, QuynhNV...)"
                   value={accountInput}
                   onChange={(e) => setAccountInput(e.target.value)}
-                  className="w-full h-[36px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#40A9FF] focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] rounded-[8px] px-3 text-[13.5px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#838899] transition disabled:opacity-65"
+                  className="w-full h-[42px] sm:h-[36px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#40A9FF] focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] rounded-[8px] px-3 text-[16px] sm:text-[13.5px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#838899] transition disabled:opacity-65"
                   required
                 />
 
@@ -348,7 +377,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     placeholder="Nhập mật khẩu"
                     value={passwordInput}
                     onChange={(e) => setPasswordInput(e.target.value)}
-                    className="w-full h-[36px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#40A9FF] focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] rounded-[8px] pl-3 pr-9 text-[13.5px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#838899] transition disabled:opacity-65"
+                    className="w-full h-[42px] sm:h-[36px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#40A9FF] focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] rounded-[8px] pl-3 pr-10 text-[16px] sm:text-[13.5px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#838899] transition disabled:opacity-65"
                     required
                   />
                   <button
@@ -424,7 +453,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     placeholder="Mật khẩu mới (ít nhất 4 ký tự)"
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
-                    className="w-full h-[36px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#40A9FF] focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] rounded-[8px] pl-3 pr-9 text-[13.5px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#838899] transition disabled:opacity-65"
+                    className="w-full h-[42px] sm:h-[36px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#40A9FF] focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] rounded-[8px] pl-3 pr-10 text-[16px] sm:text-[13.5px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#838899] transition disabled:opacity-65"
                     required
                   />
                   <button
@@ -445,7 +474,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     placeholder="Xác nhận mật khẩu mới"
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
-                    className="w-full h-[36px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#40A9FF] focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] rounded-[8px] pl-3 pr-9 text-[13.5px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#838899] transition disabled:opacity-65"
+                    className="w-full h-[42px] sm:h-[36px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#40A9FF] focus:outline-none focus:border-[#1890FF] focus:shadow-[0_0_0_3px_#E6F7FF] rounded-[8px] pl-3 pr-10 text-[16px] sm:text-[13.5px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#838899] transition disabled:opacity-65"
                     required
                   />
                   <button

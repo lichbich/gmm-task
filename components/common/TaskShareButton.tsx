@@ -349,7 +349,7 @@ export const TaskShareButton: React.FC<TaskShareButtonProps> = ({
           ref={buttonRef}
           type="button"
           onClick={handleToggle}
-          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all shadow-xs active:scale-95 cursor-pointer ${
+          className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all shadow-xs active:scale-95 cursor-pointer ${
             isOpen || copiedType
               ? 'bg-indigo-600 text-white shadow-indigo-600/20'
               : 'bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-slate-700/80 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:border-indigo-300'
@@ -357,13 +357,15 @@ export const TaskShareButton: React.FC<TaskShareButtonProps> = ({
         >
           {copiedType ? (
             <>
-              <Check className="w-3.5 h-3.5 text-emerald-400 animate-in zoom-in" />
-              <span>Đã sao chép</span>
+              <Check className="w-3.5 h-3.5 text-emerald-400 animate-in zoom-in shrink-0" />
+              <span className="hidden sm:inline">Đã sao chép</span>
+              <span className="sm:hidden">Đã chép</span>
             </>
           ) : (
             <>
-              <Share2 className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" />
-              <span>Chia sẻ Link Task</span>
+              <Share2 className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 shrink-0" />
+              <span className="hidden sm:inline">Chia sẻ Link Task</span>
+              <span className="sm:hidden">Chia sẻ</span>
             </>
           )}
         </button>
