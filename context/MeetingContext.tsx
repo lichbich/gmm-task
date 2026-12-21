@@ -35,6 +35,9 @@ import {
   MeetingChatMessage,
   MeetingPublishedTrack,
   MeetingSummaryRecord,
+  MeetingSummaryComment,
+  MeetingSummaryEditLog,
+  MeetingDialogueEntry,
   MeetingScheduleRecord,
   MeetingRecurrence,
 } from '../types/meeting';
@@ -185,6 +188,16 @@ interface MeetingContextValue {
     file: File,
     options?: { roomId?: string; roomTitle?: string; roleCode?: string }
   ) => Promise<MeetingSummaryRecord | null>;
+  updateSummary: (
+    summaryId: string,
+    updates: {
+      summary?: string;
+      decisions?: string[];
+      dialogueHighlights?: MeetingDialogueEntry[];
+    }
+  ) => Promise<boolean>;
+  addSummaryComment: (summaryId: string, text: string) => Promise<boolean>;
+  deleteSummaryComment: (summaryId: string, commentId: string) => Promise<void>;
   deleteSummary: (summaryId: string) => Promise<void>;
   createSchedule: (input: CreateMeetingScheduleInput) => Promise<MeetingScheduleRecord | null>;
   updateSchedule: (
@@ -1004,6 +1017,15 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           dialogueHighlights: toArray(item.dialogueHighlights),
           decisions: toArray(item.decisions),
           actionItems: toArray(item.actionItems),
+          participants: toArray(item.participants),
+          comments:
+            item.comments && typeof item.comments === 'object'
+              ? (item.comments as Record<string, MeetingSummaryComment>)
+              : {},
+          editLogs:
+            item.editLogs && typeof item.editLogs === 'object'
+              ? (item.editLogs as Record<string, MeetingSummaryEditLog>)
+              : {},
         }));
       list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       setSummaries(list);
@@ -4822,6 +4844,118 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [currentUser, isGeneratingSummary, activeRoom, knownProjectMembersList]
   );
 
+  const updateSummary = useCallback(
+    async (
+      summaryId: string,
+      updates: {
+        summary?: string;
+        decisions?: string[];
+        dialogueHighlights?: MeetingDialogueEntry[];
+      }
+    ): Promise<boolean> => {
+      if (!currentUser || !canUseMeetings || !summaryId) return false;
+
+      const prev = summaries.find((s) => s.id === summaryId);
+      const changedSections: string[] = [];
+      const detailParts: string[] = [];
+      const payload: Record<string, any> = {};
+
+      if (updates.summary !== undefined) {
+        const nextSummary = updates.summary.trim();
+        const prevSummary = (prev?.summary || '').trim();
+        if (!prev || nextSummary !== prevSummary) {
+          payload.summary = nextSummary;
+          changedSections.push('Tóm tắt');
+          if (prevSummary && prevSummary !== nextSummary) {
+            const oldPreview =
+              prevSummary.length > 80 ? `${prevSummary.slice(0, 80)}…` : prevSummary;
+            detailParts.push(`Trước đó: "${oldPreview}"`);
+          }
+        }
+      }
+
+      if (updates.decisions !== undefined) {
+        const nextDecisions = updates.decisions.map((d) => d.trim()).filter(Boolean);
+        const prevDecisions = (prev?.decisions || []).map((d) => d.trim()).filter(Boolean);
+        if (!prev || JSON.stringify(nextDecisions) !== JSON.stringify(prevDecisions)) {
+          payload.decisions = nextDecisions;
+          changedSections.push('Quyết định đã chốt');
+          if (prev) {
+            detailParts.push(
+              `Quyết định: ${prevDecisions.length} → ${nextDecisions.length} mục`
+            );
+          }
+        }
+      }
+
+      if (updates.dialogueHighlights !== undefined) {
+        const nextDialogue = updates.dialogueHighlights;
+        const prevDialogue = prev?.dialogueHighlights || [];
+        if (!prev || JSON.stringify(nextDialogue) !== JSON.stringify(prevDialogue)) {
+          payload.dialogueHighlights = nextDialogue;
+          changedSections.push('Nội dung trao đổi');
+          if (prev) {
+            const editedTurnCount = nextDialogue.reduce((acc, item, i) => {
+              const oldItem = prevDialogue[i];
+              return acc + (!oldItem || oldItem.content !== item.content ? 1 : 0);
+            }, 0);
+            if (editedTurnCount > 0) {
+              detailParts.push(`Sửa ${editedTurnCount} lượt trao đổi`);
+            }
+          }
+        }
+      }
+
+      if (changedSections.length === 0) {
+        return true;
+      }
+
+      const logId = `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const logEntry: MeetingSummaryEditLog = {
+        id: logId,
+        editorAccount: currentUser.account,
+        editorName: currentUser.name || currentUser.account,
+        editedAt: Date.now(),
+        changedSections,
+        ...(detailParts.length > 0 ? { detail: detailParts.join(' · ') } : {}),
+      };
+      payload[`editLogs/${logId}`] = logEntry;
+
+      await update(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`), payload);
+      return true;
+    },
+    [currentUser, canUseMeetings, summaries]
+  );
+
+  const addSummaryComment = useCallback(
+    async (summaryId: string, text: string): Promise<boolean> => {
+      if (!currentUser || !canUseMeetings || !summaryId) return false;
+      const clean = text.trim();
+      if (!clean) return false;
+      const commentId = `cmt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const comment: MeetingSummaryComment = {
+        id: commentId,
+        authorAccount: currentUser.account,
+        authorName: currentUser.name || currentUser.account,
+        text: clean,
+        createdAt: Date.now(),
+      };
+      await set(
+        ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}/comments/${commentId}`),
+        comment
+      );
+      return true;
+    },
+    [currentUser, canUseMeetings]
+  );
+
+  const deleteSummaryComment = useCallback(async (summaryId: string, commentId: string) => {
+    if (!summaryId || !commentId) return;
+    await remove(
+      ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}/comments/${commentId}`)
+    );
+  }, []);
+
   const deleteSummary = useCallback(async (summaryId: string) => {
     await remove(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`));
   }, []);
@@ -4966,6 +5100,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         downloadAiRecording,
         generateAiSummary,
         generateAiSummaryFromFile,
+        updateSummary,
+        addSummaryComment,
+        deleteSummaryComment,
         deleteSummary,
         createSchedule,
         updateSchedule,

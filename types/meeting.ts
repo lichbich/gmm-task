@@ -70,6 +70,23 @@ export interface MeetingDialogueEntry {
   content: string;
 }
 
+export interface MeetingSummaryComment {
+  id: string;
+  authorAccount: string;
+  authorName: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface MeetingSummaryEditLog {
+  id: string;
+  editorAccount: string;
+  editorName: string;
+  editedAt: number;
+  changedSections: string[];
+  detail?: string;
+}
+
 export interface MeetingSummaryRecord {
   id: string;
   roomId: string;
@@ -86,6 +103,8 @@ export interface MeetingSummaryRecord {
   decisions: string[];
   actionItems: MeetingActionItem[];
   rawNotes?: string;
+  comments?: Record<string, MeetingSummaryComment>;
+  editLogs?: Record<string, MeetingSummaryEditLog>;
 }
 
 export interface MeetingRoomRecord {

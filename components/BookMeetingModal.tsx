@@ -1,30 +1,34 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
-  CalendarPlus,
-  MapPin,
-  Plus,
+  MessageSquare,
   Users,
+  Clock,
   Video,
+  FileText,
+  Plus,
   X,
   RotateCcw,
   Loader2,
   Check,
   AlertTriangle,
-  FileText,
+  ChevronLeft,
+  ChevronRight,
+  Repeat,
+  Search,
 } from 'lucide-react';
 import { Modal } from './common/Modal';
 import { DatePicker } from './common/DatePicker';
 import { TimePicker } from './common/TimePicker';
 import { Dropdown, DropdownOption } from './common/Dropdown';
-import { SahoRadio, SahoStatusTag } from './common/SahoControls';
 import { UserAvatar } from './common/UserAvatar';
 import {
   MeetingRecurrence,
   MeetingRoomKind,
   MeetingRoomRecord,
   MeetingScheduleRecord,
+  doesScheduleOccurOnDate,
 } from '../types/meeting';
 import { User, RoleItem, isUserDisabled, isRoleMatched } from '../types/task';
 import type { CreateMeetingScheduleInput } from '../context/MeetingContext';
@@ -34,7 +38,9 @@ interface BookMeetingModalProps {
   onClose: () => void;
   initialDateStr: string; // YYYY-MM-DD
   editingSchedule?: MeetingScheduleRecord | null;
+  readOnly?: boolean;
   rooms: MeetingRoomRecord[];
+  schedules: MeetingScheduleRecord[];
   users: User[];
   roles: RoleItem[];
   currentUser: User | null;
@@ -50,14 +56,41 @@ interface BookMeetingModalProps {
   ) => Promise<boolean>;
 }
 
+const MAX_DESC_LEN = 1000;
+const TIMELINE_START_HOUR = 7; // 07:00
+const TIMELINE_END_HOUR = 23; // 23:00
+const HOUR_HEIGHT_PX = 52;
+
+const VI_SHORT_WEEKDAYS = ['CN', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
+
+function timeToMinutes(hhmm: string): number {
+  const [h, m] = (hhmm || '09:00').split(':').map(Number);
+  return (Number.isNaN(h) ? 9 : h) * 60 + (Number.isNaN(m) ? 0 : m);
+}
+
+function minutesToHHMM(total: number): string {
+  const clamped = Math.max(0, Math.min(23 * 60 + 55, total));
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
 function addOneHour(hhmm: string): string {
-  const [hStr, mStr] = hhmm.split(':');
-  const h = Number(hStr);
-  const m = Number(mStr);
-  if (Number.isNaN(h) || Number.isNaN(m)) return '10:00';
-  const nextH = Math.min(23, h + 1);
-  const nextM = h >= 23 ? 45 : m;
-  return `${String(nextH).padStart(2, '0')}:${String(nextM).padStart(2, '0')}`;
+  return minutesToHHMM(timeToMinutes(hhmm) + 60);
+}
+
+function parseDateStr(dateStr: string): Date {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return new Date(y, m - 1, d);
+  }
+  return new Date();
+}
+
+function formatDateStr(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+    d.getDate()
+  ).padStart(2, '0')}`;
 }
 
 function getDefaultStartEndTimes(): { start: string; end: string } {
@@ -80,7 +113,9 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
   onClose,
   initialDateStr,
   editingSchedule,
+  readOnly = false,
   rooms,
+  schedules,
   users,
   roles,
   currentUser,
@@ -98,17 +133,27 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Inline quick room creation right inside "Where"
+  // Inline member search popover inside the chip field
+  const [isMemberPickerOpen, setIsMemberPickerOpen] = useState(false);
+  const [memberSearch, setMemberSearch] = useState('');
+  const memberBoxRef = useRef<HTMLDivElement>(null);
+  const memberInputRef = useRef<HTMLInputElement>(null);
+
+  // Inline quick room creation
   const [isQuickCreateRoomOpen, setIsQuickCreateRoomOpen] = useState(false);
   const [quickRoomTitle, setQuickRoomTitle] = useState('');
-  const [quickRoomKind, setQuickRoomKind] = useState<MeetingRoomKind>('urgent');
+  const [quickRoomDesc, setQuickRoomDesc] = useState('');
   const [isCreatingQuickRoom, setIsCreatingQuickRoom] = useState(false);
+
+  const timelineScrollRef = useRef<HTMLDivElement>(null);
 
   const resetForm = () => {
     setFormError(null);
     setIsQuickCreateRoomOpen(false);
     setQuickRoomTitle('');
-    setQuickRoomKind('urgent');
+    setQuickRoomDesc('');
+    setIsMemberPickerOpen(false);
+    setMemberSearch('');
 
     if (editingSchedule) {
       setTopic(editingSchedule.topic || '');
@@ -138,6 +183,30 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, editingSchedule?.id, initialDateStr]);
 
+  // Close member picker when clicking outside
+  useEffect(() => {
+    if (!isMemberPickerOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (memberBoxRef.current && !memberBoxRef.current.contains(e.target as Node)) {
+        setIsMemberPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [isMemberPickerOpen]);
+
+  // Auto-scroll right-hand day timeline to selected startTime on open or date/time jump
+  useEffect(() => {
+    if (!isOpen) return;
+    requestAnimationFrame(() => {
+      const el = timelineScrollRef.current;
+      if (!el) return;
+      const startMins = timeToMinutes(startTime);
+      const offsetHours = Math.max(0, startMins / 60 - TIMELINE_START_HOUR - 1.2);
+      el.scrollTo({ top: offsetHours * HOUR_HEIGHT_PX, behavior: 'smooth' });
+    });
+  }, [isOpen, date]);
+
   const usersByAccount = useMemo(() => {
     const map = new Map<string, User>();
     users.forEach((u) => {
@@ -145,6 +214,75 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     });
     return map;
   }, [users]);
+
+  const selectedDateObj = useMemo(() => parseDateStr(date), [date]);
+
+  // Existing schedules occurring on selected date (excluding the one currently being edited)
+  const dayExistingSchedules = useMemo(() => {
+    return schedules
+      .filter((sc) => {
+        if (editingSchedule && sc.id === editingSchedule.id) return false;
+        return doesScheduleOccurOnDate(sc, selectedDateObj);
+      })
+      .sort((a, b) => a.startTime.localeCompare(b.startTime));
+  }, [schedules, selectedDateObj, editingSchedule]);
+
+  // Smart Suggested Free Time Slots (30m & 60m slots that don't overlap existing meetings)
+  const suggestedSlots = useMemo(() => {
+    const busy = dayExistingSchedules.map((sc) => ({
+      s: timeToMinutes(sc.startTime),
+      e: timeToMinutes(sc.endTime),
+    }));
+    const isFree = (s: number, e: number) =>
+      !busy.some((b) => Math.max(b.s, s) < Math.min(b.e, e));
+
+    const now = new Date();
+    const isToday = formatDateStr(now) === date;
+    const baseMin = isToday
+      ? Math.max(
+          9 * 60,
+          Math.ceil((now.getHours() * 60 + now.getMinutes() + 5) / 15) * 15
+        )
+      : 9 * 60;
+
+    const candidates: Array<{ start: string; end: string }> = [];
+    const probeStarts = [
+      baseMin,
+      baseMin + 30,
+      baseMin + 60,
+      10 * 60,
+      14 * 60,
+      15 * 60,
+      20 * 60,
+      20 * 60 + 30,
+    ];
+    for (const ps of probeStarts) {
+      if (ps >= 22 * 60 + 30) continue;
+      const pe = ps + 60;
+      if (pe > 23 * 60 + 45) continue;
+      const key = `${minutesToHHMM(ps)}-${minutesToHHMM(pe)}`;
+      if (candidates.some((c) => `${c.start}-${c.end}` === key)) continue;
+      if (isFree(ps, pe)) {
+        candidates.push({ start: minutesToHHMM(ps), end: minutesToHHMM(pe) });
+      }
+      if (candidates.length >= 2) break;
+    }
+    if (candidates.length === 0) {
+      candidates.push({ start: '09:00', end: '10:00' }, { start: '14:00', end: '15:00' });
+    }
+    return candidates;
+  }, [dayExistingSchedules, date]);
+
+  // Check overlap conflict in the same room
+  const hasRoomConflict = useMemo(() => {
+    const s = timeToMinutes(startTime);
+    const e = timeToMinutes(endTime);
+    return dayExistingSchedules.some(
+      (sc) =>
+        sc.roomId === roomId &&
+        Math.max(timeToMinutes(sc.startTime), s) < Math.min(timeToMinutes(sc.endTime), e)
+    );
+  }, [dayExistingSchedules, roomId, startTime, endTime]);
 
   const roomOptions: DropdownOption<string>[] = useMemo(() => {
     return rooms.map((r) => {
@@ -155,7 +293,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
         r.kind === 'all-hands'
           ? 'Toàn team'
           : r.kind === 'urgent'
-          ? 'Họp khẩn cấp'
+          ? 'Phòng tạo riêng'
           : r.kind === 'transfer'
           ? 'Họp transfer'
           : r.roleCode
@@ -192,24 +330,21 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     [invitedAccounts]
   );
 
-  // Invite Members searchable dropdown: team bulk-add options + individual users
-  const memberInviteOptions: DropdownOption<string>[] = useMemo(() => {
-    const opts: DropdownOption<string>[] = [];
-
-    // 1. Add entire team/role shortcuts (only roles that still have uninvited members)
+  const filteredMemberSuggestions = useMemo(() => {
+    const q = memberSearch.trim().toLowerCase();
     const activeUsers = users.filter((u) => u && u.account && !isUserDisabled(u));
+
+    const teams: Array<{ code: string; label: string; count: number; accounts: string[] }> = [];
     const allUninvited = activeUsers.filter((u) => !invitedLowerSet.has(u.account.toLowerCase()));
-    if (allUninvited.length > 1) {
-      opts.push({
-        value: '__team__:ALL',
+    if (
+      allUninvited.length > 1 &&
+      (!q || 'tất cả toàn bộ team'.includes(q))
+    ) {
+      teams.push({
+        code: 'ALL',
         label: 'Mời toàn bộ thành viên',
-        subLabel: `Thêm ${allUninvited.length} thành viên chưa mời`,
-        icon: <Users className="w-3.5 h-3.5 text-[#1890FF]" />,
-        badge: (
-          <SahoStatusTag variant="info" shape="tag" size="sm">
-            Tất cả
-          </SahoStatusTag>
-        ),
+        count: allUninvited.length,
+        accounts: allUninvited.map((u) => u.account),
       });
     }
 
@@ -217,68 +352,42 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
       const code = role.code;
       const roleUninvited = activeUsers.filter((u) => {
         if (invitedLowerSet.has(u.account.toLowerCase())) return false;
-        const specs = u.specializations || [];
-        return specs.some((s) => isRoleMatched(s, code, roles));
+        return (u.specializations || []).some((s) => isRoleMatched(s, code, roles));
       });
-      if (roleUninvited.length > 0) {
-        opts.push({
-          value: `__team__:${code}`,
-          label: `Mời cả team ${code}`,
-          subLabel: `${role.name} · +${roleUninvited.length} thành viên`,
-          icon: <Users className="w-3.5 h-3.5 text-[#0AB185]" />,
-          badge: (
-            <SahoStatusTag variant="success" shape="tag" size="sm">
-              Team
-            </SahoStatusTag>
-          ),
+      if (
+        roleUninvited.length > 0 &&
+        (!q ||
+          code.toLowerCase().includes(q) ||
+          role.name.toLowerCase().includes(q) ||
+          `team ${code.toLowerCase()}`.includes(q))
+      ) {
+        teams.push({
+          code,
+          label: `Cả team ${code}`,
+          count: roleUninvited.length,
+          accounts: roleUninvited.map((u) => u.account),
         });
       }
     });
 
-    // 2. Individual members not yet invited
-    activeUsers
-      .filter((u) => !invitedLowerSet.has(u.account.toLowerCase()))
-      .sort((a, b) => (a.name || a.account).localeCompare(b.name || b.account, 'vi'))
-      .forEach((u) => {
-        const roleLabel =
-          u.specializations && u.specializations.length > 0
-            ? u.specializations.join(', ')
-            : u.role || '';
-        opts.push({
-          value: u.account,
-          label: u.name || u.account,
-          subLabel: `@${u.account}${roleLabel ? ` · ${roleLabel}` : ''}`,
-          icon: <UserAvatar user={u} account={u.account} size="xs" shape="circle" />,
-        });
-      });
+    const individuals = activeUsers
+      .filter((u) => {
+        if (invitedLowerSet.has(u.account.toLowerCase())) return false;
+        if (!q) return true;
+        return (
+          (u.name || '').toLowerCase().includes(q) ||
+          u.account.toLowerCase().includes(q) ||
+          (u.specializations || []).some((s) => s.toLowerCase().includes(q))
+        );
+      })
+      .sort((a, b) => (a.name || a.account).localeCompare(b.name || b.account, 'vi'));
 
-    return opts;
-  }, [users, roles, invitedLowerSet]);
+    return { teams, individuals };
+  }, [users, roles, invitedLowerSet, memberSearch]);
 
-  const handleAddInviteSelection = (val: string) => {
-    if (!val) return;
-    if (val === '__team__:ALL') {
-      const activeAccs = users
-        .filter((u) => u && u.account && !isUserDisabled(u))
-        .map((u) => u.account);
-      setInvitedAccounts((prev) => Array.from(new Set([...prev, ...activeAccs])));
-      return;
-    }
-    if (val.startsWith('__team__:')) {
-      const code = val.slice('__team__:'.length);
-      const teamAccs = users
-        .filter((u) => {
-          if (!u?.account || isUserDisabled(u)) return false;
-          const specs = u.specializations || [];
-          return specs.some((s) => isRoleMatched(s, code, roles));
-        })
-        .map((u) => u.account);
-      setInvitedAccounts((prev) => Array.from(new Set([...prev, ...teamAccs])));
-      return;
-    }
-    setInvitedAccounts((prev) =>
-      prev.some((a) => a.toLowerCase() === val.toLowerCase()) ? prev : [...prev, val]
-    );
+  const handleAddAccounts = (accountsToAdd: string[]) => {
+    setInvitedAccounts((prev) => Array.from(new Set([...prev, ...accountsToAdd])));
+    setMemberSearch('');
   };
 
   const handleRemoveInvited = (account: string) => {
@@ -292,6 +401,28 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     }
   };
 
+  const handleShiftDate = (deltaDays: number) => {
+    const next = new Date(
+      selectedDateObj.getFullYear(),
+      selectedDateObj.getMonth(),
+      selectedDateObj.getDate() + deltaDays
+    );
+    setDate(formatDateStr(next));
+  };
+
+  const cycleRecurrence = () => {
+    setRecurrence((prev) =>
+      prev === 'one-time' ? 'weekly' : prev === 'weekly' ? 'monthly' : 'one-time'
+    );
+  };
+
+  const recurrenceText =
+    recurrence === 'weekly'
+      ? 'Hàng tuần'
+      : recurrence === 'monthly'
+      ? 'Hàng tháng'
+      : 'Một lần';
+
   const handleQuickCreateRoom = async () => {
     const clean = quickRoomTitle.trim();
     if (!clean || isCreatingQuickRoom) return;
@@ -299,11 +430,13 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     try {
       const created = await onCreateRoom({
         title: clean,
-        kind: quickRoomKind,
+        kind: 'urgent',
+        description: quickRoomDesc.trim() || undefined,
       });
       if (created) {
         setRoomId(created.id);
         setQuickRoomTitle('');
+        setQuickRoomDesc('');
         setIsQuickCreateRoomOpen(false);
       }
     } finally {
@@ -359,329 +492,678 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     }
   };
 
+  // Timeline geometry helpers
+  const timelineHours = Array.from(
+    { length: TIMELINE_END_HOUR - TIMELINE_START_HOUR + 1 },
+    (_, i) => TIMELINE_START_HOUR + i
+  );
+  const totalTimelineHeight = (TIMELINE_END_HOUR - TIMELINE_START_HOUR + 1) * HOUR_HEIGHT_PX;
+
+  const getBlockTopAndHeight = (sTime: string, eTime: string) => {
+    const startMin = timeToMinutes(sTime);
+    const endMin = Math.max(startMin + 15, timeToMinutes(eTime));
+    const minOrigin = TIMELINE_START_HOUR * 60;
+    const topPx = Math.max(0, ((startMin - minOrigin) / 60) * HOUR_HEIGHT_PX);
+    const heightPx = Math.max(24, ((endMin - startMin) / 60) * HOUR_HEIGHT_PX);
+    return { topPx, heightPx };
+  };
+
+  const nowDate = new Date();
+  const isViewingToday = formatDateStr(nowDate) === date;
+  const nowMinutes = nowDate.getHours() * 60 + nowDate.getMinutes();
+  const nowLineTopPx =
+    nowMinutes >= TIMELINE_START_HOUR * 60 && nowMinutes <= (TIMELINE_END_HOUR + 1) * 60
+      ? ((nowMinutes - TIMELINE_START_HOUR * 60) / 60) * HOUR_HEIGHT_PX
+      : null;
+
+  const newSlotRect = getBlockTopAndHeight(startTime, endTime);
+  const selectedRoomObj = rooms.find((r) => r.id === roomId);
+  const formattedDisplayDate = `${String(selectedDateObj.getDate()).padStart(2, '0')}/${String(
+    selectedDateObj.getMonth() + 1
+  ).padStart(2, '0')}/${selectedDateObj.getFullYear()}`;
+
   return (
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title={editingSchedule ? 'Chỉnh sửa lịch họp' : 'Book meeting'}
-      icon={<CalendarPlus className="w-4 h-4 text-[#1890FF]" />}
-      size="xl"
-      headerExtra={
-        <button
-          type="button"
-          onClick={resetForm}
-          className="h-7 px-2 rounded-[6px] text-[11.5px] font-medium text-[#838899] hover:text-[#1890FF] hover:bg-[rgba(24,144,255,0.08)] inline-flex items-center gap-1 transition cursor-pointer"
-          title="Khôi phục form về mặc định"
-        >
-          <RotateCcw className="w-3 h-3" />
-          <span>Đặt lại</span>
-        </button>
+      title={
+        readOnly
+          ? 'Chi tiết lịch họp'
+          : editingSchedule
+          ? 'Chỉnh sửa lịch họp'
+          : 'Book meeting'
       }
-      footer={
-        <button
-          type="submit"
-          form="saho-book-meeting-form"
-          disabled={isSubmitting || !topic.trim() || !roomId}
-          className="w-full h-10 rounded-[10px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 disabled:cursor-not-allowed text-white text-[13.5px] font-semibold inline-flex items-center justify-center gap-2 shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition cursor-pointer active:scale-[0.99]"
-        >
-          {isSubmitting ? (
-            <>
-              <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Đang lưu lịch...</span>
-            </>
-          ) : (
-            <span>{editingSchedule ? 'Lưu thay đổi' : 'Book meeting'}</span>
-          )}
-        </button>
+      size="4xl"
+      noBodyPadding
+      headerExtra={
+        !readOnly ? (
+          <button
+            type="button"
+            onClick={resetForm}
+            className="h-7 px-2 rounded-[6px] text-[11.5px] font-medium text-[#838899] hover:text-[#1890FF] hover:bg-[rgba(24,144,255,0.08)] inline-flex items-center gap-1 transition cursor-pointer"
+            title="Đặt lại form"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>Đặt lại</span>
+          </button>
+        ) : undefined
       }
     >
-      <form id="saho-book-meeting-form" onSubmit={handleSubmit} className="space-y-4">
-        {formError && (
-          <div className="p-2.5 rounded-[8px] bg-[rgba(255,77,79,0.08)] border border-[#FF4D4F]/30 text-[12px] text-[#FF4D4F] font-medium">
-            {formError}
-          </div>
-        )}
-
-        {/* 1. Topic */}
-        <div className="space-y-1.5">
-          <label className="block text-[12px] font-semibold text-[#1D202A] dark:text-slate-200">
-            Chủ đề <span className="text-[#FF4D4F]">*</span>
-          </label>
-          <input
-            type="text"
-            value={topic}
-            onChange={(e) => {
-              setTopic(e.target.value);
-              if (formError) setFormError(null);
-            }}
-            placeholder="VD: Review thiết kế UI, Đồng bộ kế hoạch tuần..."
-            autoFocus
-            className="w-full h-10 px-3 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800/80 text-[13px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#A2A6B4] focus:bg-white dark:focus:bg-slate-900 focus:border-[#1890FF] focus:ring-2 focus:ring-[#1890FF]/15 outline-none transition"
-          />
-        </div>
-
-        {/* 2. Date | Start | End + Recurrence radio row */}
-        <div className="space-y-3">
-          <div className="grid grid-cols-12 gap-3">
-            <div className="col-span-12 sm:col-span-6 space-y-1.5">
-              <label className="block text-[12px] font-semibold text-[#1D202A] dark:text-slate-200">
-                Ngày họp
-              </label>
-              <DatePicker
-                value={date}
-                onChange={setDate}
-                clearable={false}
-                placeholder="Chọn ngày..."
-                size="md"
-                buttonClassName="h-10 rounded-[8px] border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800/80"
-              />
-            </div>
-
-            <div className="col-span-6 sm:col-span-3 space-y-1.5">
-              <label className="block text-[12px] font-semibold text-[#1D202A] dark:text-slate-200">
-                Bắt đầu
-              </label>
-              <TimePicker
-                value={startTime}
-                onChange={handleStartTimeChange}
-                quickPresets={['09:00', '14:00', '20:00']}
-              />
-            </div>
-
-            <div className="col-span-6 sm:col-span-3 space-y-1.5">
-              <label className="block text-[12px] font-semibold text-[#1D202A] dark:text-slate-200">
-                Kết thúc
-              </label>
-              <TimePicker
-                value={endTime}
-                onChange={setEndTime}
-                referenceStartTime={startTime}
-                align="right"
-              />
-            </div>
-          </div>
-
-          {/* Recurrence Radios (Figma SahoRadio) */}
-          <div className="flex items-center flex-wrap gap-x-5 gap-y-2 pt-0.5">
-            <SahoRadio
-              checked={recurrence === 'one-time'}
-              onChange={() => setRecurrence('one-time')}
-              label="Một lần"
-            />
-            <SahoRadio
-              checked={recurrence === 'weekly'}
-              onChange={() => setRecurrence('weekly')}
-              label="Hàng tuần"
-            />
-            <SahoRadio
-              checked={recurrence === 'monthly'}
-              onChange={() => setRecurrence('monthly')}
-              label="Hàng tháng"
-            />
-          </div>
-        </div>
-
-        {/* 3. Where (Searchable Room Dropdown + Quick Create Room button) */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <label className="block text-[12px] font-semibold text-[#1D202A] dark:text-slate-200">
-              Phòng họp <span className="text-[#FF4D4F]">*</span>
-            </label>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <div className="flex-1 min-w-0">
-              <Dropdown
-                value={roomId}
-                onChange={(val) => {
-                  setRoomId(val);
-                  if (formError) setFormError(null);
-                }}
-                options={roomOptions}
-                searchable
-                placeholder="Tìm & chọn phòng họp có sẵn..."
-                icon={<MapPin className="w-3.5 h-3.5 text-[#1890FF]" />}
-                buttonClassName="h-10 rounded-[8px] border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800/80"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() => setIsQuickCreateRoomOpen((prev) => !prev)}
-              className={`h-10 px-3 rounded-[8px] border text-[12px] font-semibold inline-flex items-center gap-1 shrink-0 transition cursor-pointer ${
-                isQuickCreateRoomOpen
-                  ? 'bg-[#1890FF] border-[#1890FF] text-white'
-                  : 'bg-[rgba(24,144,255,0.08)] hover:bg-[rgba(24,144,255,0.16)] border-[#1890FF]/30 text-[#1890FF]'
-              }`}
-              title="Tạo phòng họp mới ngay tại đây"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Tạo phòng</span>
-            </button>
-          </div>
-
-          {/* Inline Quick Room Creation Card */}
-          {isQuickCreateRoomOpen && (
-            <div className="p-3 rounded-[10px] bg-[rgba(24,144,255,0.05)] dark:bg-sky-950/25 border border-[#1890FF]/25 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[11.5px] font-bold text-[#1890FF]">
-                  Tạo nhanh phòng họp mới
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setIsQuickCreateRoomOpen(false)}
-                  className="text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+      <div className="flex flex-col lg:flex-row bg-white dark:bg-[#202124] min-h-[460px]">
+        {/* LEFT COLUMN: Compact Icon-Rail Form (or clean Read-Only Detail View) */}
+        <form
+          id="saho-book-meeting-form"
+          onSubmit={readOnly ? (e) => e.preventDefault() : handleSubmit}
+          className="flex-1 min-w-0 p-5 sm:p-6 flex flex-col justify-between gap-4"
+        >
+          <div className="space-y-3.5">
+            {!readOnly && formError && (
+              <div className="p-2.5 rounded-[8px] bg-[rgba(255,77,79,0.08)] border border-[#FF4D4F]/30 text-[12px] text-[#FF4D4F] font-medium">
+                {formError}
               </div>
-              <div className="grid grid-cols-12 gap-2">
+            )}
+
+            {/* Row 1: Topic */}
+            <div className="flex items-center gap-3">
+              <div className="w-6 flex items-center justify-center text-[#838899] shrink-0">
+                <MessageSquare className="w-4 h-4" />
+              </div>
+              {readOnly ? (
+                <div className="flex-1 min-h-[40px] px-3.5 py-2 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] text-[14px] font-semibold text-[#1D202A] dark:text-slate-100 flex items-center">
+                  {topic}
+                </div>
+              ) : (
                 <input
                   type="text"
-                  value={quickRoomTitle}
-                  onChange={(e) => setQuickRoomTitle(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleQuickCreateRoom();
-                    }
+                  value={topic}
+                  onChange={(e) => {
+                    setTopic(e.target.value);
+                    if (formError) setFormError(null);
                   }}
-                  placeholder="Nhập tên phòng mới..."
-                  className="col-span-7 h-9 px-2.5 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-900 text-[12.5px] text-[#1D202A] dark:text-slate-100 focus:border-[#1890FF] outline-none"
+                  placeholder="Nhập chủ đề cuộc họp... *"
+                  autoFocus
+                  className="flex-1 h-10 px-3.5 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#1B1B1C] text-[13.5px] font-medium text-[#1D202A] dark:text-slate-100 placeholder:text-[#A2A6B4] focus:border-[#1890FF] focus:ring-2 focus:ring-[#1890FF]/15 outline-none transition"
                 />
-                <div className="col-span-5">
-                  <Dropdown
-                    value={quickRoomKind}
-                    onChange={(val) => setQuickRoomKind(val as MeetingRoomKind)}
-                    size="sm"
-                    options={[
-                      { value: 'urgent', label: 'Khẩn cấp' },
-                      { value: 'transfer', label: 'Transfer' },
-                      { value: 'team', label: 'Theo Team' },
-                    ]}
-                    buttonClassName="h-9 rounded-[8px] bg-white dark:bg-slate-900"
-                  />
-                </div>
-              </div>
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsQuickCreateRoomOpen(false)}
-                  className="h-8 px-2.5 rounded-[7px] text-[12px] font-medium text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200 cursor-pointer"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="button"
-                  onClick={handleQuickCreateRoom}
-                  disabled={!quickRoomTitle.trim() || isCreatingQuickRoom}
-                  className="h-8 px-3 rounded-[7px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 text-white text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer transition"
-                >
-                  {isCreatingQuickRoom ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Check className="w-3.5 h-3.5" />
-                  )}
-                  <span>Tạo &amp; chọn phòng</span>
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* 4. Description */}
-        <div className="space-y-1.5">
-          <label className="block text-[12px] font-semibold text-[#1D202A] dark:text-slate-200">
-            Mô tả
-          </label>
-          <textarea
-            rows={3}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder="Thêm nội dung trao đổi, agenda hoặc link tài liệu..."
-            className="w-full px-3 py-2.5 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800/80 text-[13px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#A2A6B4] focus:bg-white dark:focus:bg-slate-900 focus:border-[#1890FF] focus:ring-2 focus:ring-[#1890FF]/15 outline-none resize-none transition"
-          />
-        </div>
-
-        {/* 5. Invite Members */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <label className="block text-[12px] font-semibold text-[#1D202A] dark:text-slate-200">
-              Mời thành viên{' '}
-              {invitedAccounts.length > 0 && (
-                <span className="text-[#838899] font-normal">({invitedAccounts.length})</span>
               )}
-            </label>
-            {invitedAccounts.length > 1 && (
-              <button
-                type="button"
-                onClick={() => setInvitedAccounts([])}
-                className="text-[11px] font-medium text-[#838899] hover:text-[#FF4D4F] transition cursor-pointer"
-              >
-                Xóa tất cả
-              </button>
-            )}
-          </div>
+            </div>
 
-          <Dropdown
-            value=""
-            onChange={handleAddInviteSelection}
-            options={memberInviteOptions}
-            searchable
-            placeholder="Tìm thành viên hoặc thêm cả team..."
-            icon={<Users className="w-3.5 h-3.5 text-[#838899]" />}
-            buttonClassName="h-10 rounded-[8px] border-[#E8E9EF] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-800/80"
-          />
-
-          {invitedAccounts.length > 0 && (
-            <div className="space-y-1.5 max-h-[172px] overflow-y-auto pr-0.5 pt-0.5 custom-scrollbar">
-              {invitedAccounts.map((acc) => {
-                const userObj = usersByAccount.get(acc.toLowerCase());
-                const displayName = userObj?.name || acc;
-                const roleLabel =
-                  userObj?.specializations && userObj.specializations.length > 0
-                    ? userObj.specializations.join(', ')
-                    : userObj?.role || '';
-
-                return (
+            {/* Row 2: Invite Members */}
+            <div className="flex items-start gap-3">
+              <div className="w-6 h-10 flex items-center justify-center text-[#838899] shrink-0">
+                <Users className="w-4 h-4" />
+              </div>
+              {readOnly ? (
+                <div className="flex-1 min-w-0 min-h-[40px] px-2.5 py-1.5 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] flex items-center flex-wrap gap-1.5">
+                  {invitedAccounts.length > 0 ? (
+                    invitedAccounts.map((acc) => {
+                      const uObj = usersByAccount.get(acc.toLowerCase());
+                      const label = uObj?.name || acc;
+                      return (
+                        <span
+                          key={acc}
+                          title={`@${acc}`}
+                          className="inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full bg-[rgba(10,177,133,0.08)] dark:bg-emerald-950/40 border border-[#0AB185]/45 text-[12px] font-medium text-[#1D202A] dark:text-slate-100 max-w-[220px]"
+                        >
+                          <UserAvatar user={uObj} account={acc} size="xs" shape="circle" />
+                          <span className="truncate">{label}</span>
+                        </span>
+                      );
+                    })
+                  ) : (
+                    <span className="text-[12.5px] text-[#838899] italic px-1">
+                      Mở cho cả team
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <div ref={memberBoxRef} className="relative flex-1 min-w-0">
                   <div
-                    key={acc}
-                    className="group flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-[10px] hover:bg-[#F8FAFB] dark:hover:bg-slate-800/70 transition"
+                    onClick={() => {
+                      setIsMemberPickerOpen(true);
+                      requestAnimationFrame(() => memberInputRef.current?.focus());
+                    }}
+                    className={`min-h-[40px] px-2.5 py-1.5 rounded-[8px] border bg-white dark:bg-[#1B1B1C] flex items-center flex-wrap gap-1.5 cursor-text transition ${
+                      isMemberPickerOpen
+                        ? 'border-[#1890FF] ring-2 ring-[#1890FF]/15'
+                        : 'border-[#E8E9EF] dark:border-[#323438] hover:border-[#40A9FF]'
+                    }`}
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <UserAvatar
-                        user={userObj}
-                        account={acc}
-                        size="sm"
-                        shape="circle"
-                      />
-                      <div className="min-w-0 leading-tight">
-                        <div className="text-[13px] font-semibold text-[#1D202A] dark:text-slate-100 truncate">
-                          {displayName}
-                        </div>
-                        <div className="text-[11.5px] text-[#1890FF] dark:text-sky-400 truncate flex items-center gap-1.5">
-                          <span className="font-mono">@{acc}</span>
-                          {roleLabel && (
-                            <span className="text-[#838899] font-sans">· {roleLabel}</span>
-                          )}
-                        </div>
+                    {invitedAccounts.map((acc) => {
+                      const uObj = usersByAccount.get(acc.toLowerCase());
+                      const label = uObj?.name || acc;
+                      return (
+                        <span
+                          key={acc}
+                          className="inline-flex items-center gap-1.5 pl-1 pr-2 py-0.5 rounded-full bg-[rgba(10,177,133,0.08)] dark:bg-emerald-950/40 border border-[#0AB185]/45 text-[12px] font-medium text-[#1D202A] dark:text-slate-100 max-w-[200px]"
+                        >
+                          <UserAvatar user={uObj} account={acc} size="xs" shape="circle" />
+                          <span className="truncate">{label}</span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRemoveInvited(acc);
+                            }}
+                            className="text-[#838899] hover:text-[#FF4D4F] transition cursor-pointer shrink-0"
+                            title={`Bỏ mời ${label}`}
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      );
+                    })}
+
+                    <input
+                      ref={memberInputRef}
+                      type="text"
+                      value={memberSearch}
+                      onFocus={() => setIsMemberPickerOpen(true)}
+                      onChange={(e) => {
+                        setMemberSearch(e.target.value);
+                        if (!isMemberPickerOpen) setIsMemberPickerOpen(true);
+                      }}
+                      placeholder={
+                        invitedAccounts.length === 0
+                          ? 'Mời thành viên hoặc tìm tên team...'
+                          : 'Thêm người...'
+                      }
+                      className="flex-1 min-w-[110px] h-6 bg-transparent text-[12.5px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#A2A6B4] outline-none"
+                    />
+                  </div>
+
+                  {/* Member / Team Suggestion Popover */}
+                  {isMemberPickerOpen && (
+                    <div className="absolute left-0 right-0 top-full mt-1.5 z-50 bg-white dark:bg-[#202124] border border-[#E8E9EF] dark:border-[#323438] rounded-[10px] shadow-[0_12px_28px_rgba(29,32,42,0.14)] overflow-hidden">
+                      <div className="max-h-[220px] overflow-y-auto p-1.5 space-y-0.5 custom-scrollbar">
+                        {filteredMemberSuggestions.teams.length > 0 && (
+                          <div className="pb-1 mb-1 border-b border-[#F3F4F7] dark:border-[#2e3033]">
+                            {filteredMemberSuggestions.teams.map((tm) => (
+                              <button
+                                key={tm.code}
+                                type="button"
+                                onClick={() => handleAddAccounts(tm.accounts)}
+                                className="w-full px-2.5 py-1.5 rounded-[7px] hover:bg-[rgba(24,144,255,0.08)] flex items-center justify-between gap-2 text-left transition cursor-pointer"
+                              >
+                                <span className="inline-flex items-center gap-2 text-[12px] font-semibold text-[#1890FF]">
+                                  <Users className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{tm.label}</span>
+                                </span>
+                                <span className="text-[10.5px] font-semibold text-[#0AB185] bg-[rgba(10,177,133,0.12)] px-1.5 py-0.5 rounded">
+                                  +{tm.count}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {filteredMemberSuggestions.individuals.length > 0 ? (
+                          filteredMemberSuggestions.individuals.slice(0, 18).map((u) => {
+                            const roleLabel =
+                              u.specializations && u.specializations.length > 0
+                                ? u.specializations.join(', ')
+                                : u.role || '';
+                            return (
+                              <button
+                                key={u.account}
+                                type="button"
+                                onClick={() => handleAddAccounts([u.account])}
+                                className="w-full px-2.5 py-1.5 rounded-[7px] hover:bg-[#F8FAFB] dark:hover:bg-[#292a2d] flex items-center justify-between gap-2 text-left transition cursor-pointer"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <UserAvatar user={u} account={u.account} size="xs" shape="circle" />
+                                  <div className="min-w-0">
+                                    <div className="text-[12.5px] font-semibold text-[#1D202A] dark:text-slate-100 truncate leading-tight">
+                                      {u.name || u.account}
+                                    </div>
+                                    <div className="text-[11px] text-[#838899] truncate leading-tight">
+                                      @{u.account}
+                                      {roleLabel ? ` · ${roleLabel}` : ''}
+                                    </div>
+                                  </div>
+                                </div>
+                                <Plus className="w-3.5 h-3.5 text-[#838899] shrink-0" />
+                              </button>
+                            );
+                          })
+                        ) : filteredMemberSuggestions.teams.length === 0 ? (
+                          <div className="py-4 text-center text-[12px] text-[#838899] flex flex-col items-center gap-1">
+                            <Search className="w-4 h-4 opacity-50" />
+                            <span>Không tìm thấy thành viên phù hợp</span>
+                          </div>
+                        ) : null}
                       </div>
                     </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Row 3: Date | Start | End (+ Suggested Times & Recurrence in edit/create mode) */}
+            <div className="flex items-start gap-3">
+              <div className="w-6 h-10 flex items-center justify-center text-[#838899] shrink-0">
+                <Clock className="w-4 h-4" />
+              </div>
+              {readOnly ? (
+                <div className="flex-1 min-w-0 space-y-2">
+                  <div className="grid grid-cols-12 gap-2">
+                    <div className="col-span-12 sm:col-span-6 h-10 px-3 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] flex items-center text-[13px] font-medium text-[#1D202A] dark:text-slate-100 tabular-nums">
+                      {VI_SHORT_WEEKDAYS[selectedDateObj.getDay()]}, {formattedDisplayDate}
+                    </div>
+                    <div className="col-span-6 sm:col-span-3 h-10 px-3 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] flex items-center justify-center font-mono text-[13px] font-semibold text-[#1D202A] dark:text-slate-100 tabular-nums">
+                      {startTime}
+                    </div>
+                    <div className="col-span-6 sm:col-span-3 h-10 px-3 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] flex items-center justify-center font-mono text-[13px] font-semibold text-[#1D202A] dark:text-slate-100 tabular-nums">
+                      {endTime}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="h-6 px-2.5 rounded-full bg-[rgba(10,177,133,0.12)] border border-[#0AB185]/40 text-[#088E6A] dark:text-emerald-300 text-[11px] font-semibold inline-flex items-center gap-1">
+                      <Repeat className="w-3 h-3" />
+                      <span>{recurrenceText}</span>
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex-1 min-w-0 space-y-2">
+                  <div className="grid grid-cols-12 gap-2">
+                    <div className="col-span-12 sm:col-span-6">
+                      <DatePicker
+                        value={date}
+                        onChange={setDate}
+                        clearable={false}
+                        placeholder="Chọn ngày..."
+                        size="md"
+                        buttonClassName="h-10 rounded-[8px] border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#1B1B1C]"
+                      />
+                    </div>
+                    <div className="col-span-6 sm:col-span-3">
+                      <TimePicker
+                        value={startTime}
+                        onChange={handleStartTimeChange}
+                        quickPresets={['09:00', '14:00', '20:00']}
+                        buttonClassName="bg-white dark:bg-[#1B1B1C] border-[#E8E9EF] dark:border-[#323438]"
+                      />
+                    </div>
+                    <div className="col-span-6 sm:col-span-3">
+                      <TimePicker
+                        value={endTime}
+                        onChange={setEndTime}
+                        referenceStartTime={startTime}
+                        align="right"
+                        buttonClassName="bg-white dark:bg-[#1B1B1C] border-[#E8E9EF] dark:border-[#323438]"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Suggested Times + Recurrence pill */}
+                  <div className="flex items-center flex-wrap gap-1.5 pt-0.5">
+                    <span className="text-[11.5px] font-medium text-[#838899] mr-1">
+                      Giờ gợi ý
+                    </span>
+                    {suggestedSlots.map((slot) => {
+                      const isSelectedSlot = startTime === slot.start && endTime === slot.end;
+                      return (
+                        <button
+                          key={`${slot.start}-${slot.end}`}
+                          type="button"
+                          onClick={() => {
+                            setStartTime(slot.start);
+                            setEndTime(slot.end);
+                          }}
+                          className={`h-7 px-2.5 rounded-full font-mono text-[11.5px] font-semibold border transition cursor-pointer ${
+                            isSelectedSlot
+                              ? 'bg-[rgba(24,144,255,0.12)] border-[#1890FF] text-[#1890FF]'
+                              : 'bg-white dark:bg-[#1B1B1C] border-[#E8E9EF] dark:border-[#323438] text-[#1D202A] dark:text-slate-200 hover:border-[#40A9FF] hover:text-[#1890FF]'
+                          }`}
+                        >
+                          {slot.start} – {slot.end}
+                        </button>
+                      );
+                    })}
 
                     <button
                       type="button"
-                      onClick={() => handleRemoveInvited(acc)}
-                      title={`Bỏ mời ${displayName}`}
-                      className="w-6 h-6 rounded-[6px] text-[#838899] hover:text-[#FF4D4F] hover:bg-[rgba(255,77,79,0.10)] flex items-center justify-center shrink-0 transition cursor-pointer"
+                      onClick={cycleRecurrence}
+                      title="Bấm để đổi chu kỳ lặp: Một lần / Hàng tuần / Hàng tháng"
+                      className={`h-7 px-2.5 rounded-full text-[11.5px] font-semibold border inline-flex items-center gap-1 transition cursor-pointer ${
+                        recurrence !== 'one-time'
+                          ? 'bg-[rgba(10,177,133,0.12)] border-[#0AB185]/60 text-[#088E6A] dark:text-emerald-300'
+                          : 'bg-white dark:bg-[#1B1B1C] border-[#E8E9EF] dark:border-[#323438] text-[#838899] hover:border-[#1890FF] hover:text-[#1890FF]'
+                      }`}
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <Repeat className="w-3 h-3" />
+                      <span>{recurrenceText}</span>
                     </button>
                   </div>
-                );
-              })}
+                </div>
+              )}
+            </div>
+
+            {/* Row 4: Meeting Room */}
+            <div className="flex items-start gap-3">
+              <div className="w-6 h-10 flex items-center justify-center text-[#838899] shrink-0">
+                <Video className="w-4 h-4" />
+              </div>
+              {readOnly ? (
+                <div className="flex-1 min-w-0 min-h-[40px] px-3.5 py-2 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] flex items-center justify-between gap-2">
+                  <span className="text-[13px] font-semibold text-[#1890FF] truncate">
+                    {selectedRoomObj?.title || editingSchedule?.roomTitle || roomId}
+                  </span>
+                  {selectedRoomObj?.description && (
+                    <span className="text-[11px] text-[#838899] truncate max-w-[180px] hidden sm:inline">
+                      {selectedRoomObj.description}
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <div className="flex-1 min-w-0 space-y-2">
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 min-w-0">
+                      <Dropdown
+                        value={roomId}
+                        onChange={(val) => {
+                          setRoomId(val);
+                          if (formError) setFormError(null);
+                        }}
+                        options={roomOptions}
+                        searchable
+                        placeholder="Tìm & chọn phòng họp có sẵn..."
+                        buttonClassName="h-10 rounded-[8px] border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#1B1B1C]"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIsQuickCreateRoomOpen((prev) => !prev)}
+                      className={`h-10 px-3 rounded-[8px] border text-[12px] font-semibold inline-flex items-center gap-1 shrink-0 transition cursor-pointer ${
+                        isQuickCreateRoomOpen
+                          ? 'bg-[#1890FF] border-[#1890FF] text-white'
+                          : 'bg-[rgba(24,144,255,0.08)] hover:bg-[rgba(24,144,255,0.16)] border-[#1890FF]/30 text-[#1890FF]'
+                      }`}
+                      title="Tạo phòng họp mới ngay tại đây"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Tạo phòng</span>
+                    </button>
+                  </div>
+
+                  {isQuickCreateRoomOpen && (
+                    <div className="p-3 rounded-[10px] bg-[rgba(24,144,255,0.05)] dark:bg-sky-950/25 border border-[#1890FF]/25 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11.5px] font-bold text-[#1890FF]">
+                          Tạo nhanh phòng họp mới
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setIsQuickCreateRoomOpen(false)}
+                          className="text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        value={quickRoomTitle}
+                        onChange={(e) => setQuickRoomTitle(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleQuickCreateRoom();
+                          }
+                        }}
+                        placeholder="Tên phòng họp *"
+                        className="w-full h-9 px-2.5 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#1B1B1C] text-[12.5px] text-[#1D202A] dark:text-slate-100 focus:border-[#1890FF] outline-none"
+                      />
+                      <textarea
+                        rows={2}
+                        value={quickRoomDesc}
+                        onChange={(e) => setQuickRoomDesc(e.target.value)}
+                        placeholder="Nội dung / Mục tiêu cuộc họp (tùy chọn)..."
+                        className="w-full px-2.5 py-1.5 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#1B1B1C] text-[12px] text-[#1D202A] dark:text-slate-100 focus:border-[#1890FF] outline-none resize-none"
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setIsQuickCreateRoomOpen(false)}
+                          className="h-8 px-2.5 rounded-[7px] text-[12px] font-medium text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          Hủy
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleQuickCreateRoom}
+                          disabled={!quickRoomTitle.trim() || isCreatingQuickRoom}
+                          className="h-8 px-3 rounded-[7px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 text-white text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer transition"
+                        >
+                          {isCreatingQuickRoom ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Check className="w-3.5 h-3.5" />
+                          )}
+                          <span>Tạo &amp; chọn phòng</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Row 5: Meeting Details */}
+            <div className="flex items-start gap-3">
+              <div className="w-6 h-10 flex items-center justify-center text-[#838899] shrink-0">
+                <FileText className="w-4 h-4" />
+              </div>
+              {readOnly ? (
+                <div className="flex-1 min-w-0 min-h-[112px] max-h-[200px] overflow-y-auto px-3.5 py-2.5 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] text-[13px] text-[#1D202A] dark:text-slate-200 leading-relaxed whitespace-pre-line custom-scrollbar">
+                  {description.trim() ? (
+                    description
+                  ) : (
+                    <span className="text-[#838899] italic">Không có mô tả chi tiết.</span>
+                  )}
+                </div>
+              ) : (
+                <div className="flex-1 min-w-0 space-y-1">
+                  <textarea
+                    rows={4}
+                    maxLength={MAX_DESC_LEN}
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    placeholder="Chi tiết cuộc họp, nội dung trao đổi (tùy chọn)..."
+                    className="w-full px-3.5 py-2.5 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#1B1B1C] text-[13px] text-[#1D202A] dark:text-slate-100 placeholder:text-[#A2A6B4] focus:border-[#1890FF] focus:ring-2 focus:ring-[#1890FF]/15 outline-none resize-none transition"
+                  />
+                  <div className="text-[11px] text-[#838899] tabular-nums">
+                    Còn {MAX_DESC_LEN - description.length} ký tự
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Bottom Row: Subtle Creator info in Read-Only mode, OR Cancel / Submit in Edit/Create mode */}
+          {readOnly ? (
+            editingSchedule?.createdByName && (
+              <div className="pl-9 pt-1 text-[11.5px] text-[#838899]">
+                Người đặt lịch:{' '}
+                <span className="font-semibold text-[#1D202A] dark:text-slate-200">
+                  {editingSchedule.createdByName}
+                </span>
+                {editingSchedule.createdByAccount && (
+                  <span className="font-mono ml-1">(@{editingSchedule.createdByAccount})</span>
+                )}
+              </div>
+            )
+          ) : (
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="h-9 px-4 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#292a2d] hover:bg-[#F8FAFB] dark:hover:bg-[#323438] text-[#1D202A] dark:text-slate-200 text-[13px] font-semibold transition cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={isSubmitting || !topic.trim() || !roomId}
+                className="h-9 px-5 rounded-[8px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 disabled:cursor-not-allowed text-white text-[13px] font-semibold inline-flex items-center gap-1.5 shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition cursor-pointer active:scale-[0.98]"
+              >
+                {isSubmitting ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Đang lưu...</span>
+                  </>
+                ) : (
+                  <span>{editingSchedule ? 'Lưu thay đổi' : 'Đặt lịch'}</span>
+                )}
+              </button>
             </div>
           )}
+        </form>
+
+        {/* RIGHT COLUMN: Live Day Timeline (interactive in create/edit, read-only in view mode) */}
+        <div className="w-full lg:w-[276px] xl:w-[292px] shrink-0 border-t lg:border-t-0 lg:border-l border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] flex flex-col">
+          {/* Timeline Day Header */}
+          <div className="px-4 py-3 border-b border-[#E8E9EF] dark:border-[#323438] flex items-center justify-between gap-2">
+            <div>
+              <div className="text-[11px] font-medium text-[#838899] leading-tight">
+                {VI_SHORT_WEEKDAYS[selectedDateObj.getDay()]} · Tháng{' '}
+                {selectedDateObj.getMonth() + 1}
+              </div>
+              <div className="text-[20px] font-bold text-[#1890FF] leading-tight tabular-nums">
+                {selectedDateObj.getDate()}
+              </div>
+            </div>
+
+            {!readOnly && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleShiftDate(-1)}
+                  title="Ngày trước"
+                  className="w-7 h-7 rounded-[6px] hover:bg-[#E8E9EF]/70 dark:hover:bg-[#323438] text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-100 flex items-center justify-center transition cursor-pointer"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleShiftDate(1)}
+                  title="Ngày sau"
+                  className="w-7 h-7 rounded-[6px] hover:bg-[#E8E9EF]/70 dark:hover:bg-[#323438] text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-100 flex items-center justify-center transition cursor-pointer"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Hourly Schedule Grid */}
+          <div
+            ref={timelineScrollRef}
+            className="flex-1 max-h-[300px] lg:max-h-[420px] overflow-y-auto px-2 py-2 custom-scrollbar"
+          >
+            <div className="relative flex" style={{ height: totalTimelineHeight }}>
+              {/* Hour Labels Column */}
+              <div className="w-10 shrink-0 relative select-none">
+                {timelineHours.map((h, idx) => (
+                  <div
+                    key={h}
+                    style={{ top: idx * HOUR_HEIGHT_PX - 6 }}
+                    className="absolute right-2 text-[10.5px] font-mono text-[#838899] tabular-nums"
+                  >
+                    {String(h).padStart(2, '0')}
+                  </div>
+                ))}
+              </div>
+
+              {/* Interactive Slots & Events Track */}
+              <div className="flex-1 relative">
+                {/* Hour Grid Rows */}
+                {timelineHours.map((h, idx) =>
+                  readOnly ? (
+                    <div
+                      key={h}
+                      style={{ top: idx * HOUR_HEIGHT_PX, height: HOUR_HEIGHT_PX }}
+                      className="absolute inset-x-0 border-t border-[#E8E9EF]/80 dark:border-[#2e3033]"
+                    />
+                  ) : (
+                    <button
+                      key={h}
+                      type="button"
+                      onClick={() => {
+                        const clickedStart = `${String(h).padStart(2, '0')}:00`;
+                        setStartTime(clickedStart);
+                        setEndTime(addOneHour(clickedStart));
+                      }}
+                      title={`Bấm để đặt lịch lúc ${String(h).padStart(2, '0')}:00`}
+                      style={{ top: idx * HOUR_HEIGHT_PX, height: HOUR_HEIGHT_PX }}
+                      className="absolute inset-x-0 border-t border-[#E8E9EF]/80 dark:border-[#2e3033] hover:bg-[rgba(24,144,255,0.04)] transition cursor-pointer"
+                    />
+                  )
+                )}
+
+                {/* Current Time Red Line */}
+                {isViewingToday && nowLineTopPx !== null && (
+                  <div
+                    style={{ top: nowLineTopPx }}
+                    className="absolute inset-x-0 z-20 pointer-events-none flex items-center"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-[#FF4D4F] -ml-1 shrink-0" />
+                    <span className="flex-1 h-[1.5px] bg-[#FF4D4F]" />
+                  </div>
+                )}
+
+                {/* Other Booked Meetings on This Date */}
+                {dayExistingSchedules.map((sc) => {
+                  const { topPx, heightPx } = getBlockTopAndHeight(sc.startTime, sc.endTime);
+                  return (
+                    <div
+                      key={sc.id}
+                      style={{ top: topPx + 1, height: Math.max(22, heightPx - 2) }}
+                      title={`${sc.startTime}–${sc.endTime} · ${sc.topic} (${sc.roomTitle})`}
+                      className="absolute left-1 right-1 z-10 rounded-[6px] border-l-[3px] border-[#1890FF] bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/55 px-2 py-1 overflow-hidden pointer-events-none"
+                    >
+                      <div className="flex items-center gap-1 text-[10.5px] font-bold text-[#1D202A] dark:text-slate-100 leading-tight truncate">
+                        <span className="font-mono text-[#1890FF] shrink-0">{sc.startTime}</span>
+                        <span className="truncate">{sc.topic}</span>
+                      </div>
+                      {heightPx >= 38 && (
+                        <div className="text-[10px] text-[#838899] truncate mt-0.5">
+                          {sc.roomTitle}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* Highlight Block for Current Meeting */}
+                <div
+                  style={{
+                    top: newSlotRect.topPx + 1,
+                    height: Math.max(26, newSlotRect.heightPx - 2),
+                  }}
+                  className={`absolute left-1 right-1 z-30 rounded-[6px] border px-2 py-1 overflow-hidden pointer-events-none transition-all duration-150 ${
+                    !readOnly && hasRoomConflict
+                      ? 'bg-[rgba(255,77,79,0.14)] border-[#FF4D4F]/70 text-[#CF1322] dark:text-rose-300'
+                      : 'bg-[rgba(10,177,133,0.14)] border-[#0AB185]/70 text-[#088E6A] dark:text-emerald-300'
+                  }`}
+                >
+                  <div className="text-[11px] font-bold leading-tight truncate">
+                    {topic.trim() || 'Cuộc họp mới'}
+                  </div>
+                  {newSlotRect.heightPx >= 36 && (
+                    <div className="text-[10px] opacity-85 truncate mt-0.5">
+                      {!readOnly && hasRoomConflict
+                        ? 'Trùng giờ trong phòng này'
+                        : `${startTime}–${endTime}${
+                            selectedRoomObj ? ` · ${selectedRoomObj.title}` : ''
+                          }`}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
-      </form>
+      </div>
     </Modal>
   );
 };
