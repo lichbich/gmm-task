@@ -2591,13 +2591,13 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                         e.stopPropagation();
                         scheduleFsControlsHide();
                       }}
-                      className={`absolute bottom-5 left-1/2 -translate-x-1/2 z-50 max-w-[calc(100%-24px)] transition-all duration-200 ${
+                      className={`absolute bottom-3 sm:bottom-5 left-1/2 -translate-x-1/2 z-50 w-[max-content] max-w-[calc(100%-16px)] sm:max-w-[calc(100%-24px)] transition-all duration-200 ${
                         showFsControls
                           ? 'opacity-100 translate-y-0'
                           : 'opacity-0 translate-y-4 pointer-events-none'
                       }`}
                     >
-                      <div className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-2 rounded-full bg-white/95 dark:bg-[#202124]/95 border border-[#E8E9EF] dark:border-[#323438] backdrop-blur-md shadow-[0_12px_32px_rgba(29,32,42,0.18)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.48)]">
+                      <div className="flex flex-wrap sm:flex-nowrap items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-2 rounded-[20px] sm:rounded-full bg-white/95 dark:bg-[#202124]/95 border border-[#E8E9EF] dark:border-[#323438] backdrop-blur-md shadow-[0_12px_32px_rgba(29,32,42,0.18)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.48)]">
                         <SahoTooltip content={isSpeakerMuted ? 'Bật loa' : 'Tắt loa'} placement="top">
                           <button
                             type="button"

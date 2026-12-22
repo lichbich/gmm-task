@@ -1812,6 +1812,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 })
               )
               .catch(() => {});
+            if (latestSched.roomId) {
+              update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${latestSched.roomId}/whiteboardMeta`), {
+                isOpen: false,
+                updatedAt: endMs,
+              }).catch(() => {});
+            }
             if (matchedSum) {
               update(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${matchedSum.id}`), {
                 scheduleId: latestSched.id,
@@ -3864,6 +3870,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         await remove(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`));
       } catch {}
 
+      // Auto-close the collaborative whiteboard once the last participant leaves the room
+      if (remainingOtherPeersCount === 0) {
+        update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/whiteboardMeta`), {
+          isOpen: false,
+          updatedAt: leaveNow,
+        }).catch(() => {});
+      }
+
       if (activeSched) {
         const existingOcc = activeSched.schedule.completedOccurrences?.[activeSched.dateKey];
         const existingAttended = existingOcc?.attended || {};
@@ -4305,6 +4319,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       try {
         // Evict any previous / stale peer records for this same account (and expired ghosts) in Firebase
+        let hasOtherActiveParticipants = false;
         try {
           const participantsSnap = await get(
             ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}/participants`)
@@ -4324,6 +4339,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
                     ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}/participants/${existingPeerId}`)
                   ).catch(() => {})
                 );
+              } else {
+                hasOtherActiveParticipants = true;
               }
             });
             if (staleDeletions.length > 0) {
@@ -4331,6 +4348,30 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             }
           }
         } catch {}
+
+        // If nobody else is currently in this room, ensure a leftover whiteboard state never auto-opens
+        if (!hasOtherActiveParticipants && dbRoomsMap[roomId]?.whiteboardMeta?.isOpen) {
+          const resetNow = Date.now();
+          setDbRoomsMap((prev) => {
+            const existing = prev[roomId];
+            if (!existing?.whiteboardMeta?.isOpen) return prev;
+            return {
+              ...prev,
+              [roomId]: {
+                ...existing,
+                whiteboardMeta: {
+                  ...existing.whiteboardMeta,
+                  isOpen: false,
+                  updatedAt: resetNow,
+                },
+              },
+            };
+          });
+          update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}/whiteboardMeta`), {
+            isOpen: false,
+            updatedAt: resetNow,
+          }).catch(() => {});
+        }
 
         // Abort safely if unmounted or left room during async setup
         if (myPeerIdRef.current !== peerId) {

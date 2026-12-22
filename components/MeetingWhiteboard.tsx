@@ -42,6 +42,7 @@ import {
   Minimize2,
   Check,
   Users,
+  MoreHorizontal,
 } from 'lucide-react';
 
 interface MeetingWhiteboardProps {
@@ -608,26 +609,32 @@ function drawWhiteboardItem(
     const w = item.width ?? 210;
     const h = item.height ?? 140;
     const theme = STICKY_BG_MAP[item.color] || STICKY_BG_MAP['#FFA940'];
+    // Scale typography & padding proportionally with the sticky note size (default 210×140 -> 15px)
+    const scale = Math.min(w / 210, h / 140);
+    const fontSize = Math.round(Math.max(11, Math.min(96, 15 * scale)));
+    const pad = Math.round(Math.max(8, Math.min(48, 14 * scale)));
+    const lineHeight = Math.round(fontSize * 1.38);
+    const radius = Math.round(Math.max(8, Math.min(24, 12 * scale)));
 
     ctx.shadowColor = darkBoard ? 'rgba(0,0,0,0.38)' : 'rgba(29,32,42,0.12)';
     ctx.shadowBlur = 14;
     ctx.shadowOffsetY = 5;
-    drawRoundedRectPath(ctx, x, y, w, h, 12);
+    drawRoundedRectPath(ctx, x, y, w, h, radius);
     ctx.fillStyle = theme.bg;
     ctx.fill();
 
     ctx.shadowColor = 'transparent';
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = Math.max(1.5, Math.min(3, 1.5 * scale));
     ctx.strokeStyle = theme.border;
     ctx.stroke();
 
     ctx.fillStyle = theme.text;
-    ctx.font = '500 15px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    ctx.font = `500 ${fontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
     ctx.textBaseline = 'top';
-    const wrapped = wrapTextLines(ctx, item.text || '', w - 28);
-    const maxVisibleLines = Math.max(1, Math.floor((h - 24) / 21));
+    const wrapped = wrapTextLines(ctx, item.text || '', Math.max(20, w - pad * 2));
+    const maxVisibleLines = Math.max(1, Math.floor((h - pad * 2) / lineHeight));
     wrapped.slice(0, maxVisibleLines).forEach((line, idx) => {
-      ctx.fillText(line, x + 14, y + 14 + idx * 21);
+      ctx.fillText(line, x + pad, y + pad + idx * lineHeight);
     });
   }
 
@@ -802,6 +809,8 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
   const [confirmClear, setConfirmClear] = useState<boolean>(false);
   const [copiedPng, setCopiedPng] = useState<boolean>(false);
   const [isDraggingImageFile, setIsDraggingImageFile] = useState<boolean>(false);
+  const [showMobileToolsMenu, setShowMobileToolsMenu] = useState<boolean>(false);
+  const [showMobileStylePopover, setShowMobileStylePopover] = useState<boolean>(false);
 
   // Synced items & remote live cursors from Firebase RTDB
   const [itemsMap, setItemsMap] = useState<Record<string, MeetingWhiteboardItem>>({});
@@ -2107,8 +2116,8 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
         }}
       />
 
-      {/* TOP BAR: Single balanced horizontal row — Tools grouped logically on left/center, actions on right */}
-      <div className="px-2.5 py-1.5 bg-white/95 dark:bg-[#202124]/95 border-b border-[#E8E9EF] dark:border-[#323438] flex items-center justify-between gap-2 flex-nowrap shrink-0 z-20">
+      {/* TOP BAR (Desktop): Single balanced horizontal row — Tools grouped logically on left/center, actions on right */}
+      <div className="hidden md:flex px-2.5 py-1.5 bg-white/95 dark:bg-[#202124]/95 border-b border-[#E8E9EF] dark:border-[#323438] items-center justify-between gap-2 flex-nowrap shrink-0 z-20">
         {/* Left + Center: Scrollable Grouped Tool Ribbon (never breaks onto a second crooked line) */}
         <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar">
           {/* Compact Board Badge */}
@@ -2377,11 +2386,377 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
         </div>
       </div>
 
+      {/* TOP BAR (Mobile): Compact single row prioritizing Draw, Erase, Color/Size, Undo/Redo, Clear + collapsed More menu */}
+      <div className="relative flex md:hidden flex-col shrink-0 z-20 bg-white/95 dark:bg-[#202124]/95 border-b border-[#E8E9EF] dark:border-[#323438]">
+        <div className="px-2 py-1.5 flex items-center justify-between gap-1">
+          {/* Primary Draw / Erase / Style group */}
+          <div className="flex items-center gap-1">
+            <div className="flex items-center gap-0.5 p-0.5 rounded-[9px] bg-[#F3F4F7] dark:bg-[#292A2D] border border-[#E8E9EF] dark:border-[#3C4043]">
+              <button
+                type="button"
+                onClick={() => {
+                  setTool('pen');
+                  setSelectedItemId(null);
+                  setShowMobileToolsMenu(false);
+                }}
+                aria-label="Bút vẽ"
+                className={`w-8 h-8 rounded-[7px] flex items-center justify-center transition cursor-pointer ${
+                  tool === 'pen'
+                    ? 'bg-[#1890FF] text-white shadow-xs'
+                    : 'text-[#5B6070] dark:text-slate-300'
+                }`}
+              >
+                <Pencil className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTool('eraser');
+                  setSelectedItemId(null);
+                  setShowMobileToolsMenu(false);
+                  setShowMobileStylePopover(false);
+                }}
+                aria-label="Tẩy từng nét"
+                className={`w-8 h-8 rounded-[7px] flex items-center justify-center transition cursor-pointer ${
+                  tool === 'eraser'
+                    ? 'bg-[#1890FF] text-white shadow-xs'
+                    : 'text-[#5B6070] dark:text-slate-300'
+                }`}
+              >
+                <Eraser className="w-4 h-4" />
+              </button>
+              {/* Show active secondary tool badge if user selected something else from More menu */}
+              {tool !== 'pen' && tool !== 'eraser' && (() => {
+                const activeDef = TOOL_LIST.find((t) => t.id === tool);
+                if (!activeDef) return null;
+                const ActiveIcon = activeDef.icon;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMobileToolsMenu((v) => !v);
+                      setShowMobileStylePopover(false);
+                    }}
+                    aria-label={activeDef.label}
+                    className="w-8 h-8 rounded-[7px] flex items-center justify-center bg-[#1890FF] text-white shadow-xs cursor-pointer"
+                  >
+                    <ActiveIcon className="w-4 h-4" />
+                  </button>
+                );
+              })()}
+            </div>
+
+            {/* Color & Stroke Width toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                setShowMobileStylePopover((v) => !v);
+                setShowMobileToolsMenu(false);
+              }}
+              aria-label="Màu và độ dày nét"
+              className={`w-8 h-8 rounded-[8px] border flex items-center justify-center transition cursor-pointer ${
+                showMobileStylePopover
+                  ? 'border-[#1890FF] bg-[rgba(24,144,255,0.10)]'
+                  : 'border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D]'
+              }`}
+            >
+              <span
+                className="w-4 h-4 rounded-full ring-1 ring-black/15 dark:ring-white/25"
+                style={{
+                  backgroundColor: resolveDisplayColor(
+                    selectedItem ? selectedItem.color : color,
+                    darkBoard
+                  ),
+                }}
+              />
+            </button>
+          </div>
+
+          {/* Right: Undo / Redo / Clear / More / Close */}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={undoStack.length === 0}
+              aria-label="Hoàn tác"
+              className="w-8 h-8 rounded-[8px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 disabled:opacity-35 flex items-center justify-center cursor-pointer"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleRedo}
+              disabled={redoStack.length === 0}
+              aria-label="Làm lại"
+              className="w-8 h-8 rounded-[8px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 disabled:opacity-35 flex items-center justify-center cursor-pointer"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleClearBoard}
+              disabled={itemsList.length === 0}
+              aria-label="Xóa toàn bộ bảng vẽ"
+              className={`h-8 rounded-[8px] border text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition cursor-pointer disabled:opacity-35 ${
+                confirmClear
+                  ? 'px-2 bg-[#FF4D4F] border-[#FF4D4F] text-white'
+                  : 'w-8 border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              {confirmClear && <span>Xóa?</span>}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowMobileToolsMenu((v) => !v);
+                setShowMobileStylePopover(false);
+              }}
+              aria-label="Thêm công cụ"
+              className={`w-8 h-8 rounded-[8px] border flex items-center justify-center transition cursor-pointer ${
+                showMobileToolsMenu
+                  ? 'border-[#1890FF] bg-[rgba(24,144,255,0.10)] text-[#1890FF]'
+                  : 'border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300'
+              }`}
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onCloseForRoom}
+              aria-label="Đóng bảng vẽ"
+              className="w-8 h-8 rounded-[8px] border border-[#FF4D4F]/35 bg-[rgba(255,77,79,0.08)] text-[#FF4D4F] flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile inline Color & Stroke Width row */}
+        {showMobileStylePopover && (
+          <div className="px-2.5 py-2 border-t border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1C1D20] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {PALETTE.map((c) => {
+                const active = selectedItem ? selectedItem.color === c.hex : color === c.hex;
+                const swatchHex = resolveDisplayColor(c.hex, darkBoard);
+                return (
+                  <button
+                    key={c.hex}
+                    type="button"
+                    onClick={() => {
+                      setColor(c.hex);
+                      if (selectedItem && selectedItem.type !== 'image' && selectedItem.color !== c.hex) {
+                        updateItemInFirebase(selectedItem, { ...selectedItem, color: c.hex });
+                      } else if (tool === 'eraser' || tool === 'pan') {
+                        setTool('pen');
+                      }
+                      setShowMobileStylePopover(false);
+                    }}
+                    aria-label={c.label}
+                    className={`w-6 h-6 rounded-full transition cursor-pointer shrink-0 ${
+                      active
+                        ? 'ring-2 ring-offset-2 ring-[#1890FF] dark:ring-offset-[#1C1D20] scale-105'
+                        : 'ring-1 ring-black/15 dark:ring-white/25'
+                    }`}
+                    style={{ backgroundColor: swatchHex }}
+                  />
+                );
+              })}
+            </div>
+
+            <span className="w-px h-5 bg-[#D8DCE6] dark:bg-[#3C4043] shrink-0" />
+
+            <div className="flex items-center gap-1 shrink-0">
+              {STROKE_WIDTHS.map((sw) => {
+                const active = selectedItem
+                  ? selectedItem.strokeWidth === sw.value
+                  : strokeWidth === sw.value;
+                return (
+                  <button
+                    key={sw.value}
+                    type="button"
+                    onClick={() => {
+                      setStrokeWidth(sw.value);
+                      if (
+                        selectedItem &&
+                        selectedItem.type !== 'image' &&
+                        selectedItem.type !== 'sticky' &&
+                        selectedItem.strokeWidth !== sw.value
+                      ) {
+                        updateItemInFirebase(selectedItem, { ...selectedItem, strokeWidth: sw.value });
+                      }
+                      setShowMobileStylePopover(false);
+                    }}
+                    aria-label={`Nét ${sw.label}`}
+                    className={`w-7 h-7 rounded-[7px] flex items-center justify-center transition cursor-pointer ${
+                      active
+                        ? 'bg-white dark:bg-[#3C4043] shadow-2xs ring-1 ring-[#1890FF]/50'
+                        : 'hover:bg-white/70 dark:hover:bg-[#323438]'
+                    }`}
+                  >
+                    <span
+                      className={`${sw.dotClass} rounded-full`}
+                      style={{ backgroundColor: active ? '#1890FF' : darkBoard ? '#E8EAED' : '#5B6070' }}
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Mobile collapsed More Tools & Actions panel */}
+        {showMobileToolsMenu && (
+          <div className="px-2.5 py-2.5 border-t border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1C1D20] flex flex-col gap-2.5">
+            {/* Other drawing tools */}
+            <div>
+              <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[#838899] dark:text-slate-400 mb-1.5 px-0.5">
+                Công cụ khác
+              </div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {TOOL_LIST.filter((t) => t.id !== 'pen' && t.id !== 'eraser').map((t) => {
+                  const Icon = t.icon;
+                  const active = tool === t.id;
+                  const shortLabel =
+                    t.id === 'select'
+                      ? 'Chọn'
+                      : t.id === 'pan'
+                      ? 'Kéo'
+                      : t.id === 'highlighter'
+                      ? 'Dạ quang'
+                      : t.id === 'line'
+                      ? 'Đường'
+                      : t.id === 'arrow'
+                      ? 'Mũi tên'
+                      : t.id === 'rect'
+                      ? 'Chữ nhật'
+                      : t.id === 'ellipse'
+                      ? 'Hình tròn'
+                      : t.id === 'text'
+                      ? 'Chữ'
+                      : 'Note';
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => {
+                        setTool(t.id);
+                        if (t.id !== 'select') setSelectedItemId(null);
+                        setShowMobileToolsMenu(false);
+                      }}
+                      className={`py-1.5 px-1 rounded-[8px] border flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition cursor-pointer ${
+                        active
+                          ? 'bg-[#1890FF] border-[#1890FF] text-white'
+                          : 'bg-white dark:bg-[#292A2D] border-[#E8E9EF] dark:border-[#3C4043] text-[#5B6070] dark:text-slate-300'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      <span className="truncate max-w-full">{shortLabel}</span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileToolsMenu(false);
+                    imageInputRef.current?.click();
+                  }}
+                  className="py-1.5 px-1 rounded-[8px] border bg-white dark:bg-[#292A2D] border-[#E8E9EF] dark:border-[#3C4043] text-[#5B6070] dark:text-slate-300 flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer"
+                >
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  <span>Chèn ảnh</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Secondary actions & view toggles */}
+            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#E8E9EF] dark:border-[#323438]">
+              <button
+                type="button"
+                onClick={() => {
+                  handleCopyPng();
+                  setShowMobileToolsMenu(false);
+                }}
+                className="h-7 px-2.5 rounded-[7px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {copiedPng ? <Check className="w-3.5 h-3.5 text-[#0AB185]" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>Chép ảnh</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleDownloadPng();
+                  setShowMobileToolsMenu(false);
+                }}
+                className="h-7 px-2.5 rounded-[7px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Tải PNG</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowGrid((v) => !v);
+                  setShowMobileToolsMenu(false);
+                }}
+                className={`h-7 px-2.5 rounded-[7px] border text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                  showGrid
+                    ? 'border-[#1890FF]/40 bg-[rgba(24,144,255,0.10)] text-[#1890FF]'
+                    : 'border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300'
+                }`}
+              >
+                <Grid className="w-3.5 h-3.5" />
+                <span>Lưới</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDarkBoard((v) => !v);
+                  setShowMobileToolsMenu(false);
+                }}
+                className="h-7 px-2.5 rounded-[7px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {darkBoard ? <Sun className="w-3.5 h-3.5 text-[#FFA940]" /> : <Moon className="w-3.5 h-3.5" />}
+                <span>{darkBoard ? 'Nền sáng' : 'Nền tối'}</span>
+              </button>
+              {onToggleFullscreen && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onToggleFullscreen();
+                    setShowMobileToolsMenu(false);
+                  }}
+                  className="h-7 px-2.5 rounded-[7px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isInFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                  <span>{isInFullscreen ? 'Thu nhỏ' : 'Toàn màn'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMobileToolsMenu(false);
+                  onHideLocally();
+                }}
+                className="h-7 px-2.5 rounded-[7px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <EyeOff className="w-3.5 h-3.5" />
+                <span>Ẩn riêng</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* INTERACTIVE CANVAS STAGE */}
       <div ref={containerRef} className="relative flex-1 min-h-0 w-full overflow-hidden">
         <canvas
           ref={canvasRef}
-          onPointerDown={handlePointerDown}
+          onPointerDown={(e) => {
+            if (showMobileToolsMenu) setShowMobileToolsMenu(false);
+            if (showMobileStylePopover) setShowMobileStylePopover(false);
+            handlePointerDown(e);
+          }}
           onPointerMove={handlePointerMove}
           onPointerUp={finishPointerAction}
           onPointerCancel={finishPointerAction}
@@ -2490,7 +2865,10 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
         {itemsList.length === 0 && !textEditor && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-4">
             <div className="px-4 py-2 rounded-full bg-white/85 dark:bg-[#202124]/85 border border-[#E8E9EF] dark:border-[#323438] text-[12px] text-[#838899] dark:text-slate-400 backdrop-blur-xs shadow-xs text-center">
-              Vẽ phác thảo hoặc bấm <strong className="font-semibold text-[#1D202A] dark:text-slate-200">Ctrl+V</strong> để dán ảnh trực tiếp lên bảng
+              <span className="sm:hidden">Chạm để vẽ phác thảo lên bảng</span>
+              <span className="hidden sm:inline">
+                Vẽ phác thảo hoặc bấm <strong className="font-semibold text-[#1D202A] dark:text-slate-200">Ctrl+V</strong> để dán ảnh trực tiếp lên bảng
+              </span>
             </div>
           </div>
         )}
@@ -2521,8 +2899,8 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
           </div>
         )}
 
-        {/* BOTTOM-LEFT FLOATING VIEW CONTROLS (Zoom + Fit + Grid + Board Theme) */}
-        <div className="absolute bottom-3 left-3 z-20 flex items-center gap-1 px-1.5 py-1 rounded-[10px] bg-white/92 dark:bg-[#202124]/92 border border-[#E8E9EF] dark:border-[#3C4043] backdrop-blur-md shadow-sm">
+        {/* BOTTOM-LEFT FLOATING VIEW CONTROLS (Compact on mobile: zoom only; full controls on desktop) */}
+        <div className="absolute bottom-2.5 left-2.5 sm:bottom-3 sm:left-3 z-20 flex items-center gap-0.5 sm:gap-1 px-1 sm:px-1.5 py-0.5 sm:py-1 rounded-[10px] bg-white/92 dark:bg-[#202124]/92 border border-[#E8E9EF] dark:border-[#3C4043] backdrop-blur-md shadow-sm">
           <SahoTooltip content="Thu nhỏ bảng (Ctrl + cuộn xuống)" placement="top">
             <button
               type="button"
@@ -2538,7 +2916,7 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
               type="button"
               onClick={() => fitBoardToContainer(true)}
               aria-label="Căn vừa khung hình"
-              className="px-1.5 h-6 rounded-[6px] hover:bg-[#F3F4F7] dark:hover:bg-[#323438] text-[11px] font-mono font-semibold text-[#1D202A] dark:text-slate-200 tabular-nums transition cursor-pointer"
+              className="px-1 sm:px-1.5 h-6 rounded-[6px] hover:bg-[#F3F4F7] dark:hover:bg-[#323438] text-[10.5px] sm:text-[11px] font-mono font-semibold text-[#1D202A] dark:text-slate-200 tabular-nums transition cursor-pointer"
             >
               {Math.round(viewport.zoom * 100)}%
             </button>
@@ -2558,20 +2936,20 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
               type="button"
               onClick={() => fitBoardToContainer(true)}
               aria-label="Đặt lại góc nhìn"
-              className="w-6 h-6 rounded-[6px] hover:bg-[#F3F4F7] dark:hover:bg-[#323438] text-[#5B6070] dark:text-slate-300 flex items-center justify-center transition cursor-pointer"
+              className="hidden sm:flex w-6 h-6 rounded-[6px] hover:bg-[#F3F4F7] dark:hover:bg-[#323438] text-[#5B6070] dark:text-slate-300 items-center justify-center transition cursor-pointer"
             >
               <RotateCcw className="w-3 h-3" />
             </button>
           </SahoTooltip>
 
-          <span className="w-px h-4 bg-[#E8E9EF] dark:bg-[#3C4043] mx-0.5" />
+          <span className="hidden sm:block w-px h-4 bg-[#E8E9EF] dark:bg-[#3C4043] mx-0.5" />
 
           <SahoTooltip content={showGrid ? 'Ẩn lưới chấm' : 'Hiện lưới chấm'} placement="top">
             <button
               type="button"
               onClick={() => setShowGrid((v) => !v)}
               aria-label={showGrid ? 'Ẩn lưới chấm' : 'Hiện lưới chấm'}
-              className={`w-6 h-6 rounded-[6px] flex items-center justify-center transition cursor-pointer ${
+              className={`hidden sm:flex w-6 h-6 rounded-[6px] items-center justify-center transition cursor-pointer ${
                 showGrid
                   ? 'bg-[rgba(24,144,255,0.12)] text-[#1890FF]'
                   : 'hover:bg-[#F3F4F7] dark:hover:bg-[#323438] text-[#5B6070] dark:text-slate-300'
@@ -2588,7 +2966,7 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
               type="button"
               onClick={() => setDarkBoard((v) => !v)}
               aria-label={darkBoard ? 'Chuyển nền bảng sáng' : 'Chuyển nền bảng tối'}
-              className="w-6 h-6 rounded-[6px] hover:bg-[#F3F4F7] dark:hover:bg-[#323438] text-[#5B6070] dark:text-slate-300 flex items-center justify-center transition cursor-pointer"
+              className="hidden sm:flex w-6 h-6 rounded-[6px] hover:bg-[#F3F4F7] dark:hover:bg-[#323438] text-[#5B6070] dark:text-slate-300 items-center justify-center transition cursor-pointer"
             >
               {darkBoard ? <Sun className="w-3.5 h-3.5 text-[#FFA940]" /> : <Moon className="w-3.5 h-3.5" />}
             </button>
