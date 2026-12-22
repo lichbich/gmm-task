@@ -54,6 +54,24 @@ export const SYSTEM_FEATURES: SystemFeatureDefinition[] = [
     defaultRoles: ['Admin'],
     defaultAccounts: ['admin', 'LichDT', 'QuynhNV', 'KhanhTP'],
   },
+  {
+    id: 'feat-meeting-edit',
+    key: 'meeting_edit',
+    category: 'meetings',
+    categoryName: 'Giao Tiếp & Phòng Họp',
+    name: 'Chỉnh Sửa Phòng Họp',
+    description: 'Đổi tên, mô tả mọi phòng họp, ghim/bỏ ghim và kéo thả sắp xếp thứ tự phòng (thành viên luôn tự sửa được phòng do mình tạo).',
+    defaultRoles: ['Admin'],
+  },
+  {
+    id: 'feat-meeting-delete',
+    key: 'meeting_delete',
+    category: 'meetings',
+    categoryName: 'Giao Tiếp & Phòng Họp',
+    name: 'Xóa Phòng Họp',
+    description: 'Xóa mọi phòng họp khỏi hệ thống (thành viên luôn tự xóa được phòng do chính mình tạo).',
+    defaultRoles: ['Admin'],
+  },
 
   // 2. Task Management
   {
@@ -226,6 +244,24 @@ export function getDefaultPermissionsMatrix(): SystemPermissionsMatrix {
   };
 }
 
+/**
+ * Single source of truth for resolving a Role's effective permission on a feature.
+ * Ensures Role Matrix (Tab 1) and Member Overrides (Tab 2) are ALWAYS 100% synchronized,
+ * even for newly added features not yet persisted in older Firebase matrices.
+ */
+export function getEffectiveRolePermission(
+  role: UserRole,
+  featureKey: string,
+  matrix?: SystemPermissionsMatrix | null
+): boolean {
+  if (role === 'Admin') return true;
+  const currentMatrix = matrix || getDefaultPermissionsMatrix();
+  const explicit = currentMatrix.rolePermissions?.[role]?.[featureKey];
+  if (explicit !== undefined) return Boolean(explicit);
+  const feat = SYSTEM_FEATURES.find((f) => f.key === featureKey);
+  return feat ? feat.defaultRoles.includes(role) : false;
+}
+
 export function checkUserSystemPermission(
   user?: User | null,
   featureKey?: string,
@@ -246,17 +282,18 @@ export function checkUserSystemPermission(
   )?.[1];
 
   if (userOverride && userOverride[featureKey] !== undefined) {
-    return userOverride[featureKey];
+    return Boolean(userOverride[featureKey]);
   }
 
-  // 2. Check Role Permission
-  if (currentMatrix.rolePermissions?.[role]?.[featureKey] !== undefined) {
-    return currentMatrix.rolePermissions[role][featureKey];
+  // 2. Check Role Permission (explicit or feature defaultRole fallback via shared resolver)
+  const explicitRolePerm = currentMatrix.rolePermissions?.[role]?.[featureKey];
+  if (explicitRolePerm !== undefined) {
+    return Boolean(explicitRolePerm);
   }
 
-  // 3. Fallback to feature default
+  // 3. Fallback to feature default account / role
   const feat = SYSTEM_FEATURES.find((f) => f.key === featureKey);
   if (!feat) return false;
   if (feat.defaultAccounts?.some((a) => a.toLowerCase() === lowerAcc)) return true;
-  return feat.defaultRoles.includes(role);
+  return getEffectiveRolePermission(role, featureKey, currentMatrix);
 }

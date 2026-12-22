@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { motion, AnimatePresence, LayoutGroup, MotionConfig } from 'framer-motion';
 import { useApp } from '../context/AppContext';
 import { useMeeting } from '../context/MeetingContext';
@@ -13,17 +13,27 @@ import {
   doesScheduleOccurOnDate,
   findMatchingSummaryForSchedule,
   getActiveScheduleForRoom,
+  canUserSeeMeetingSchedule,
+  canUserAccessMeetingRoom,
 } from '../types/meeting';
 import { BookMeetingModal } from './BookMeetingModal';
 import { MeetingNoteDetailModal } from './MeetingNoteDetailModal';
 import { MeetingRoomDetailModal } from './MeetingRoomDetailModal';
 import { MeetingWhiteboard } from './MeetingWhiteboard';
 import { useSwipeDownToClose } from '../hooks/useSwipeDownToClose';
-import { isUserAdminOrPM, Specialization, User, getUserRoleColorClass } from '../types/task';
+import {
+  isUserAdminOrPM,
+  isUserAdminOrPO,
+  isUserDisabled,
+  isRoleMatched,
+  Specialization,
+  User,
+  getUserRoleColorClass,
+} from '../types/task';
 import { UserAvatar } from './common/UserAvatar';
 import { MentionInput } from './common/MentionInput';
 import { ChatLinkMetadataCard, extractUniqueUrls } from './common/ChatLinkMetadataCard';
-import { SahoStatusTag, SahoTooltip } from './common/SahoControls';
+import { SahoStatusTag, SahoToggle, SahoTooltip } from './common/SahoControls';
 import { Modal } from './common/Modal';
 import { Dropdown } from './common/Dropdown';
 import { ActionMenu, ActionMenuItem } from './common/ActionMenu';
@@ -74,9 +84,13 @@ import {
   Info,
   Pencil,
   PenTool,
+  GripVertical,
   RefreshCw,
   Upload,
   Download,
+  Lock,
+  UserPlus,
+  X,
 } from 'lucide-react';
 
 interface MeetingsViewProps {
@@ -291,7 +305,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   onNavigateToWorkSchedules,
   onCreateTaskFromActionItem,
 }) => {
-  const { currentUser, users, roles, milestones, tasks, weeklyArchives, confirmDialog } = useApp();
+  const { currentUser, users, roles, milestones, tasks, weeklyArchives, confirmDialog, hasPermission } = useApp();
+  const canEditMeetingRooms =
+    isUserAdminOrPO(currentUser) || hasPermission('meeting_edit', currentUser);
+  const canDeleteMeetingRooms =
+    isUserAdminOrPO(currentUser) || hasPermission('meeting_delete', currentUser);
   const {
     rooms,
     isRoomsLoaded,
@@ -350,7 +368,10 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     clearAiSummaryError,
     createRoom,
     updateRoom,
+    inviteUsersToRoom,
     deleteRoom,
+    togglePinRoom,
+    reorderRooms,
     joinRoom,
     leaveRoom,
     toggleMute,
@@ -379,6 +400,18 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     reopenSchedule,
   } = useMeeting();
 
+  // Only the user who created the booked meeting OR Admin can manually end a scheduled meeting
+  const canEndSchedule = useCallback(
+    (sc: MeetingScheduleRecord | null | undefined): boolean => {
+      if (!currentUser || !sc) return false;
+      if (currentUser.role === 'Admin') return true;
+      const myAcc = (currentUser.account || '').trim().toLowerCase();
+      if (!myAcc) return false;
+      return (sc.createdByAccount || '').trim().toLowerCase() === myAcc;
+    },
+    [currentUser]
+  );
+
   // Lobby states
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileLobbyTab, setMobileLobbyTab] = useState<'ROOMS' | 'CALENDAR'>('ROOMS');
@@ -394,6 +427,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   const [detailRoom, setDetailRoom] = useState<MeetingRoomRecord | null>(null);
   const [viewingSummary, setViewingSummary] = useState<MeetingSummaryRecord | null>(null);
   const [editingRoom, setEditingRoom] = useState<MeetingRoomRecord | null>(null);
+  const [draggingRoomId, setDraggingRoomId] = useState<string | null>(null);
+  const [dragOverRoom, setDragOverRoom] = useState<{
+    roomId: string;
+    position: 'before' | 'after';
+  } | null>(null);
   const [isDraggingMeetingFile, setIsDraggingMeetingFile] = useState(false);
   const roomMediaFileInputRef = useRef<HTMLInputElement | null>(null);
   const lobbyMediaFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -422,7 +460,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         setViewingSummary(record);
       } else {
         const activeSched = getActiveScheduleForRoom(roomContext.id, schedules, Date.now());
-        if (activeSched) {
+        if (activeSched && canEndSchedule(activeSched.schedule)) {
           confirmDialog({
             title: 'Đã tạo biên bản họp — Kết thúc lịch họp?',
             message: `Biên bản họp AI đã được tạo cho "${activeSched.schedule.topic}". Đánh dấu cuộc họp này đã kết thúc và gắn biên bản vào lịch họp ngay bây giờ? (Thành viên muốn ở lại phòng trao đổi riêng vẫn giữ kết nối bình thường.)`,
@@ -443,7 +481,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       const activeSched = activeRoom
         ? getActiveScheduleForRoom(activeRoom.id, schedules, Date.now())
         : null;
-      if (activeSched) {
+      if (activeSched && canEndSchedule(activeSched.schedule)) {
         setEndScheduleSuggestion({
           schedule: activeSched.schedule,
           dateKey: activeSched.dateKey,
@@ -469,7 +507,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     const activeSched = activeRoom
       ? getActiveScheduleForRoom(activeRoom.id, schedules, Date.now())
       : null;
-    if (activeSched) {
+    if (activeSched && canEndSchedule(activeSched.schedule)) {
       const matchedSum = findMatchingSummaryForSchedule(
         activeSched.schedule,
         activeSched.dateKey,
@@ -495,7 +533,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     if (record && targetRoomId) {
       setEndScheduleSuggestion(null);
       const activeSched = getActiveScheduleForRoom(targetRoomId, schedules, Date.now());
-      if (activeSched) {
+      if (activeSched && canEndSchedule(activeSched.schedule)) {
         confirmDialog({
           title: 'Đã tạo biên bản họp — Kết thúc lịch họp?',
           message: `Biên bản họp AI đã được tạo cho "${activeSched.schedule.topic}". Đánh dấu cuộc họp này đã kết thúc và gắn biên bản vào lịch họp ngay bây giờ? (Thành viên muốn ở lại phòng trao đổi riêng vẫn giữ kết nối bình thường.)`,
@@ -545,13 +583,25 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   };
   const [editRoomTitle, setEditRoomTitle] = useState('');
   const [editRoomDesc, setEditRoomDesc] = useState('');
+  const [editRoomPrivate, setEditRoomPrivate] = useState(false);
+  const [editRoomAllowedAccounts, setEditRoomAllowedAccounts] = useState<string[]>([]);
+  const [editRoomMemberSearch, setEditRoomMemberSearch] = useState('');
   const [isSavingEditRoom, setIsSavingEditRoom] = useState(false);
   const [newRoomTitle, setNewRoomTitle] = useState('');
   const [newRoomKind, setNewRoomKind] = useState<MeetingRoomKind>('urgent');
   const [newRoomRole, setNewRoomRole] = useState('');
   const [newRoomMilestoneId, setNewRoomMilestoneId] = useState('');
   const [newRoomDesc, setNewRoomDesc] = useState('');
+  const [newRoomPrivate, setNewRoomPrivate] = useState(false);
+  const [newRoomAllowedAccounts, setNewRoomAllowedAccounts] = useState<string[]>([]);
+  const [newRoomMemberSearch, setNewRoomMemberSearch] = useState('');
   const [isCreatingRoom, setIsCreatingRoom] = useState(false);
+
+  // In-room Invite modal state
+  const [isInviteModalOpen, setIsInviteModalOpen] = useState(false);
+  const [inviteSearch, setInviteSearch] = useState('');
+  const [inviteSelectedAccounts, setInviteSelectedAccounts] = useState<string[]>([]);
+  const [isSendingInvite, setIsSendingInvite] = useState(false);
 
   // Active Room UI states (side panel starts closed on mobile < 1024px so call stage is full-screen)
   const [sideTab, setSideTab] = useState<RoomSideTab>('CHAT');
@@ -560,6 +610,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   );
   const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
   const [isWhiteboardHiddenLocally, setIsWhiteboardHiddenLocally] = useState(false);
+  const [isBottomStripCollapsed, setIsBottomStripCollapsed] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [localNotesDraft, setLocalNotesDraft] = useState('');
   const [callElapsedSec, setCallElapsedSec] = useState(0);
@@ -879,11 +930,16 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         title: newRoomTitle.trim(),
         kind: 'urgent',
         description: newRoomDesc.trim() || undefined,
+        isPrivate: newRoomPrivate,
+        allowedAccounts: newRoomPrivate ? newRoomAllowedAccounts : undefined,
       });
       if (created) {
         setIsCreateModalOpen(false);
         setNewRoomTitle('');
         setNewRoomDesc('');
+        setNewRoomPrivate(false);
+        setNewRoomAllowedAccounts([]);
+        setNewRoomMemberSearch('');
       }
     } finally {
       setIsCreatingRoom(false);
@@ -894,6 +950,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     setEditingRoom(room);
     setEditRoomTitle(room.title || '');
     setEditRoomDesc(room.description || '');
+    setEditRoomPrivate(Boolean(room.isPrivate));
+    setEditRoomAllowedAccounts(
+      Array.isArray(room.allowedAccounts) ? room.allowedAccounts : []
+    );
+    setEditRoomMemberSearch('');
   };
 
   const handleEditRoomSubmit = async (e: React.FormEvent) => {
@@ -906,6 +967,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         {
           title: editRoomTitle.trim(),
           description: editRoomDesc.trim(),
+          isPrivate: editRoomPrivate,
+          allowedAccounts: editRoomPrivate ? editRoomAllowedAccounts : [],
         },
         editingRoom
       );
@@ -915,6 +978,200 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     } finally {
       setIsSavingEditRoom(false);
     }
+  };
+
+  const activeMemberUsers = useMemo(
+    () => users.filter((u) => u && u.account && !isUserDisabled(u)),
+    [users]
+  );
+
+  const handleOpenInviteModal = () => {
+    setInviteSelectedAccounts([]);
+    setInviteSearch('');
+    setIsInviteModalOpen(true);
+  };
+
+  const handleSendRoomInvites = async () => {
+    if (!activeRoom || inviteSelectedAccounts.length === 0 || isSendingInvite) return;
+    setIsSendingInvite(true);
+    try {
+      const ok = await inviteUsersToRoom(activeRoom.id, inviteSelectedAccounts);
+      if (ok) {
+        setIsInviteModalOpen(false);
+        setInviteSelectedAccounts([]);
+        setInviteSearch('');
+      }
+    } finally {
+      setIsSendingInvite(false);
+    }
+  };
+
+  const renderPrivateAllowlistPicker = (opts: {
+    selectedAccounts: string[];
+    setSelectedAccounts: React.Dispatch<React.SetStateAction<string[]>>;
+    search: string;
+    setSearch: (v: string) => void;
+    ownerAccount?: string;
+  }) => {
+    const ownerLower = (opts.ownerAccount || currentUser?.account || '').trim().toLowerCase();
+    const selectedSet = new Set(opts.selectedAccounts.map((a) => a.toLowerCase()));
+    if (ownerLower) selectedSet.add(ownerLower);
+    const q = opts.search.trim().toLowerCase();
+
+    const matchedUsers = activeMemberUsers.filter((u) => {
+      if (!q) return true;
+      return (
+        (u.name || '').toLowerCase().includes(q) ||
+        u.account.toLowerCase().includes(q) ||
+        (u.specializations || []).some((s) => s.toLowerCase().includes(q))
+      );
+    });
+
+    const toggleAcc = (account: string) => {
+      const lower = account.toLowerCase();
+      if (lower === ownerLower) return;
+      opts.setSelectedAccounts((prev) => {
+        const exists = prev.some((a) => a.toLowerCase() === lower);
+        if (exists) return prev.filter((a) => a.toLowerCase() !== lower);
+        return [...prev, account];
+      });
+    };
+
+    const addTeam = (roleCode: string) => {
+      const teamAccounts = activeMemberUsers
+        .filter((u) => (u.specializations || []).some((sp) => isRoleMatched(sp, roleCode)))
+        .map((u) => u.account);
+      opts.setSelectedAccounts((prev) => {
+        const map = new Map<string, string>();
+        prev.forEach((a) => map.set(a.toLowerCase(), a));
+        teamAccounts.forEach((a) => map.set(a.toLowerCase(), a));
+        return Array.from(map.values());
+      });
+    };
+
+    const chipAccounts = Array.from(selectedSet)
+      .map((lower) => usersByAccountMap.get(lower)?.account || opts.selectedAccounts.find((a) => a.toLowerCase() === lower) || lower)
+      .filter(Boolean);
+
+    return (
+      <div className="space-y-2.5 pt-2 border-t border-[#E8E9EF] dark:border-slate-700/80">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11.5px] font-semibold text-[#1D202A] dark:text-slate-200">
+            Thành viên được phép vào ({chipAccounts.length})
+          </span>
+          <span className="text-[11px] text-[#838899]">
+            Có thể mời thêm sau khi vào phòng
+          </span>
+        </div>
+
+        {/* Selected Chips */}
+        {chipAccounts.length > 0 && (
+          <div className="flex items-center flex-wrap gap-1.5 max-h-[84px] overflow-y-auto custom-scrollbar">
+            {chipAccounts.map((acc) => {
+              const uObj = usersByAccountMap.get(acc.toLowerCase());
+              const isOwnerChip = acc.toLowerCase() === ownerLower;
+              return (
+                <span
+                  key={acc}
+                  className="inline-flex items-center gap-1 pl-1 pr-2 py-0.5 rounded-full bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 text-[11.5px] font-medium text-[#1D202A] dark:text-slate-200"
+                >
+                  <UserAvatar user={uObj} account={acc} size="xs" shape="circle" />
+                  <span className="max-w-[120px] truncate">{uObj?.name || acc}</span>
+                  {isOwnerChip ? (
+                    <span className="text-[10px] text-[#838899] font-normal">(Chủ phòng)</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => toggleAcc(acc)}
+                      className="text-[#838899] hover:text-[#FF4D4F] ml-0.5 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Search + Quick Team Pills */}
+        <div className="relative">
+          <Search className="w-3.5 h-3.5 text-[#838899] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={opts.search}
+            onChange={(e) => opts.setSearch(e.target.value)}
+            placeholder="Tìm thành viên để mời..."
+            className="w-full h-8 pl-8 pr-3 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-900 text-[12px] text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:outline-none focus:border-[#1890FF]"
+          />
+        </div>
+
+        {roles.length > 0 && !q && (
+          <div className="flex items-center gap-1 flex-wrap">
+            {roles.slice(0, 8).map((r) => (
+              <button
+                key={r.code}
+                type="button"
+                onClick={() => addTeam(r.code)}
+                className="h-6 px-2 rounded-full bg-[#F3F4F7] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.12)] hover:text-[#1890FF] text-[10.5px] font-semibold text-[#5B6070] dark:text-slate-300 transition cursor-pointer"
+              >
+                + Team {r.code}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Member Checklist */}
+        <div className="max-h-[150px] overflow-y-auto rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-900 divide-y divide-[#F3F4F7] dark:divide-slate-800 custom-scrollbar">
+          {matchedUsers.length > 0 ? (
+            matchedUsers.map((u) => {
+              const lower = u.account.toLowerCase();
+              const isSelected = selectedSet.has(lower);
+              const isOwnerRow = lower === ownerLower;
+              return (
+                <button
+                  key={u.account}
+                  type="button"
+                  disabled={isOwnerRow}
+                  onClick={() => toggleAcc(u.account)}
+                  className={`w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left transition ${
+                    isOwnerRow
+                      ? 'opacity-70 cursor-default'
+                      : 'hover:bg-[#F8FAFB] dark:hover:bg-slate-800 cursor-pointer'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <UserAvatar user={u} account={u.account} size="xs" shape="circle" />
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-semibold text-[#1D202A] dark:text-slate-100 truncate leading-tight">
+                        {u.name || u.account}
+                      </div>
+                      <div className="text-[10.5px] text-[#838899] truncate leading-tight">
+                        @{u.account}
+                        {u.specializations?.length ? ` · ${u.specializations.join(', ')}` : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className={`w-4 h-4 rounded-[4px] border flex items-center justify-center shrink-0 transition ${
+                      isSelected
+                        ? 'bg-[#1890FF] border-[#1890FF] text-white'
+                        : 'border-[#C7CBD6] dark:border-slate-600'
+                    }`}
+                  >
+                    {isSelected && <Check className="w-3 h-3" />}
+                  </span>
+                </button>
+              );
+            })
+          ) : (
+            <div className="py-4 text-center text-[11.5px] text-[#838899]">
+              Không tìm thấy thành viên phù hợp
+            </div>
+          )}
+        </div>
+      </div>
+    );
   };
 
   const handleSendChat = async (e?: React.FormEvent) => {
@@ -945,6 +1202,258 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       onCreateTaskFromActionItem={onCreateTaskFromActionItem}
     />
   );
+
+  // In-room Invite Modal (replaces bare Copy Link button with interactive member picker + optional copy link)
+  const inviteModal = (() => {
+    if (!isInviteModalOpen || !activeRoom) return null;
+    const liveAccountsSet = new Set(
+      Object.values(activeRoom.participants || {})
+        .map((p) => (p?.account || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const activeSchedForInvite = getActiveScheduleForRoom(activeRoom.id, schedules, nowClockMs);
+    const alreadyInvitedSet = new Set<string>([
+      ...(activeRoom.allowedAccounts || []).map((a) => a.trim().toLowerCase()),
+      ...(activeSchedForInvite?.schedule.invitedAccounts || []).map((a) => a.trim().toLowerCase()),
+    ]);
+    const selectedSet = new Set(inviteSelectedAccounts.map((a) => a.toLowerCase()));
+    const q = inviteSearch.trim().toLowerCase();
+
+    const filteredInviteUsers = activeMemberUsers
+      .filter((u) => {
+        if (!q) return true;
+        return (
+          (u.name || '').toLowerCase().includes(q) ||
+          u.account.toLowerCase().includes(q) ||
+          (u.specializations || []).some((s) => s.toLowerCase().includes(q))
+        );
+      })
+      .sort((a, b) => {
+        const aIn = liveAccountsSet.has(a.account.toLowerCase()) ? 1 : 0;
+        const bIn = liveAccountsSet.has(b.account.toLowerCase()) ? 1 : 0;
+        if (aIn !== bIn) return aIn - bIn; // Put people NOT yet in call at top
+        return (a.name || a.account).localeCompare(b.name || b.account, 'vi');
+      });
+
+    const toggleInviteAcc = (account: string) => {
+      const lower = account.toLowerCase();
+      if (liveAccountsSet.has(lower)) return;
+      setInviteSelectedAccounts((prev) =>
+        prev.some((a) => a.toLowerCase() === lower)
+          ? prev.filter((a) => a.toLowerCase() !== lower)
+          : [...prev, account]
+      );
+    };
+
+    const selectInviteTeam = (roleCode: string) => {
+      const teamAccs = activeMemberUsers
+        .filter(
+          (u) =>
+            (u.specializations || []).some((sp) => isRoleMatched(sp, roleCode)) &&
+            !liveAccountsSet.has(u.account.toLowerCase())
+        )
+        .map((u) => u.account);
+      setInviteSelectedAccounts((prev) => {
+        const map = new Map<string, string>();
+        prev.forEach((a) => map.set(a.toLowerCase(), a));
+        teamAccs.forEach((a) => map.set(a.toLowerCase(), a));
+        return Array.from(map.values());
+      });
+    };
+
+    const isPrivateActiveRoom = Boolean(
+      activeRoom.isPrivate || activeSchedForInvite?.schedule.isPrivate
+    );
+
+    return (
+      <Modal
+        isOpen={isInviteModalOpen}
+        onClose={() => setIsInviteModalOpen(false)}
+        title={`Mời vào "${activeRoom.title}"`}
+        description={
+          isPrivateActiveRoom
+            ? 'Phòng riêng tư (Private) — chỉ những thành viên được mời mới có thể vào phòng'
+            : 'Chọn thành viên để gửi thông báo mời tham gia phòng họp ngay'
+        }
+        size="sm"
+        footer={
+          <div className="flex items-center justify-between gap-2 w-full">
+            <button
+              type="button"
+              onClick={() => handleCopyRoomLink(activeRoom.id)}
+              className="h-9 px-3 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#F8FAFB] dark:hover:bg-slate-700 text-[#5B6070] dark:text-slate-200 text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer"
+              title="Sao chép đường dẫn phòng họp"
+            >
+              {copiedRoomId === activeRoom.id ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-[#0AB185]" />
+                  <span className="text-[#0AB185]">Đã chép link</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy link</span>
+                </>
+              )}
+            </button>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setIsInviteModalOpen(false)}
+                className="saho-modal-btn-secondary"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={inviteSelectedAccounts.length === 0 || isSendingInvite}
+                onClick={handleSendRoomInvites}
+                className="saho-modal-btn-primary inline-flex items-center gap-1.5"
+              >
+                {isSendingInvite ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <UserPlus className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  Gửi lời mời{inviteSelectedAccounts.length > 0 ? ` (${inviteSelectedAccounts.length})` : ''}
+                </span>
+              </button>
+            </div>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          {isPrivateActiveRoom && (
+            <div className="px-3 py-2 rounded-[8px] bg-[rgba(245,158,11,0.10)] border border-[#F59E0B]/30 text-[#B45309] dark:text-amber-300 text-[11.5px] flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              <span>Thành viên được mời sẽ tự động được cấp quyền vào phòng riêng tư này.</span>
+            </div>
+          )}
+
+          {/* Selected Invite Chips */}
+          {inviteSelectedAccounts.length > 0 && (
+            <div className="flex items-center flex-wrap gap-1.5 max-h-[80px] overflow-y-auto custom-scrollbar">
+              {inviteSelectedAccounts.map((acc) => {
+                const uObj = usersByAccountMap.get(acc.toLowerCase());
+                return (
+                  <span
+                    key={acc}
+                    className="inline-flex items-center gap-1 pl-1 pr-2 py-0.5 rounded-full bg-[rgba(24,144,255,0.10)] border border-[#1890FF]/30 text-[11.5px] font-semibold text-[#1890FF]"
+                  >
+                    <UserAvatar user={uObj} account={acc} size="xs" shape="circle" />
+                    <span className="max-w-[120px] truncate">{uObj?.name || acc}</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleInviteAcc(acc)}
+                      className="text-[#1890FF]/70 hover:text-[#FF4D4F] ml-0.5 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Search box */}
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#838899] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              autoFocus
+              value={inviteSearch}
+              onChange={(e) => setInviteSearch(e.target.value)}
+              placeholder="Tìm tên, @account hoặc chuyên môn..."
+              className="w-full h-9 pl-8.5 pr-3 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-900 text-[12.5px] text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:outline-none focus:border-[#1890FF]"
+            />
+          </div>
+
+          {/* Quick team select pills */}
+          {roles.length > 0 && !q && (
+            <div className="flex items-center gap-1 flex-wrap">
+              {roles.slice(0, 8).map((r) => (
+                <button
+                  key={r.code}
+                  type="button"
+                  onClick={() => selectInviteTeam(r.code)}
+                  className="h-6 px-2 rounded-full bg-[#F3F4F7] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.12)] hover:text-[#1890FF] text-[10.5px] font-semibold text-[#5B6070] dark:text-slate-300 transition cursor-pointer"
+                >
+                  + Team {r.code}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Member list */}
+          <div className="max-h-[250px] overflow-y-auto rounded-[10px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-900 divide-y divide-[#F3F4F7] dark:divide-slate-800 custom-scrollbar">
+            {filteredInviteUsers.length > 0 ? (
+              filteredInviteUsers.map((u) => {
+                const lower = u.account.toLowerCase();
+                const isInRoom = liveAccountsSet.has(lower);
+                const isAlreadyAllowed = alreadyInvitedSet.has(lower);
+                const isChecked = selectedSet.has(lower);
+                return (
+                  <button
+                    key={u.account}
+                    type="button"
+                    disabled={isInRoom}
+                    onClick={() => toggleInviteAcc(u.account)}
+                    className={`w-full px-3 py-2 flex items-center justify-between gap-2 text-left transition ${
+                      isInRoom
+                        ? 'opacity-55 cursor-default bg-[#FAFBFD] dark:bg-slate-800/40'
+                        : isChecked
+                        ? 'bg-[rgba(24,144,255,0.06)] cursor-pointer'
+                        : 'hover:bg-[#F8FAFB] dark:hover:bg-slate-800 cursor-pointer'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <UserAvatar user={u} account={u.account} size="xs" shape="circle" />
+                      <div className="min-w-0">
+                        <div className="text-[12.5px] font-semibold text-[#1D202A] dark:text-slate-100 truncate leading-tight flex items-center gap-1.5">
+                          <span className="truncate">{u.name || u.account}</span>
+                          {isInRoom ? (
+                            <span className="px-1.5 py-0.5 rounded-full bg-[rgba(10,177,133,0.14)] text-[#088E6A] dark:text-emerald-300 text-[9.5px] font-semibold shrink-0">
+                              Đang họp
+                            </span>
+                          ) : isAlreadyAllowed ? (
+                            <span className="px-1.5 py-0.5 rounded-full bg-[rgba(24,144,255,0.12)] text-[#1890FF] text-[9.5px] font-semibold shrink-0">
+                              Đã mời
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="text-[11px] text-[#838899] truncate leading-tight">
+                          @{u.account}
+                          {u.specializations?.length ? ` · ${u.specializations.join(', ')}` : ''}
+                        </div>
+                      </div>
+                    </div>
+
+                    {!isInRoom && (
+                      <span
+                        className={`w-4.5 h-4.5 rounded-[5px] border flex items-center justify-center shrink-0 transition ${
+                          isChecked
+                            ? 'bg-[#1890FF] border-[#1890FF] text-white'
+                            : 'border-[#C7CBD6] dark:border-slate-600'
+                        }`}
+                      >
+                        {isChecked && <Check className="w-3 h-3" />}
+                      </span>
+                    )}
+                  </button>
+                );
+              })
+            ) : (
+              <div className="py-6 text-center text-[12px] text-[#838899]">
+                Không tìm thấy thành viên phù hợp
+              </div>
+            )}
+          </div>
+        </div>
+      </Modal>
+    );
+  })();
 
   // =========================================================================
   // ACTIVE ROOM VIEW — Matching reference layout 100% with Saho Figma tokens
@@ -1437,23 +1946,26 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               </SahoStatusTag>
             )}
 
-            <SahoTooltip content="Sao chép link mời họp" placement="bottom">
+            {(activeRoom.isPrivate || activeRoomSchedule?.schedule.isPrivate) && (
+              <SahoTooltip
+                content="Phòng họp riêng tư — chỉ thành viên được mời mới có thể tham gia"
+                placement="bottom"
+              >
+                <span className="h-7 px-2 rounded-[6px] bg-[rgba(245,158,11,0.12)] border border-[#F59E0B]/35 text-[#B45309] dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0">
+                  <Lock className="w-3 h-3" />
+                  <span className="hidden md:inline">Private</span>
+                </span>
+              </SahoTooltip>
+            )}
+
+            <SahoTooltip content="Mời thành viên tham gia phòng họp" placement="bottom">
               <button
                 type="button"
-                onClick={() => handleCopyRoomLink(activeRoom.id)}
-                className="h-7 px-2.5 rounded-[6px] bg-[#F3F4F7] dark:bg-slate-800 hover:bg-[rgba(24,144,255,0.12)] text-[#838899] hover:text-[#1890FF] text-[11.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer"
+                onClick={handleOpenInviteModal}
+                className="h-7 px-2.5 rounded-[6px] bg-[rgba(24,144,255,0.10)] hover:bg-[rgba(24,144,255,0.18)] border border-[#1890FF]/25 text-[#1890FF] text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer active:scale-95"
               >
-                {copiedRoomId === activeRoom.id ? (
-                  <>
-                    <Check className="w-3 h-3 text-[#0AB185]" />
-                    <span className="text-[#0AB185]">Đã chép link</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3 h-3" />
-                    <span className="hidden sm:inline">Copy link</span>
-                  </>
-                )}
+                <UserPlus className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Invite</span>
               </button>
             </SahoTooltip>
 
@@ -1857,22 +2369,69 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                   </motion.div>
                   )}
 
-                  {/* BOTTOM COMPACT BENTO STRIP (2nd person in 2-person call, others during screen share, 3rd+ screen sharers, Raised Hand auto-first!) */}
-                  <AnimatePresence initial={false}>
-                    {bottomStripPeers.length > 0 && (
-                      <motion.div
-                        key="bento-bottom-strip"
-                        layout
-                        initial={{ opacity: 0, y: 14 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: 14 }}
-                        transition={FACETIME_SPRING}
-                        className={`shrink-0 flex items-center gap-2 sm:gap-2.5 py-0.5 px-0.5 overflow-x-auto no-scrollbar ${
-                          bottomStripPeers.length <= 4 ? 'sm:overflow-visible' : ''
-                        }`}
-                      >
-                        <AnimatePresence mode="popLayout" initial={false}>
-                          {bottomStripPeers.map((bp) => {
+                  {/* BOTTOM COMPACT BENTO STRIP (collapsible via sleek chevron button to maximize Whiteboard / Main Stage space!) */}
+                  {bottomStripPeers.length > 0 && (
+                    <div className="shrink-0 flex flex-col items-center">
+                      {/* Sleek Toggle Handle Bar */}
+                      <div className="flex items-center justify-center w-full -mt-1 mb-0.5">
+                        <SahoTooltip
+                          content={
+                            isBottomStripCollapsed
+                              ? `Hiện hàng thành viên (${bottomStripPeers.length})`
+                              : 'Ẩn hàng thành viên để mở rộng khung chính'
+                          }
+                          placement="top"
+                        >
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setIsBottomStripCollapsed((prev) => !prev);
+                            }}
+                            aria-label={
+                              isBottomStripCollapsed
+                                ? 'Hiện hàng thành viên'
+                                : 'Ẩn hàng thành viên'
+                            }
+                            className={`inline-flex items-center gap-1.5 h-5 px-3 rounded-full border text-[11px] font-medium transition cursor-pointer shadow-2xs active:scale-95 ${
+                              isBottomStripCollapsed
+                                ? 'bg-white dark:bg-[#202124] border-[#E8E9EF] dark:border-[#3C4043] text-[#5B6070] dark:text-slate-300 hover:border-[#1890FF] hover:text-[#1890FF]'
+                                : 'bg-white/90 dark:bg-[#202124]/90 border-[#E8E9EF] dark:border-[#323438] text-[#838899] hover:border-[#1890FF] hover:text-[#1890FF]'
+                            }`}
+                          >
+                            {isBottomStripCollapsed ? (
+                              <>
+                                <ChevronUp className="w-3.5 h-3.5" />
+                                <span>Thành viên ({bottomStripPeers.length})</span>
+                                {bottomStripPeers.some((p) => p.isHandRaised) && (
+                                  <span className="w-2 h-2 rounded-full bg-[#FFA940] animate-pulse" />
+                                )}
+                              </>
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </SahoTooltip>
+                      </div>
+
+                      <AnimatePresence initial={false}>
+                        {!isBottomStripCollapsed && (
+                          <motion.div
+                            key="bento-bottom-strip"
+                            layout
+                            initial={{ opacity: 0, height: 0 }}
+                            animate={{ opacity: 1, height: 'auto' }}
+                            exit={{ opacity: 0, height: 0 }}
+                            transition={FACETIME_SPRING}
+                            className={`w-full overflow-hidden`}
+                          >
+                            <div
+                              className={`flex items-center gap-2 sm:gap-2.5 py-0.5 px-0.5 overflow-x-auto no-scrollbar ${
+                                bottomStripPeers.length <= 4 ? 'sm:overflow-visible' : ''
+                              }`}
+                            >
+                              <AnimatePresence mode="popLayout" initial={false}>
+                                {bottomStripPeers.map((bp) => {
                             const bpScreen = getScreenStreamForPeer(bp);
                             const bpCam = getCameraStreamForPeer(bp);
                             const bpUser = bp.account
@@ -2008,10 +2567,13 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                               </motion.div>
                             );
                           })}
-                        </AnimatePresence>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
+                              </AnimatePresence>
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    </div>
+                  )}
 
                   {/* FULLSCREEN FLOATING CONTROLS OVERLAY (hover/move mouse on desktop, tap on mobile; Light/Dark theme aware) */}
                   {isInFullscreen && (
@@ -3443,21 +4005,15 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
           )}
         </div>
         {summaryDetailModal}
+        {inviteModal}
       </div>
     );
   }
 
   // =========================================================================
-  // LOBBY VIEW — Clean 2-Column Layout (Left: Grouped Meeting Rows | Right: Calendar Card)
+  // LOBBY VIEW — Clean 2-Column Layout (Left: Equal Meeting Rows | Right: Calendar Card)
   // =========================================================================
   const cleanSearch = searchQuery.trim().toLowerCase();
-  const isMyTeamRoom = (room: MeetingRoomRecord) =>
-    Boolean(
-      room.roleCode &&
-      currentUser?.specializations?.some(
-        (s) => s.trim().toLowerCase() === room.roleCode!.trim().toLowerCase()
-      )
-    );
 
   const matchingRooms = rooms.filter((r) => {
     if (!cleanSearch) return true;
@@ -3473,14 +4029,46 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       (p): p is MeetingParticipant => Boolean(p && p.peerId && p.account)
     );
 
-  // Stable section grouping (NEVER moves rooms when people join/leave -> zero layout jump!)
-  const pinnedRooms = matchingRooms.filter(
-    (r) => r.isPermanent && (r.kind === 'all-hands' || isMyTeamRoom(r))
-  );
-  const pinnedIds = new Set(pinnedRooms.map((r) => r.id));
+  // Equal room sections: only Đã ghim & Phòng họp (no separate Phòng theo Team!)
+  const pinnedRooms = matchingRooms.filter((r) => Boolean(r.isPinned));
+  const regularRooms = matchingRooms.filter((r) => !r.isPinned);
 
-  const customRooms = matchingRooms.filter((r) => !r.isPermanent);
-  const otherTeamRooms = matchingRooms.filter((r) => r.isPermanent && !pinnedIds.has(r.id));
+  const canDragReorderLobby = canEditMeetingRooms && !cleanSearch && rooms.length > 1;
+
+  const handleDropRoomOnTarget = (
+    sourceId: string,
+    targetId: string,
+    position: 'before' | 'after'
+  ) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    const sourceRoom = rooms.find((r) => r.id === sourceId);
+    const targetRoom = rooms.find((r) => r.id === targetId);
+    if (!sourceRoom || !targetRoom) return;
+
+    const targetPinned = Boolean(targetRoom.isPinned);
+    const nextPinned = rooms
+      .filter((r) => r.id !== sourceId && Boolean(r.isPinned))
+      .map((r) => r.id);
+    const nextRegular = rooms
+      .filter((r) => r.id !== sourceId && !r.isPinned)
+      .map((r) => r.id);
+
+    const bucket = targetPinned ? nextPinned : nextRegular;
+    const targetIdx = bucket.indexOf(targetId);
+    if (targetIdx === -1) {
+      bucket.push(sourceId);
+    } else {
+      bucket.splice(position === 'before' ? targetIdx : targetIdx + 1, 0, sourceId);
+    }
+
+    const combinedIds = [...nextPinned, ...nextRegular];
+    const pinUpdates: Record<string, boolean> = {};
+    if (Boolean(sourceRoom.isPinned) !== targetPinned) {
+      pinUpdates[sourceId] = targetPinned;
+    }
+
+    void reorderRooms(combinedIds, { pinUpdates });
+  };
 
   // Calendar grid computation (Monday-first 7-column month view)
   const todayDate = new Date();
@@ -3511,7 +4099,10 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
 
   const selectedDateKey = getDateKey(selectedDate);
   const selectedDaySummaries = summariesByDateKey.get(selectedDateKey) || [];
-  const selectedDaySchedules = schedules
+  const visibleSchedules = schedules.filter((sc) =>
+    canUserSeeMeetingSchedule(sc, currentUser?.account)
+  );
+  const selectedDaySchedules = visibleSchedules
     .filter((sc) => doesScheduleOccurOnDate(sc, selectedDate))
     .sort((a, b) => a.startTime.localeCompare(b.startTime));
   const isSelectedSunday = selectedDate.getDay() === 0;
@@ -3526,42 +4117,60 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     </div>
   );
 
+  const isRoomCreator = (room?: Partial<MeetingRoomRecord> | null) => {
+    const creatorAcc = (room?.createdByAccount || '').trim().toLowerCase();
+    const myAcc = (currentUser?.account || '').trim().toLowerCase();
+    return Boolean(creatorAcc && creatorAcc !== 'system' && myAcc && creatorAcc === myAcc);
+  };
+
   const renderRoomRow = (room: MeetingRoomRecord, isPinnedStyle = false) => {
     const participants = getValidParticipants(room);
     const isLive = participants.length > 0;
-    const isMyTeam = isMyTeamRoom(room);
-    const canEdit = Boolean(
-      isUserAdminOrPM(currentUser) ||
-      currentUser?.role === 'Leader' ||
-      (currentUser?.account &&
-        room.createdByAccount &&
-        room.createdByAccount.toLowerCase() === currentUser.account.toLowerCase())
-    );
-    const canDelete = !room.isPermanent && canEdit;
+    const isPinned = Boolean(room.isPinned);
+    const isOwner = isRoomCreator(room);
+    const roomAccess = canUserAccessMeetingRoom(room, currentUser?.account, schedules, nowClockMs);
+    const isLockedByPrivateMeeting = !roomAccess.allowed && Boolean(roomAccess.lockedByPrivateSchedule);
+    const canPin = canEditMeetingRooms;
+    const canEdit = canEditMeetingRooms || isOwner;
+    const canDelete = canDeleteMeetingRooms || isOwner;
     const linkedMs = room.relatedMilestoneId ? milestonesByIdMap.get(room.relatedMilestoneId) : undefined;
+    const isDraggingThis = draggingRoomId === room.id;
+    const dropIndicator =
+      dragOverRoom && dragOverRoom.roomId === room.id && draggingRoomId && draggingRoomId !== room.id
+        ? dragOverRoom.position
+        : null;
 
-    // Soft tinted icon square on the left (matching reference row cards)
+    // Unified clean room icon badge
     const iconBadge =
       room.kind === 'all-hands' ? (
         <div className="w-10 h-10 rounded-[10px] bg-[rgba(114,46,209,0.12)] dark:bg-purple-950/60 text-[#722ED1] dark:text-purple-300 flex items-center justify-center shrink-0">
           <Users className="w-4.5 h-4.5" />
         </div>
-      ) : !room.isPermanent || room.kind === 'urgent' || room.kind === 'transfer' ? (
-        <div className="w-10 h-10 rounded-[10px] bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/60 text-[#1890FF] dark:text-sky-300 flex items-center justify-center shrink-0">
-          <Video className="w-4.5 h-4.5" />
+      ) : room.roleCode ? (
+        <div className="w-10 h-10 rounded-[10px] bg-[rgba(24,144,255,0.10)] dark:bg-sky-950/60 text-[#1890FF] dark:text-sky-300 flex items-center justify-center shrink-0 text-[11px] font-bold tracking-tight">
+          {room.roleCode.slice(0, 4)}
         </div>
       ) : (
-        <div
-          className={`w-10 h-10 rounded-[10px] flex items-center justify-center shrink-0 text-[11px] font-bold tracking-tight ${isMyTeam
-            ? 'bg-[rgba(10,177,133,0.14)] text-[#088E6A] dark:text-emerald-300'
-            : 'bg-[rgba(24,144,255,0.10)] text-[#1890FF] dark:text-sky-300'
-            }`}
-        >
-          {(room.roleCode || 'TM').slice(0, 4)}
+        <div className="w-10 h-10 rounded-[10px] bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/60 text-[#1890FF] dark:text-sky-300 flex items-center justify-center shrink-0">
+          <Video className="w-4.5 h-4.5" />
         </div>
       );
 
     const roomMenuItems: ActionMenuItem[] = [
+      ...(canPin
+        ? [
+          {
+            key: 'pin',
+            label: isPinned ? 'Bỏ ghim phòng' : 'Ghim phòng lên đầu',
+            icon: isPinned ? (
+              <PinOff className="w-3.5 h-3.5 text-[#838899]" />
+            ) : (
+              <Pin className="w-3.5 h-3.5 text-[#1890FF]" />
+            ),
+            onClick: () => togglePinRoom(room.id),
+          },
+        ]
+        : []),
       {
         key: 'info',
         label: 'Xem thông tin phòng',
@@ -3613,24 +4222,85 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     return (
       <div
         key={room.id}
-        className={`relative bg-white dark:bg-slate-900 border rounded-[12px] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-all duration-200 hover:shadow-[0_4px_14px_rgba(29,32,42,0.06)] ${isLive
-          ? 'border-[#0AB185]/65 ring-1 ring-[#0AB185]/15'
-          : isPinnedStyle
+        draggable={canDragReorderLobby}
+        onDragStart={(e) => {
+          if (!canDragReorderLobby) return;
+          setDraggingRoomId(room.id);
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', room.id);
+        }}
+        onDragOver={(e) => {
+          if (!draggingRoomId || draggingRoomId === room.id) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          const rect = e.currentTarget.getBoundingClientRect();
+          const pos: 'before' | 'after' =
+            e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+          if (
+            !dragOverRoom ||
+            dragOverRoom.roomId !== room.id ||
+            dragOverRoom.position !== pos
+          ) {
+            setDragOverRoom({ roomId: room.id, position: pos });
+          }
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+          if (dragOverRoom?.roomId === room.id) {
+            setDragOverRoom(null);
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          const sourceId = draggingRoomId || e.dataTransfer.getData('text/plain');
+          const pos =
+            dragOverRoom && dragOverRoom.roomId === room.id ? dragOverRoom.position : 'after';
+          setDraggingRoomId(null);
+          setDragOverRoom(null);
+          if (sourceId && sourceId !== room.id) {
+            handleDropRoomOnTarget(sourceId, room.id, pos);
+          }
+        }}
+        onDragEnd={() => {
+          setDraggingRoomId(null);
+          setDragOverRoom(null);
+        }}
+        className={`group/room relative bg-white dark:bg-slate-900 border rounded-[12px] px-3.5 sm:px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-all duration-150 hover:shadow-[0_4px_14px_rgba(29,32,42,0.06)] ${
+          isDraggingThis
+            ? 'opacity-45 scale-[0.99] border-[#1890FF] border-dashed'
+            : isLive
+            ? 'border-[#0AB185]/65 ring-1 ring-[#0AB185]/15'
+            : isPinnedStyle
             ? 'border-[#1890FF]/40 hover:border-[#1890FF]'
             : 'border-[#E8E9EF] dark:border-slate-800 hover:border-[#40A9FF]'
-          }`}
+        }`}
       >
-        {isPinnedStyle && (
-          <span
-            className="absolute -top-1.5 -left-1.5 w-5 h-5 rounded-full bg-[#1890FF] text-white flex items-center justify-center shadow-xs ring-2 ring-[#F3F4F7] dark:ring-[#141414]"
-            title="Phòng được ghim"
-          >
-            <Pin className="w-2.5 h-2.5" />
-          </span>
+        {/* Crisp Drop Line Indicator above / below */}
+        {dropIndicator === 'before' && (
+          <div className="pointer-events-none absolute -top-[6px] inset-x-2 h-[3px] rounded-full bg-[#1890FF] shadow-[0_0_8px_rgba(24,144,255,0.65)] z-20" />
+        )}
+        {dropIndicator === 'after' && (
+          <div className="pointer-events-none absolute -bottom-[6px] inset-x-2 h-[3px] rounded-full bg-[#1890FF] shadow-[0_0_8px_rgba(24,144,255,0.65)] z-20" />
         )}
 
-        {/* Left + Center: Icon + Title + Status + Metadata strip */}
-        <div className="flex items-center gap-3.5 min-w-0 flex-1">
+        {isPinnedStyle && (
+          <SahoTooltip content="Phòng được ghim" placement="top">
+            <span className="absolute -top-1.5 -left-1.5 w-5 h-5 rounded-full bg-[#1890FF] text-white flex items-center justify-center shadow-xs ring-2 ring-[#F3F4F7] dark:ring-[#141414]">
+              <Pin className="w-2.5 h-2.5" />
+            </span>
+          </SahoTooltip>
+        )}
+
+        {/* Left + Center: Drag Handle + Icon + Title + Status + Metadata strip */}
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
+          {canDragReorderLobby && (
+            <SahoTooltip content="Kéo để sắp xếp thứ tự phòng" placement="top">
+              <span className="hidden sm:inline-flex items-center justify-center w-4 h-8 -ml-1 text-[#C7CBD6] dark:text-slate-600 group-hover/room:text-[#838899] dark:group-hover/room:text-slate-400 cursor-grab active:cursor-grabbing shrink-0 transition-colors">
+                <GripVertical className="w-4 h-4" />
+              </span>
+            </SahoTooltip>
+          )}
+
           {iconBadge}
 
           <div className="min-w-0 flex-1 space-y-1">
@@ -3639,6 +4309,20 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               <h3 className="text-[13.5px] font-bold text-[#1D202A] dark:text-slate-100 leading-snug truncate max-w-full">
                 {room.title}
               </h3>
+
+              {room.isPrivate && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[rgba(245,158,11,0.14)] text-[#B45309] dark:text-amber-300 text-[11px] font-semibold shrink-0">
+                  <Lock className="w-2.5 h-2.5" />
+                  <span>Private</span>
+                </span>
+              )}
+
+              {isLockedByPrivateMeeting && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[rgba(255,77,79,0.12)] text-[#CF1322] dark:text-rose-300 text-[11px] font-semibold shrink-0">
+                  <Lock className="w-2.5 h-2.5" />
+                  <span>Đang họp riêng tư</span>
+                </span>
+              )}
 
               {isLive ? (
                 <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[rgba(10,177,133,0.14)] text-[#088E6A] dark:text-emerald-300 text-[11px] font-semibold shrink-0 transition-all duration-200">
@@ -3650,27 +4334,13 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                   Đang đóng
                 </span>
               )}
-
-              {isMyTeam && (
-                <SahoStatusTag variant="success" shape="tag" size="sm">
-                  Team của bạn
-                </SahoStatusTag>
-              )}
             </div>
 
             {/* Row 2: Inline Metadata (Category, Milestone, Description) */}
             <div className="flex items-center gap-x-3 gap-y-1 flex-wrap text-[11.5px] text-[#838899] dark:text-slate-400">
               <span className="inline-flex items-center gap-1 shrink-0">
                 <Video className="w-3 h-3 text-[#A2A6B4]" />
-                <span>
-                  {room.kind === 'all-hands'
-                    ? 'Toàn team'
-                    : !room.isPermanent || room.kind === 'urgent' || room.kind === 'transfer'
-                      ? 'Phòng họp'
-                      : room.roleCode
-                        ? `Team ${room.roleCode}`
-                        : 'Phòng họp'}
-                </span>
+                <span>Phòng họp</span>
               </span>
 
               {linkedMs && (
@@ -3755,34 +4425,53 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={() => {
-              if (room.id === activeRoomId) {
-                setIsRoomMinimized(false);
-              } else {
-                joinRoom(room.id, room);
-              }
-            }}
-            className={`h-8 px-3.5 rounded-[8px] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 transition-all duration-150 cursor-pointer active:scale-95 ${room.id === activeRoomId
-              ? 'bg-[#1890FF] hover:bg-[#40A9FF] ring-2 ring-[#1890FF]/30 shadow-[0_2px_8px_rgba(24,144,255,0.3)]'
-              : isLive
-                ? 'bg-[#0AB185] hover:bg-[#089a74] shadow-[0_2px_6px_rgba(10,177,133,0.26)]'
-                : 'bg-[#1890FF] hover:bg-[#40A9FF] shadow-[0_2px_6px_rgba(24,144,255,0.24)]'
-              }`}
+          <SahoTooltip
+            disabled={!isLockedByPrivateMeeting}
+            placement="top"
+            content={
+              roomAccess.reason ||
+              'Phòng họp đang diễn ra cuộc họp riêng tư (Private). Chỉ thành viên được mời mới có thể tham gia.'
+            }
           >
-            {room.id === activeRoomId ? (
-              <>
-                <Maximize2 className="w-3.5 h-3.5" />
-                <span>Quay lại phòng</span>
-              </>
-            ) : (
-              <>
-                <Video className="w-3.5 h-3.5" />
-                <span>{isLive ? 'Tham gia' : 'Vào phòng'}</span>
-              </>
-            )}
-          </button>
+            <button
+              type="button"
+              disabled={isLockedByPrivateMeeting}
+              onClick={() => {
+                if (isLockedByPrivateMeeting) return;
+                if (room.id === activeRoomId) {
+                  setIsRoomMinimized(false);
+                } else {
+                  joinRoom(room.id, room);
+                }
+              }}
+              className={`h-8 px-3.5 rounded-[8px] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 transition-all duration-150 ${
+                isLockedByPrivateMeeting
+                  ? 'bg-[#C7CBD6] dark:bg-slate-700 text-white/90 cursor-not-allowed pointer-events-none'
+                  : room.id === activeRoomId
+                  ? 'bg-[#1890FF] hover:bg-[#40A9FF] ring-2 ring-[#1890FF]/30 shadow-[0_2px_8px_rgba(24,144,255,0.3)] cursor-pointer active:scale-95'
+                  : isLive
+                  ? 'bg-[#0AB185] hover:bg-[#089a74] shadow-[0_2px_6px_rgba(10,177,133,0.26)] cursor-pointer active:scale-95'
+                  : 'bg-[#1890FF] hover:bg-[#40A9FF] shadow-[0_2px_6px_rgba(24,144,255,0.24)] cursor-pointer active:scale-95'
+              }`}
+            >
+              {isLockedByPrivateMeeting ? (
+                <>
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Riêng tư</span>
+                </>
+              ) : room.id === activeRoomId ? (
+                <>
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Quay lại phòng</span>
+                </>
+              ) : (
+                <>
+                  <Video className="w-3.5 h-3.5" />
+                  <span>{isLive ? 'Tham gia' : 'Vào phòng'}</span>
+                </>
+              )}
+            </button>
+          </SahoTooltip>
 
           <ActionMenu
             items={roomMenuItems}
@@ -3898,7 +4587,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
           </div>
         ) : (
           <div className="space-y-3">
-            {/* Section 1: Pinned (All-Hands + Your Team) — stable order, never jumps! */}
+            {/* Section 1: Pinned Rooms (any room can be pinned/unpinned & dragged to reorder!) */}
             {pinnedRooms.length > 0 && (
               <div className="space-y-2.5">
                 {renderSectionDivider('Đã ghim')}
@@ -3906,19 +4595,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               </div>
             )}
 
-            {/* Section 2: Custom Rooms (deletable) */}
-            {customRooms.length > 0 && (
+            {/* Section 2: All Equal Meeting Rooms (drag & drop to reorder or drag into Đã ghim) */}
+            {regularRooms.length > 0 && (
               <div className="space-y-2.5">
-                {renderSectionDivider('Phòng họp')}
-                {customRooms.map((room) => renderRoomRow(room, false))}
-              </div>
-            )}
-
-            {/* Section 3: Other Permanent Team Rooms */}
-            {otherTeamRooms.length > 0 && (
-              <div className="space-y-2.5">
-                {renderSectionDivider('Phòng theo Team')}
-                {otherTeamRooms.map((room) => renderRoomRow(room, false))}
+                {pinnedRooms.length > 0 && renderSectionDivider('Phòng họp')}
+                {regularRooms.map((room) => renderRoomRow(room, false))}
               </div>
             )}
           </div>
@@ -4001,7 +4682,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                 const isSelected = isSameCalendarDay(cell.date, selectedDate);
                 const isSunday = cell.date.getDay() === 0;
                 const hasSummary = (summariesByDateKey.get(key)?.length || 0) > 0;
-                const hasBookedSchedule = schedules.some((sc) =>
+                const hasBookedSchedule = visibleSchedules.some((sc) =>
                   doesScheduleOccurOnDate(sc, cell.date)
                 );
 
@@ -4108,12 +4789,34 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                       sc.createdByAccount.toLowerCase() === currentUser.account.toLowerCase())
                   );
                   const occurrenceState = sc.completedOccurrences?.[selectedDateKey] || null;
-                  const isCompleted = occurrenceState?.status === 'completed';
+                  const targetRoomLiveCount = Object.keys(targetRoom?.participants || {}).length;
+                  const todayDateKeyNow = getDateKey(new Date(nowClockMs));
+                  const [endH, endM] = (sc.endTime || '23:59').split(':').map(Number);
+                  const schedEndMs = new Date(
+                    selectedDate.getFullYear(),
+                    selectedDate.getMonth(),
+                    selectedDate.getDate(),
+                    Number.isFinite(endH) ? endH : 23,
+                    Number.isFinite(endM) ? endM : 59,
+                    0,
+                    0
+                  ).getTime();
+                  const hasAnyAttendee = Boolean(
+                    occurrenceState?.attended && Object.keys(occurrenceState.attended).length > 0
+                  );
+                  const isExpiredWithoutJoin =
+                    occurrenceState?.status !== 'completed' &&
+                    occurrenceState?.status !== 'in-progress' &&
+                    !hasAnyAttendee &&
+                    nowClockMs >= schedEndMs &&
+                    (selectedDateKey < todayDateKeyNow || targetRoomLiveCount === 0);
+                  const isCompleted =
+                    occurrenceState?.status === 'completed' || isExpiredWithoutJoin;
+                  const canEndThisSchedule = canEndSchedule(sc);
                   const activeMatchForCard =
-                    !isCompleted && selectedDateKey === getDateKey(new Date(nowClockMs))
+                    !isCompleted && selectedDateKey === todayDateKeyNow
                       ? getActiveScheduleForRoom(sc.roomId, [sc], nowClockMs)
                       : null;
-                  const targetRoomLiveCount = Object.keys(targetRoom?.participants || {}).length;
                   const isLiveInProgress =
                     !isCompleted &&
                     (occurrenceState?.status === 'in-progress' ||
@@ -4152,8 +4855,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                     >
                       {/* Row 1: Meeting Topic + Subtle Actions */}
                       <div className="flex items-start justify-between gap-2">
-                        <h4 className="text-[13.5px] font-bold text-[#1D202A] dark:text-slate-100 leading-snug line-clamp-1">
-                          {sc.topic}
+                        <h4 className="text-[13.5px] font-bold text-[#1D202A] dark:text-slate-100 leading-snug line-clamp-1 flex items-center gap-1.5 min-w-0">
+                          {sc.isPrivate && (
+                            <Lock className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                          )}
+                          <span className="truncate">{sc.topic}</span>
                         </h4>
                         {canManageSchedule && (
                           <div className="flex items-center gap-0.5 shrink-0 -mt-0.5 -mr-1">
@@ -4278,26 +4984,28 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
 
                           {!isCompleted ? (
                             <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  confirmDialog({
-                                    title: 'Kết thúc lịch họp',
-                                    message: linkedSummary
-                                      ? `Đánh dấu cuộc họp "${sc.topic}" đã kết thúc? Hệ thống sẽ tự động gắn biên bản họp AI lúc ${formatMessageTime(linkedSummary.createdAt)} vào lịch họp này.`
-                                      : `Đánh dấu cuộc họp "${sc.topic}" đã kết thúc? Khi có biên bản họp AI tương ứng, hệ thống sẽ tự động liên kết vào lịch này.`,
-                                    confirmText: 'Kết thúc',
-                                    onConfirm: () =>
-                                      completeSchedule(sc.id, selectedDateKey, linkedSummary?.id),
-                                  });
-                                }}
-                                title="Đánh dấu cuộc họp này đã kết thúc"
-                                className="h-8 px-2.5 rounded-[8px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#0AB185] hover:text-[#088E6A] dark:hover:text-emerald-300 text-[#5B6070] dark:text-slate-200 text-[11.5px] font-semibold inline-flex items-center gap-1 shrink-0 transition cursor-pointer active:scale-95"
-                              >
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>Kết thúc</span>
-                              </button>
+                              {canEndThisSchedule && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    confirmDialog({
+                                      title: 'Kết thúc lịch họp',
+                                      message: linkedSummary
+                                        ? `Đánh dấu cuộc họp "${sc.topic}" đã kết thúc? Hệ thống sẽ tự động gắn biên bản họp AI lúc ${formatMessageTime(linkedSummary.createdAt)} vào lịch họp này.`
+                                        : `Đánh dấu cuộc họp "${sc.topic}" đã kết thúc? Khi có biên bản họp AI tương ứng, hệ thống sẽ tự động liên kết vào lịch này.`,
+                                      confirmText: 'Kết thúc',
+                                      onConfirm: () =>
+                                        completeSchedule(sc.id, selectedDateKey, linkedSummary?.id),
+                                    });
+                                  }}
+                                  title="Đánh dấu cuộc họp này đã kết thúc"
+                                  className="h-8 px-2.5 rounded-[8px] bg-white dark:bg-slate-800 border border-[#E8E9EF] dark:border-slate-700 hover:border-[#0AB185] hover:text-[#088E6A] dark:hover:text-emerald-300 text-[#5B6070] dark:text-slate-200 text-[11.5px] font-semibold inline-flex items-center gap-1 shrink-0 transition cursor-pointer active:scale-95"
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>Kết thúc</span>
+                                </button>
+                              )}
 
                               <button
                                 type="button"
@@ -4518,16 +5226,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         const liveDetailRoom = detailRoom
           ? rooms.find((r) => r.id === detailRoom.id) || detailRoom
           : null;
-        const detailCanEdit = Boolean(
-          liveDetailRoom &&
-          (isUserAdminOrPM(currentUser) ||
-            currentUser?.role === 'Leader' ||
-            (currentUser?.account &&
-              liveDetailRoom.createdByAccount &&
-              liveDetailRoom.createdByAccount.toLowerCase() ===
-              currentUser.account.toLowerCase()))
-        );
-        const detailCanDelete = Boolean(liveDetailRoom && !liveDetailRoom.isPermanent && detailCanEdit);
+        const isDetailOwner = isRoomCreator(liveDetailRoom);
+        const detailCanEdit = Boolean(liveDetailRoom && (canEditMeetingRooms || isDetailOwner));
+        const detailCanDelete = Boolean(liveDetailRoom && (canDeleteMeetingRooms || isDetailOwner));
 
         return (
           <MeetingRoomDetailModal
@@ -4535,6 +5236,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             onClose={() => setDetailRoom(null)}
             schedules={schedules}
             users={users}
+            currentUserAccount={currentUser?.account}
             initialDate={selectedDate}
             canEdit={detailCanEdit}
             canDelete={detailCanDelete}
@@ -4565,8 +5267,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         isOpen={Boolean(editingRoom)}
         onClose={() => setEditingRoom(null)}
         title="Chỉnh sửa phòng họp"
-        description="Cập nhật tên và mô tả hiển thị của phòng họp"
-        size="sm"
+        description="Cập nhật tên, mô tả và quyền riêng tư của phòng họp"
+        size="md"
         footer={
           <div className="flex items-center justify-end gap-2 w-full">
             <button
@@ -4615,6 +5317,36 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               placeholder="Ghi ngắn gọn mục đích hoặc nội dung cuộc họp..."
               className="w-full rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-[12px] text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:outline-none focus:border-[#1890FF]"
             />
+          </div>
+
+          <div className="p-3 rounded-[10px] border border-[#E8E9EF] dark:border-slate-700 bg-[#FAFBFD] dark:bg-slate-800/40 space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <Lock className="w-4 h-4 text-[#D97706] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-semibold text-[#1D202A] dark:text-slate-100 leading-tight">
+                    Phòng họp riêng tư (Private)
+                  </div>
+                  <div className="text-[11px] text-[#838899] leading-snug mt-0.5">
+                    Chỉ người tạo và thành viên được mời mới thấy và vào phòng này
+                  </div>
+                </div>
+              </div>
+              <SahoToggle
+                size="sm"
+                checked={editRoomPrivate}
+                onChange={setEditRoomPrivate}
+              />
+            </div>
+
+            {editRoomPrivate &&
+              renderPrivateAllowlistPicker({
+                selectedAccounts: editRoomAllowedAccounts,
+                setSelectedAccounts: setEditRoomAllowedAccounts,
+                search: editRoomMemberSearch,
+                setSearch: setEditRoomMemberSearch,
+                ownerAccount: editingRoom?.createdByAccount,
+              })}
           </div>
         </form>
       </Modal>
@@ -4674,6 +5406,36 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               placeholder="Ghi ngắn gọn nội dung cần chốt trong buổi họp..."
               className="w-full rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-[12px] text-[#1D202A] dark:text-slate-100 placeholder-[#838899] focus:outline-none focus:border-[#1890FF]"
             />
+          </div>
+
+          <div className="p-3 rounded-[10px] border border-[#E8E9EF] dark:border-slate-700 bg-[#FAFBFD] dark:bg-slate-800/40 space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <Lock className="w-4 h-4 text-[#D97706] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-semibold text-[#1D202A] dark:text-slate-100 leading-tight">
+                    Phòng họp riêng tư (Private)
+                  </div>
+                  <div className="text-[11px] text-[#838899] leading-snug mt-0.5">
+                    Chỉ người tạo và thành viên được mời mới thấy và vào phòng này
+                  </div>
+                </div>
+              </div>
+              <SahoToggle
+                size="sm"
+                checked={newRoomPrivate}
+                onChange={setNewRoomPrivate}
+              />
+            </div>
+
+            {newRoomPrivate &&
+              renderPrivateAllowlistPicker({
+                selectedAccounts: newRoomAllowedAccounts,
+                setSelectedAccounts: setNewRoomAllowedAccounts,
+                search: newRoomMemberSearch,
+                setSearch: setNewRoomMemberSearch,
+                ownerAccount: currentUser?.account,
+              })}
           </div>
         </form>
       </Modal>

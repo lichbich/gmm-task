@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { AppProvider, useApp } from '../context/AppContext';
 import { MeetingProvider } from '../context/MeetingContext';
+import { isUserAdminOrPO } from '../types/task';
 import { Header, MainSectionType, UserSubTabType } from './Header';
 import { Sidebar } from './Sidebar';
 import { SahoToaster } from './common/SahoToast';
@@ -117,8 +118,14 @@ function MainApp() {
   const [activeAwardsSubTab, setActiveAwardsSubTab] = useState<'LEADERBOARD' | 'BONUS_MINUS'>(
     getInitialAwardsSubTab
   );
-  const effectiveUserSubTab: UserSubTabType =
-    authSession?.role === 'Admin' ? activeUserSubTab : 'USERS';
+  const canManagePermissions =
+    isUserAdminOrPO(authSession) || hasPermission('permissions_manage', authSession);
+  const resolveAllowedUserSubTab = (tab: UserSubTabType): UserSubTabType => {
+    if (authSession?.role === 'Admin') return tab;
+    if (tab === 'PERMISSIONS' && canManagePermissions) return 'PERMISSIONS';
+    return 'USERS';
+  };
+  const effectiveUserSubTab: UserSubTabType = resolveAllowedUserSubTab(activeUserSubTab);
   const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set([getInitialTaskTab()]));
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
@@ -188,15 +195,18 @@ function MainApp() {
     weeklyArchivesRef.current = weeklyArchives;
   }, [weeklyArchives]);
 
-  // Show What's New modal ONCE per app version on first visit after login
+  // Show What's New modal ONCE per app version — strictly AFTER authenticated workspace is revealed (never on Login page)
+  const isAuthenticatedWorkspaceReady = Boolean(
+    authSession?.account &&
+      workspaceRevealed &&
+      !loginOverlayActive &&
+      !isAuthHandoffInProgress
+  );
+
   useEffect(() => {
-    if (
-      typeof window === 'undefined' ||
-      !authSession ||
-      !workspaceRevealed ||
-      loginOverlayActive ||
-      isAuthHandoffInProgress
-    ) {
+    if (typeof window === 'undefined') return;
+    if (!isAuthenticatedWorkspaceReady) {
+      setIsWhatsNewOpen(false);
       return;
     }
     if (hasSeenCurrentWhatsNew()) return;
@@ -204,9 +214,9 @@ function MainApp() {
     const timer = setTimeout(() => {
       markCurrentWhatsNewSeen();
       setIsWhatsNewOpen(true);
-    }, 550);
+    }, 650);
     return () => clearTimeout(timer);
-  }, [authSession, workspaceRevealed, loginOverlayActive, isAuthHandoffInProgress]);
+  }, [isAuthenticatedWorkspaceReady]);
 
   const handleOpenTaskModal = (
     task?: Task,
@@ -426,7 +436,7 @@ function MainApp() {
   };
 
   const handleSetActiveUserSubTab = (subTab: UserSubTabType) => {
-    const resolved: UserSubTabType = authSession?.role === 'Admin' ? subTab : 'USERS';
+    const resolved: UserSubTabType = resolveAllowedUserSubTab(subTab);
     setSelectedTicketIdForView(null);
     setActiveMainSection('users');
     setActiveUserSubTab(resolved);
@@ -560,7 +570,7 @@ function MainApp() {
         setActiveTaskTab(parsed.taskTab);
       }
       if (parsed.userSubTab) {
-        setActiveUserSubTab(authSession.role === 'Admin' ? parsed.userSubTab : 'USERS');
+        setActiveUserSubTab(resolveAllowedUserSubTab(parsed.userSubTab));
       }
       if (parsed.taskTab === 'awards') {
         setActiveAwardsSubTab(parsed.awardsSubTab === 'BONUS_MINUS' ? 'BONUS_MINUS' : 'LEADERBOARD');
@@ -983,14 +993,16 @@ function MainApp() {
             onClose={() => setReportingTask(null)}
           />
 
-          {/* What's New Release Highlights Modal (auto-opens once per version) */}
-          <WhatsNewModal
-            isOpen={isWhatsNewOpen}
-            onClose={() => {
-              markCurrentWhatsNewSeen();
-              setIsWhatsNewOpen(false);
-            }}
-          />
+          {/* What's New Release Highlights Modal (strictly inside authenticated workspace, auto-opens once per version) */}
+          {isAuthenticatedWorkspaceReady && (
+            <WhatsNewModal
+              isOpen={isWhatsNewOpen}
+              onClose={() => {
+                markCurrentWhatsNewSeen();
+                setIsWhatsNewOpen(false);
+              }}
+            />
+          )}
 
           {/* System-wide Global Search Command Palette (Ctrl + K — isolated state for zero MainApp re-render!) */}
           <GlobalSearchModal

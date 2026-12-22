@@ -1,8 +1,9 @@
 // Application Version & Build Identification
 
-export const APP_VERSION = '3.2.1';
-export const APP_RELEASE_DATE = '13/12/2026';
-export const APP_RELEASE_NOTE = 'Đổi mới quản lý Main task và Subtask, tổng hợp Effort từ Subtask, cảnh báo chia lại effort cũ, Add to Main task và sửa điều hướng Back/Forward.';
+export const APP_VERSION = '3.3.0';
+export const APP_RELEASE_DATE = '22/12/2026';
+export const APP_RELEASE_NOTE =
+  'Ra mắt Phòng Họp Trực Tuyến (Bento layout, RNNoise, Chia sẻ màn hình, Bảng vẽ cộng tác Whiteboard, AI Record & Biên bản họp, Book meeting tự động tạo task 100%, Phòng Private & Invite) và Tìm kiếm toàn hệ thống Ctrl+K.';
 
 export const BUILD_ID = `saho-v${APP_VERSION}`;
 

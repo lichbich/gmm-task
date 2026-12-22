@@ -4,6 +4,7 @@ import React, { useMemo, useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { useMeeting } from '../context/MeetingContext';
 import { MeetingRoomRecord } from '../types/meeting';
+import { isUserAdminOrPO } from '../types/task';
 import { GMMLogo } from './common/GMMLogo';
 import { UserAvatar } from './common/UserAvatar';
 import {
@@ -27,6 +28,9 @@ import {
   MicOff,
   Monitor,
   Hand,
+  Pin,
+  GripVertical,
+  Lock,
   X,
 } from 'lucide-react';
 
@@ -91,9 +95,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     connectionState,
     speakingPeerIds,
     joinRoom,
+    reorderRooms,
   } = useMeeting();
   const canUseAI = isUserAllowedAI(currentUser, 'assistant');
   const canUseMeetings = hasPermission('meeting_access', currentUser);
+  const canEditMeetingRooms =
+    isUserAdminOrPO(currentUser) || hasPermission('meeting_edit', currentUser);
 
   // Expand/collapse state for the Discord-style child rooms tree under Phòng Họp
   const [meetingsTreeExpanded, setMeetingsTreeExpanded] = useState<boolean>(() => {
@@ -138,24 +145,49 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return map;
   }, [users]);
 
-  // Stable order matching Meetings Lobby: All-Hands -> Your Team -> Custom rooms -> Other Team rooms
-  const orderedSidebarRooms = useMemo(() => {
-    const mySpecs = new Set(
-      (currentUser?.specializations || []).map((s) => s.trim().toLowerCase())
-    );
-    const getPriority = (room: MeetingRoomRecord): number => {
-      if (room.kind === 'all-hands' || room.id === 'room-all-hands') return 0;
-      if (room.roleCode && mySpecs.has(room.roleCode.trim().toLowerCase())) return 1;
-      if (!room.isPermanent) return 2;
-      return 3;
-    };
-    return [...rooms].sort((a, b) => {
-      const pa = getPriority(a);
-      const pb = getPriority(b);
-      if (pa !== pb) return pa - pb;
-      return 0;
-    });
-  }, [rooms, currentUser?.specializations]);
+  // Sidebar mirrors the exact universal room order from MeetingContext (pinned first -> custom sortOrder)
+  const orderedSidebarRooms = rooms;
+
+  const [draggingSidebarRoomId, setDraggingSidebarRoomId] = useState<string | null>(null);
+  const [dragOverSidebarRoom, setDragOverSidebarRoom] = useState<{
+    roomId: string;
+    position: 'before' | 'after';
+  } | null>(null);
+
+  const handleSidebarDropRoom = (
+    sourceId: string,
+    targetId: string,
+    position: 'before' | 'after'
+  ) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    const sourceRoom = rooms.find((r) => r.id === sourceId);
+    const targetRoom = rooms.find((r) => r.id === targetId);
+    if (!sourceRoom || !targetRoom) return;
+
+    const targetPinned = Boolean(targetRoom.isPinned);
+    const nextPinned = rooms
+      .filter((r) => r.id !== sourceId && Boolean(r.isPinned))
+      .map((r) => r.id);
+    const nextRegular = rooms
+      .filter((r) => r.id !== sourceId && !r.isPinned)
+      .map((r) => r.id);
+
+    const bucket = targetPinned ? nextPinned : nextRegular;
+    const targetIdx = bucket.indexOf(targetId);
+    if (targetIdx === -1) {
+      bucket.push(sourceId);
+    } else {
+      bucket.splice(position === 'before' ? targetIdx : targetIdx + 1, 0, sourceId);
+    }
+
+    const combinedIds = [...nextPinned, ...nextRegular];
+    const pinUpdates: Record<string, boolean> = {};
+    if (Boolean(sourceRoom.isPinned) !== targetPinned) {
+      pinUpdates[sourceId] = targetPinned;
+    }
+
+    void reorderRooms(combinedIds, { pinUpdates });
+  };
 
   const handleQuickJoinMeetingRoom = (room: MeetingRoomRecord) => {
     if (connectionState === 'connecting') return;
@@ -233,6 +265,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   ];
 
   const isAdmin = currentUser?.role === 'Admin';
+  const canManagePermissions =
+    isUserAdminOrPO(currentUser) || hasPermission('permissions_manage', currentUser);
   const systemSubTabs: {
     id: UserSubTabType;
     label: string;
@@ -250,6 +284,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             label: 'Role & Chuyên môn',
             Icon: Shield,
           },
+        ]
+      : []),
+    ...(canManagePermissions
+      ? [
           {
             id: 'PERMISSIONS' as UserSubTabType,
             label: 'Phân quyền',
@@ -504,18 +542,86 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             const isActiveRoom = participantsList.length > 0 || isCurrentRoom;
                             const isViewingRoom =
                               activeMainSection === 'meetings' && isCurrentRoom && !isRoomMinimized;
+                            const isDraggingThis = draggingSidebarRoomId === room.id;
+                            const dropLine =
+                              dragOverSidebarRoom &&
+                              dragOverSidebarRoom.roomId === room.id &&
+                              draggingSidebarRoomId &&
+                              draggingSidebarRoomId !== room.id
+                                ? dragOverSidebarRoom.position
+                                : null;
 
                             return (
-                              <div key={room.id} className="space-y-0.5">
+                              <div
+                                key={room.id}
+                                draggable={canEditMeetingRooms && orderedSidebarRooms.length > 1}
+                                onDragStart={(e) => {
+                                  if (!canEditMeetingRooms || orderedSidebarRooms.length <= 1) return;
+                                  setDraggingSidebarRoomId(room.id);
+                                  e.dataTransfer.effectAllowed = 'move';
+                                  e.dataTransfer.setData('text/plain', room.id);
+                                }}
+                                onDragOver={(e) => {
+                                  if (!draggingSidebarRoomId || draggingSidebarRoomId === room.id) {
+                                    return;
+                                  }
+                                  e.preventDefault();
+                                  e.dataTransfer.dropEffect = 'move';
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  const pos: 'before' | 'after' =
+                                    e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                                  if (
+                                    !dragOverSidebarRoom ||
+                                    dragOverSidebarRoom.roomId !== room.id ||
+                                    dragOverSidebarRoom.position !== pos
+                                  ) {
+                                    setDragOverSidebarRoom({ roomId: room.id, position: pos });
+                                  }
+                                }}
+                                onDragLeave={(e) => {
+                                  if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                                  if (dragOverSidebarRoom?.roomId === room.id) {
+                                    setDragOverSidebarRoom(null);
+                                  }
+                                }}
+                                onDrop={(e) => {
+                                  e.preventDefault();
+                                  const sourceId =
+                                    draggingSidebarRoomId || e.dataTransfer.getData('text/plain');
+                                  const pos =
+                                    dragOverSidebarRoom && dragOverSidebarRoom.roomId === room.id
+                                      ? dragOverSidebarRoom.position
+                                      : 'after';
+                                  setDraggingSidebarRoomId(null);
+                                  setDragOverSidebarRoom(null);
+                                  if (sourceId && sourceId !== room.id) {
+                                    handleSidebarDropRoom(sourceId, room.id, pos);
+                                  }
+                                }}
+                                onDragEnd={() => {
+                                  setDraggingSidebarRoomId(null);
+                                  setDragOverSidebarRoom(null);
+                                }}
+                                className={`relative space-y-0.5 transition-opacity ${
+                                  isDraggingThis ? 'opacity-40' : ''
+                                }`}
+                              >
+                                {dropLine === 'before' && (
+                                  <div className="pointer-events-none absolute -top-[1px] inset-x-1 h-[2px] rounded-full bg-[#1890FF] z-20" />
+                                )}
+                                {dropLine === 'after' && (
+                                  <div className="pointer-events-none absolute -bottom-[1px] inset-x-1 h-[2px] rounded-full bg-[#1890FF] z-20" />
+                                )}
+
                                 <button
                                   type="button"
                                   onClick={() => handleQuickJoinMeetingRoom(room)}
                                   title={
                                     isCurrentRoom
-                                      ? `${room.title} (Đang tham gia — bấm để mở phòng)`
+                                      ? `${room.title} (Đang tham gia — bấm để mở phòng, kéo để đổi vị trí)`
                                       : participantsList.length > 0
-                                      ? `${room.title} (${participantsList.length} người đang họp — bấm để vào nhanh)`
-                                      : `${room.title} — bấm để vào phòng nhanh`
+                                      ? `${room.title} (${participantsList.length} người đang họp — bấm để vào nhanh, kéo để đổi vị trí)`
+                                      : `${room.title} — bấm để vào phòng nhanh, kéo để đổi vị trí`
                                   }
                                   className={`w-full h-[30px] px-2 rounded-[7px] flex items-center justify-between gap-1.5 text-[12.5px] transition-all duration-150 cursor-pointer group ${
                                     isViewingRoom
@@ -527,7 +633,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                       : 'text-[#838899] dark:text-[#9AA0A6] font-normal hover:bg-[rgba(73,82,106,0.05)] dark:hover:bg-[#292A2D] hover:text-[#1D202A] dark:hover:text-[#E8EAED]'
                                   }`}
                                 >
-                                  <div className="flex items-center gap-1.5 min-w-0">
+                                  <div className="flex items-center gap-1 min-w-0">
+                                    {canEditMeetingRooms && orderedSidebarRooms.length > 1 && (
+                                      <GripVertical className="w-3 h-3 -ml-1 text-[#C7CBD6] dark:text-slate-600 opacity-0 group-hover:opacity-100 shrink-0 transition-opacity cursor-grab" />
+                                    )}
+                                    {room.isPinned && (
+                                      <Pin className="w-2.5 h-2.5 text-[#1890FF] shrink-0" />
+                                    )}
+                                    {room.isPrivate && (
+                                      <Lock className="w-2.5 h-2.5 text-[#D97706] shrink-0" />
+                                    )}
                                     <span className="truncate leading-tight">{room.title}</span>
                                   </div>
 
@@ -681,7 +796,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="space-y-1">
                 {systemSubTabs.map((item) => {
                   const IconComp = item.Icon;
-                  const resolvedActiveTab = isAdmin ? activeUserSubTab : 'USERS';
+                  const resolvedActiveTab = isAdmin
+                    ? activeUserSubTab
+                    : canManagePermissions && activeUserSubTab === 'PERMISSIONS'
+                    ? 'PERMISSIONS'
+                    : 'USERS';
                   const isActive =
                     activeMainSection === 'users' && resolvedActiveTab === item.id;
 

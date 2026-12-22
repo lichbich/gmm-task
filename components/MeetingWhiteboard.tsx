@@ -127,7 +127,7 @@ const TOOL_GROUPS: { key: string; items: ToolDef[] }[] = [
     items: [
       { id: 'pen', label: 'Bút vẽ', shortcut: 'P', icon: Pencil },
       { id: 'highlighter', label: 'Bút dạ quang', shortcut: 'M', icon: Highlighter },
-      { id: 'eraser', label: 'Tẩy đối tượng', shortcut: 'E', icon: Eraser },
+      { id: 'eraser', label: 'Tẩy từng nét', shortcut: 'E', icon: Eraser },
     ],
   },
   {
@@ -506,13 +506,18 @@ function drawWhiteboardItem(
     ctx.strokeStyle = darkBoard ? 'rgba(255,255,255,0.14)' : 'rgba(29,32,42,0.10)';
     ctx.lineWidth = 1;
     ctx.stroke();
-  } else if (item.type === 'pen' || item.type === 'highlighter') {
+  } else if (item.type === 'pen' || item.type === 'highlighter' || item.type === 'eraser') {
     const pts = item.points || [];
     if (pts.length === 0) {
       ctx.restore();
       return;
     }
-    if (item.type === 'highlighter') {
+    if (item.type === 'eraser') {
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.strokeStyle = '#000000';
+      ctx.fillStyle = '#000000';
+      ctx.lineWidth = Math.max(14, item.strokeWidth * 4.5);
+    } else if (item.type === 'highlighter') {
       ctx.globalAlpha = isHoveredForErase ? 0.18 : 0.32;
       ctx.lineWidth = Math.max(14, item.strokeWidth * 3.6);
     } else {
@@ -646,6 +651,7 @@ function hitTestItem(
   includeFilledInterior: boolean,
   ctx?: CanvasRenderingContext2D | null
 ): boolean {
+  if (item.type === 'eraser') return false;
   if (item.type === 'pen' || item.type === 'highlighter') {
     const pts = item.points || [];
     const hitR = radius + (item.type === 'highlighter' ? item.strokeWidth * 2 : item.strokeWidth / 2);
@@ -779,12 +785,18 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
   const boardRootRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const annotationCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const eraserCursorWorldRef = useRef<MeetingWhiteboardPoint | null>(null);
+  const toolRef = useRef<MeetingWhiteboardTool>('pen');
+  const strokeWidthRef = useRef<number>(4.5);
 
   const [tool, setTool] = useState<MeetingWhiteboardTool>('pen');
   const [color, setColor] = useState<string>('#1D202A');
   const [strokeWidth, setStrokeWidth] = useState<number>(4.5);
+  toolRef.current = tool;
+  strokeWidthRef.current = strokeWidth;
   const [showGrid, setShowGrid] = useState<boolean>(true);
   const [darkBoard, setDarkBoard] = useState<boolean>(false);
   const [confirmClear, setConfirmClear] = useState<boolean>(false);
@@ -1022,8 +1034,7 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
       }
     }
 
-    // Committed items (apply live local drag/resize override cleanly for 60fps feedback)
-    const eraseHoverId = hoveredEraseIdRef.current;
+    // 1. Background layer: committed images (drawn beneath annotations so eraser never damages pasted screenshots)
     let renderedSelectedItem: MeetingWhiteboardItem | null = null;
     for (const rawItem of itemsListRef.current) {
       const item =
@@ -1033,22 +1044,10 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
       if (item.id === selectedItemIdRef.current) {
         renderedSelectedItem = item;
       }
-      drawWhiteboardItem(
-        ctx,
-        item,
-        isDark,
-        imageCacheRef.current,
-        () => requestRenderRef.current(),
-        eraseHoverId === item.id
-      );
-    }
-
-    // Remote live previews (in-progress strokes/moves from teammates)
-    for (const remote of remoteLiveRef.current) {
-      if (remote.preview) {
+      if (item.type === 'image') {
         drawWhiteboardItem(
           ctx,
-          remote.preview,
+          item,
           isDark,
           imageCacheRef.current,
           () => requestRenderRef.current(),
@@ -1057,16 +1056,90 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
       }
     }
 
-    // Local active draft stroke
-    if (draftItemRef.current) {
-      drawWhiteboardItem(
-        ctx,
-        draftItemRef.current,
-        isDark,
-        imageCacheRef.current,
-        () => requestRenderRef.current(),
-        false
-      );
+    // 2. Annotation layer (strokes, shapes, arrows, text, stickies + freehand destination-out eraser)
+    // Drawn on a dedicated offscreen canvas so erasing slices cleanly through strokes/shapes while
+    // preserving the board paper, dot grid, and pasted background images!
+    if (!annotationCanvasRef.current) {
+      annotationCanvasRef.current = document.createElement('canvas');
+    }
+    const annCanvas = annotationCanvasRef.current;
+    if (annCanvas.width !== targetW || annCanvas.height !== targetH) {
+      annCanvas.width = targetW;
+      annCanvas.height = targetH;
+    }
+    const annCtx = annCanvas.getContext('2d');
+    if (annCtx) {
+      annCtx.setTransform(1, 0, 0, 1, 0, 0);
+      annCtx.clearRect(0, 0, targetW, targetH);
+      annCtx.save();
+      annCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      annCtx.translate(vp.x, vp.y);
+      annCtx.scale(vp.zoom, vp.zoom);
+
+      for (const rawItem of itemsListRef.current) {
+        if (rawItem.type === 'image') continue;
+        const item =
+          activeTransform && activeTransform.itemId === rawItem.id
+            ? activeTransform.currentItem
+            : rawItem;
+        drawWhiteboardItem(
+          annCtx,
+          item,
+          isDark,
+          imageCacheRef.current,
+          () => requestRenderRef.current(),
+          false
+        );
+      }
+
+      // Remote live previews (in-progress strokes/erasers/moves from teammates)
+      for (const remote of remoteLiveRef.current) {
+        if (remote.preview && remote.preview.type !== 'image') {
+          drawWhiteboardItem(
+            annCtx,
+            remote.preview,
+            isDark,
+            imageCacheRef.current,
+            () => requestRenderRef.current(),
+            false
+          );
+        }
+      }
+
+      // Local active draft stroke (including live freehand eraser!)
+      if (draftItemRef.current && draftItemRef.current.type !== 'image') {
+        drawWhiteboardItem(
+          annCtx,
+          draftItemRef.current,
+          isDark,
+          imageCacheRef.current,
+          () => requestRenderRef.current(),
+          false
+        );
+      }
+      annCtx.restore();
+
+      // Composite annotation layer pixel-for-pixel inside the clipped board paper
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(annCanvas, 0, 0);
+      ctx.restore();
+    }
+
+    // Subtle circular brush preview ring when Eraser tool is active
+    if (toolRef.current === 'eraser' && eraserCursorWorldRef.current) {
+      const ep = eraserCursorWorldRef.current;
+      const brushRadius = Math.max(14, strokeWidthRef.current * 4.5) / 2;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(ep.x, ep.y, brushRadius, 0, Math.PI * 2);
+      ctx.fillStyle = isDark ? 'rgba(255,255,255,0.10)' : 'rgba(29,32,42,0.06)';
+      ctx.fill();
+      ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.65)' : 'rgba(29,32,42,0.45)';
+      ctx.lineWidth = 1.25 / vp.zoom;
+      ctx.setLineDash([4 / vp.zoom, 3 / vp.zoom]);
+      ctx.stroke();
+      ctx.restore();
     }
 
     // Selection bounding box & corner/endpoint handles
@@ -1647,17 +1720,12 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
       return;
     }
 
-    if (tool === 'eraser') {
-      setSelectedItemId(null);
-      isDrawingRef.current = true;
-      erasedDuringDragRef.current = new Set();
-      eraseAtPoint(pt);
-      return;
-    }
-
     setSelectedItemId(null);
     isDrawingRef.current = true;
-    if (tool === 'pen' || tool === 'highlighter') {
+    if (tool === 'pen' || tool === 'highlighter' || tool === 'eraser') {
+      if (tool === 'eraser') {
+        eraserCursorWorldRef.current = pt;
+      }
       draftItemRef.current = {
         type: tool,
         color,
@@ -1746,16 +1814,13 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
     if (hoverCursorOverride) setHoverCursorOverride(null);
 
     if (tool === 'eraser') {
-      const hit = pickItemAtPoint(pt, false);
-      const foundId = hit ? hit.id : null;
-      if (hoveredEraseIdRef.current !== foundId) {
-        hoveredEraseIdRef.current = foundId;
+      eraserCursorWorldRef.current = pt;
+      if (!isDrawingRef.current) {
         scheduleRender();
+        return;
       }
-      if (isDrawingRef.current) {
-        eraseAtPoint(pt);
-      }
-      return;
+    } else if (eraserCursorWorldRef.current) {
+      eraserCursorWorldRef.current = null;
     }
 
     if (!isDrawingRef.current || !draftItemRef.current) {
@@ -1763,7 +1828,7 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
     }
 
     const draft = draftItemRef.current;
-    if (draft.type === 'pen' || draft.type === 'highlighter') {
+    if (draft.type === 'pen' || draft.type === 'highlighter' || draft.type === 'eraser') {
       const pts = draft.points || [];
       const prevPt = pts[pts.length - 1];
       if (!prevPt || Math.hypot(pt.x - prevPt.x, pt.y - prevPt.y) >= 2.5) {
@@ -1802,13 +1867,6 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
 
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
-
-    if (tool === 'eraser') {
-      erasedDuringDragRef.current.clear();
-      hoveredEraseIdRef.current = null;
-      scheduleRender();
-      return;
-    }
 
     const draft = draftItemRef.current;
     draftItemRef.current = null;
@@ -1962,7 +2020,22 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
     }
 
     for (const item of itemsList) {
-      drawWhiteboardItem(ctx, item, darkBoard, imageCacheRef.current, undefined, false);
+      if (item.type === 'image') {
+        drawWhiteboardItem(ctx, item, darkBoard, imageCacheRef.current, undefined, false);
+      }
+    }
+
+    const annOff = document.createElement('canvas');
+    annOff.width = WORLD_W;
+    annOff.height = WORLD_H;
+    const annCtx = annOff.getContext('2d');
+    if (annCtx) {
+      for (const item of itemsList) {
+        if (item.type !== 'image') {
+          drawWhiteboardItem(annCtx, item, darkBoard, imageCacheRef.current, undefined, false);
+        }
+      }
+      ctx.drawImage(annOff, 0, 0);
     }
 
     return new Promise((resolve) => off.toBlob((blob) => resolve(blob), 'image/png'));
@@ -2312,6 +2385,12 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
           onPointerMove={handlePointerMove}
           onPointerUp={finishPointerAction}
           onPointerCancel={finishPointerAction}
+          onPointerLeave={() => {
+            if (eraserCursorWorldRef.current) {
+              eraserCursorWorldRef.current = null;
+              scheduleRender();
+            }
+          }}
           onDoubleClick={handleDoubleClick}
           className={`block w-full h-full touch-none ${cursorClass}`}
         />
@@ -2411,7 +2490,7 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
         {itemsList.length === 0 && !textEditor && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-4">
             <div className="px-4 py-2 rounded-full bg-white/85 dark:bg-[#202124]/85 border border-[#E8E9EF] dark:border-[#323438] text-[12px] text-[#838899] dark:text-slate-400 backdrop-blur-xs shadow-xs text-center">
-              Vẽ phác thảo hoặc bấm <strong className="font-semibold text-[#1D202A] dark:text-slate-200">Ctrl+V</strong> để dán ảnh trực tiếp lên bảng — mọi người trong phòng cùng thấy theo thời gian thực
+              Vẽ phác thảo hoặc bấm <strong className="font-semibold text-[#1D202A] dark:text-slate-200">Ctrl+V</strong> để dán ảnh trực tiếp lên bảng
             </div>
           </div>
         )}

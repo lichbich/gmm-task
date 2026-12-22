@@ -22,7 +22,9 @@ import {
   IS_TEST_DB,
 } from '../lib/firebase';
 import { useApp } from './AppContext';
+import { isUserAdminOrPO, type Task } from '../types/task';
 import { sendPushNotification } from '../lib/notificationService';
+import { sahoToast } from '../components/common/SahoToast';
 import {
   extractSpeechAudioChunksFromFile,
   checkBlobHasAudibleSpeech,
@@ -41,12 +43,19 @@ import {
   MeetingSummaryEditLog,
   MeetingDialogueEntry,
   MeetingScheduleRecord,
+  MeetingScheduleAttendee,
   MeetingScheduleOccurrenceState,
   MeetingRecurrence,
   getMeetingDateKey,
+  doesScheduleOccurOnDate,
   findMatchingSummaryForSchedule,
   findMatchingScheduleForSummary,
   getActiveScheduleForRoom,
+  getActivePrivateScheduleForRoom,
+  canUserSeeMeetingSchedule,
+  canUserAccessMeetingRoom,
+  computeAttendeeDurationMs,
+  msToMeetingEffortHours,
 } from '../types/meeting';
 
 // Completely isolated RTDB root node outside `/gmm-task` so meeting signaling & chat
@@ -83,6 +92,8 @@ interface CreateRoomInput {
   description?: string;
   relatedMilestoneId?: string;
   relatedTaskId?: string;
+  isPrivate?: boolean;
+  allowedAccounts?: string[];
 }
 
 export interface CreateMeetingScheduleInput {
@@ -95,6 +106,9 @@ export interface CreateMeetingScheduleInput {
   roomTitle: string;
   description?: string;
   invitedAccounts: string[];
+  isPrivate?: boolean;
+  autoRecordMeetingNote?: boolean;
+  autoCreateMeetingTasks?: boolean;
 }
 
 interface MeetingContextValue {
@@ -178,10 +192,21 @@ interface MeetingContextValue {
   createRoom: (input: CreateRoomInput) => Promise<MeetingRoomRecord | null>;
   updateRoom: (
     roomId: string,
-    updates: { title: string; description: string },
+    updates: {
+      title: string;
+      description: string;
+      isPrivate?: boolean;
+      allowedAccounts?: string[];
+    },
     roomMeta?: Partial<MeetingRoomRecord>
   ) => Promise<boolean>;
+  inviteUsersToRoom: (roomId: string, accounts: string[]) => Promise<boolean>;
   deleteRoom: (roomId: string) => Promise<void>;
+  togglePinRoom: (roomId: string) => Promise<void>;
+  reorderRooms: (
+    orderedIds: string[],
+    options?: { pinUpdates?: Record<string, boolean> }
+  ) => Promise<void>;
   joinRoom: (roomId: string, roomMeta?: Partial<MeetingRoomRecord>) => Promise<boolean>;
   leaveRoom: () => Promise<void>;
   toggleMute: () => Promise<void>;
@@ -712,7 +737,28 @@ function sanitizeSdpExtmaps(sdp: string, idToUriMap: Map<number, string>): strin
 }
 
 const MEETING_ROOMS_CACHE_KEY = `saho_meeting_rooms_cache_v1_${MEETINGS_ROOT_NODE}`;
+const MEETING_DELETED_DEFAULTS_CACHE_KEY = `saho_meeting_deleted_defaults_v1_${MEETINGS_ROOT_NODE}`;
 const AUTH_SESSION_STORAGE_KEY = 'gmm_task_auth_session_v2';
+
+function getLocalDeletedDefaultRoomsCache(): Record<string, boolean> {
+  if (typeof window === 'undefined') return {};
+  try {
+    if (!localStorage.getItem(AUTH_SESSION_STORAGE_KEY)) return {};
+    const raw = localStorage.getItem(MEETING_DELETED_DEFAULTS_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalDeletedDefaultRoomsCache(map: Record<string, boolean>) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(MEETING_DELETED_DEFAULTS_CACHE_KEY, JSON.stringify(map));
+  } catch {}
+}
 
 function getLocalMeetingRoomsCache(): Record<string, MeetingRoomRecord> {
   if (typeof window === 'undefined') return {};
@@ -742,6 +788,10 @@ function saveLocalMeetingRoomsCache(roomsMap: Record<string, MeetingRoomRecord>)
         kind: r.kind,
         roleCode: r.roleCode,
         isPermanent: r.isPermanent,
+        ...(typeof r.isPinned === 'boolean' ? { isPinned: r.isPinned } : {}),
+        ...(typeof r.isPrivate === 'boolean' ? { isPrivate: r.isPrivate } : {}),
+        ...(Array.isArray(r.allowedAccounts) ? { allowedAccounts: r.allowedAccounts } : {}),
+        ...(typeof r.sortOrder === 'number' ? { sortOrder: r.sortOrder } : {}),
         description: r.description,
         createdByAccount: r.createdByAccount,
         createdByName: r.createdByName,
@@ -803,11 +853,35 @@ function createSpeakerTestChimeUrl(): string {
 }
 
 export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { currentUser, roles, users, hasPermission } = useApp();
+  const { currentUser, roles, users, hasPermission, addTasksBatch, selectedWeek, selectedYear } = useApp();
   const canUseMeetings = hasPermission('meeting_access', currentUser);
+  const canEditMeetingRooms =
+    isUserAdminOrPO(currentUser) || hasPermission('meeting_edit', currentUser);
+  const canDeleteMeetingRooms =
+    isUserAdminOrPO(currentUser) || hasPermission('meeting_delete', currentUser);
+
+  const addTasksBatchRef = useRef(addTasksBatch);
+  const usersRef = useRef(users);
+  const rolesRef = useRef(roles);
+  const selectedWeekRef = useRef(selectedWeek);
+  const selectedYearRef = useRef(selectedYear);
+  const autoStartedAiRecordKeyRef = useRef<string | null>(null);
+  const createdMeetingTasksKeysRef = useRef<Set<string>>(new Set());
+  const autoExpiredNoAttendeeKeysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    addTasksBatchRef.current = addTasksBatch;
+    usersRef.current = users;
+    rolesRef.current = roles;
+    selectedWeekRef.current = selectedWeek;
+    selectedYearRef.current = selectedYear;
+  }, [addTasksBatch, users, roles, selectedWeek, selectedYear]);
 
   const [dbRoomsMap, setDbRoomsMap] = useState<Record<string, MeetingRoomRecord>>(() =>
     getLocalMeetingRoomsCache()
+  );
+  const [deletedDefaultRoomsMap, setDeletedDefaultRoomsMap] = useState<Record<string, boolean>>(() =>
+    getLocalDeletedDefaultRoomsCache()
   );
   const [isRoomsLoaded, setIsRoomsLoaded] = useState<boolean>(false);
   const [summaries, setSummaries] = useState<MeetingSummaryRecord[]>([]);
@@ -1079,6 +1153,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         typeof window !== 'undefined' && Boolean(localStorage.getItem(AUTH_SESSION_STORAGE_KEY));
       if ((currentUser && !canUseMeetings) || (!currentUser && !hasStoredSession)) {
         setDbRoomsMap({});
+        setDeletedDefaultRoomsMap({});
         setIsRoomsLoaded(false);
       }
       setSummaries([]);
@@ -1135,9 +1210,19 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           freshParticipants[participant.peerId] = participant;
         });
 
+        const normalizedAllowedAccounts = Array.isArray(room.allowedAccounts)
+          ? room.allowedAccounts.filter((a): a is string => typeof a === 'string' && Boolean(a.trim()))
+          : room.allowedAccounts && typeof room.allowedAccounts === 'object'
+          ? (Object.values(room.allowedAccounts).filter(
+              (a): a is string => typeof a === 'string' && Boolean(a.trim())
+            ) as string[])
+          : [];
+
         cleaned[rId] = {
           ...room,
           id: room.id || rId,
+          isPrivate: Boolean(room.isPrivate),
+          allowedAccounts: normalizedAllowedAccounts,
           participants: freshParticipants,
         };
       });
@@ -1214,6 +1299,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           createdByAccount: String(item.createdByAccount || ''),
           createdByName: String(item.createdByName || ''),
           createdAt: Number(item.createdAt || 0),
+          isPrivate: Boolean(item.isPrivate),
+          autoRecordMeetingNote: Boolean(item.autoRecordMeetingNote),
+          autoCreateMeetingTasks: Boolean(item.autoCreateMeetingTasks),
           completedOccurrences:
             item.completedOccurrences && typeof item.completedOccurrences === 'object'
               ? (item.completedOccurrences as Record<string, MeetingScheduleOccurrenceState>)
@@ -1226,59 +1314,80 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setSchedules(list);
     });
 
+    const deletedDefaultsRef = ref(database, `${MEETINGS_ROOT_NODE}/deletedDefaultRooms`);
+    const unsubDeletedDefaults = onValue(deletedDefaultsRef, (snap) => {
+      const val = snap.exists() && snap.val() && typeof snap.val() === 'object'
+        ? (snap.val() as Record<string, boolean>)
+        : {};
+      setDeletedDefaultRoomsMap(val);
+      saveLocalDeletedDefaultRoomsCache(val);
+    });
+
     return () => {
       unsubRooms();
       unsubSummaries();
       unsubSchedules();
+      unsubDeletedDefaults();
     };
   }, [currentUser, canUseMeetings]);
 
-  // Build combined list of permanent dynamic rooms (All-Hands + every Admin-configured role) + custom rooms
+  // Build unified, equal list of all meeting rooms (pinned first, then custom shared sortOrder for everyone)
   const rooms = useMemo<MeetingRoomRecord[]>(() => {
     // Never flash hardcoded default fallback names before Firebase (or local cache) has loaded real room titles
     if (!isRoomsLoaded && Object.keys(dbRoomsMap).length === 0) {
       return [];
     }
 
-    const permanentList: MeetingRoomRecord[] = [];
+    const baseList: MeetingRoomRecord[] = [];
+    const seenIds = new Set<string>();
 
-    // 1. All-Hands room
+    // 1. Seeded All-Hands room (deletable like any other room via deletedDefaultRoomsMap)
     const allHandsId = 'room-all-hands';
-    const existingAllHands = dbRoomsMap[allHandsId];
-    permanentList.push({
-      ...(existingAllHands || {}),
-      id: allHandsId,
-      title: existingAllHands?.title || 'Phòng Họp Chung Toàn Team',
-      kind: 'all-hands',
-      isPermanent: true,
-      description:
-        existingAllHands?.description !== undefined
-          ? existingAllHands.description
-          : 'Họp định kỳ toàn dự án, tổng kết tuần và đồng bộ liên team',
-      createdByAccount: existingAllHands?.createdByAccount || 'system',
-      createdByName: existingAllHands?.createdByName || 'Hệ thống',
-      createdAt: existingAllHands?.createdAt || 0,
-      participants: existingAllHands?.participants || {},
-      messages: existingAllHands?.messages || {},
-    });
+    if (!deletedDefaultRoomsMap[allHandsId]) {
+      const existingAllHands = dbRoomsMap[allHandsId];
+      seenIds.add(allHandsId);
+      baseList.push({
+        ...(existingAllHands || {}),
+        id: allHandsId,
+        title: existingAllHands?.title || 'Phòng Họp Chung Toàn Team',
+        kind: existingAllHands?.kind || 'all-hands',
+        isPermanent: existingAllHands?.isPermanent ?? true,
+        isPinned:
+          typeof existingAllHands?.isPinned === 'boolean' ? existingAllHands.isPinned : true,
+        sortOrder: existingAllHands?.sortOrder,
+        description:
+          existingAllHands?.description !== undefined
+            ? existingAllHands.description
+            : 'Họp định kỳ toàn dự án, tổng kết tuần và đồng bộ liên team',
+        createdByAccount: existingAllHands?.createdByAccount || 'system',
+        createdByName: existingAllHands?.createdByName || 'Hệ thống',
+        createdAt: existingAllHands?.createdAt || 0,
+        participants: existingAllHands?.participants || {},
+        messages: existingAllHands?.messages || {},
+      });
+    }
 
-    // 2. Dynamic team rooms driven 100% by Admin-configured `roles`
+    // 2. Seeded role rooms (equal to all other rooms & fully deletable via deletedDefaultRoomsMap)
     roles.forEach((r) => {
       const code = (r.code || '').trim();
       if (!code) return;
       const roomId = `room-team-${slugifyRoomId(code)}`;
+      if (deletedDefaultRoomsMap[roomId] || seenIds.has(roomId)) return;
+      seenIds.add(roomId);
       const existing = dbRoomsMap[roomId];
       const displayName =
         r.name && r.name.trim().toLowerCase() !== code.toLowerCase()
           ? `Team ${code} — ${r.name}`
           : `Team ${code}`;
-      permanentList.push({
+      baseList.push({
         ...(existing || {}),
         id: roomId,
         title: existing?.title || displayName,
-        kind: 'team',
-        roleCode: code,
-        isPermanent: true,
+        kind: existing?.kind || 'team',
+        roleCode: existing?.roleCode || code,
+        isPermanent: existing?.isPermanent ?? true,
+        isPinned: Boolean(existing?.isPinned),
+        sortOrder: existing?.sortOrder,
         description:
           existing?.description !== undefined
             ? existing.description
@@ -1291,20 +1400,75 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
     });
 
-    const permanentIds = new Set(permanentList.map((r) => r.id));
-
-    // 3. Ad-hoc / urgent / transfer rooms stored in Firebase
+    // 3. All user-created rooms stored in Firebase
+    const myAccLower = (currentUser?.account || '').trim().toLowerCase();
     const customRooms = Object.values(dbRoomsMap)
-      .filter((r) => !permanentIds.has(r.id) && !r.isPermanent)
-      .sort((a, b) => {
-        const aCount = Object.keys(a.participants || {}).length;
-        const bCount = Object.keys(b.participants || {}).length;
-        if (aCount !== bCount) return bCount - aCount;
-        return (b.createdAt || 0) - (a.createdAt || 0);
-      });
+      .filter((r) => {
+        if (!r || !r.id || seenIds.has(r.id) || deletedDefaultRoomsMap[r.id]) return false;
+        if (!r.isPrivate) return true;
+        if (!myAccLower) return false;
+        const isCreator = (r.createdByAccount || '').trim().toLowerCase() === myAccLower;
+        const isAllowed = (r.allowedAccounts || []).some(
+          (a) => typeof a === 'string' && a.trim().toLowerCase() === myAccLower
+        );
+        const isInvitedToSchedule = schedules.some(
+          (sc) => sc.roomId === r.id && canUserSeeMeetingSchedule(sc, myAccLower) &&
+            ((sc.createdByAccount || '').trim().toLowerCase() === myAccLower ||
+              (sc.invitedAccounts || []).some(
+                (a) => typeof a === 'string' && a.trim().toLowerCase() === myAccLower
+              ))
+        );
+        return isCreator || isAllowed || isInvitedToSchedule;
+      })
+      .map((r) => ({
+        ...r,
+        isPinned: Boolean(r.isPinned),
+        isPrivate: Boolean(r.isPrivate),
+        allowedAccounts: Array.isArray(r.allowedAccounts) ? r.allowedAccounts : [],
+        participants: r.participants || {},
+        messages: r.messages || {},
+      }))
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
-    return [...permanentList, ...customRooms];
-  }, [dbRoomsMap, roles, isRoomsLoaded]);
+    const combined = [...baseList, ...customRooms].filter((r) => {
+      if (!r.isPrivate) return true;
+      if (!myAccLower) return false;
+      const isCreator = (r.createdByAccount || '').trim().toLowerCase() === myAccLower;
+      const isAllowed = (r.allowedAccounts || []).some(
+        (a) => typeof a === 'string' && a.trim().toLowerCase() === myAccLower
+      );
+      const isInvitedToSchedule = schedules.some(
+        (sc) =>
+          sc.roomId === r.id &&
+          ((sc.createdByAccount || '').trim().toLowerCase() === myAccLower ||
+            (sc.invitedAccounts || []).some(
+              (a) => typeof a === 'string' && a.trim().toLowerCase() === myAccLower
+            ))
+      );
+      return isCreator || isAllowed || isInvitedToSchedule;
+    });
+    const fallbackIndexMap = new Map<string, number>();
+    combined.forEach((r, idx) => fallbackIndexMap.set(r.id, idx));
+
+    // Universal stable order shared across Lobby, Sidebar, and Quick Switcher:
+    // Pinned rooms first -> custom sortOrder ascending -> stable fallback index
+    return combined.sort((a, b) => {
+      const aPinned = Boolean(a.isPinned);
+      const bPinned = Boolean(b.isPinned);
+      if (aPinned !== bPinned) return aPinned ? -1 : 1;
+
+      const aHasOrder = typeof a.sortOrder === 'number' && !Number.isNaN(a.sortOrder);
+      const bHasOrder = typeof b.sortOrder === 'number' && !Number.isNaN(b.sortOrder);
+      if (aHasOrder && bHasOrder && a.sortOrder !== b.sortOrder) {
+        return a.sortOrder! - b.sortOrder!;
+      }
+      if (aHasOrder !== bHasOrder) {
+        return aHasOrder ? -1 : 1;
+      }
+
+      return (fallbackIndexMap.get(a.id) ?? 0) - (fallbackIndexMap.get(b.id) ?? 0);
+    });
+  }, [dbRoomsMap, deletedDefaultRoomsMap, roles, isRoomsLoaded, currentUser?.account, schedules]);
 
   const activeRoom = useMemo(
     () => (activeRoomId ? rooms.find((r) => r.id === activeRoomId) || dbRoomsMap[activeRoomId] || null : null),
@@ -1319,6 +1483,192 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     summariesRef.current = summaries;
   }, [summaries]);
 
+  // Helper: parse HH:mm on a YYYY-MM-DD dateKey into epoch ms
+  const parseScheduleStartMs = useCallback((dateKey: string, startTime: string): number => {
+    const [y, m, d] = dateKey.split('-').map(Number);
+    const [hh, mm] = (startTime || '09:00').split(':').map(Number);
+    if (!y || !m || !d) return Date.now();
+    return new Date(y, m - 1, d, Number.isFinite(hh) ? hh : 9, Number.isFinite(mm) ? mm : 0, 0, 0).getTime();
+  }, []);
+
+  // Helper: finalize all open attendee presence sessions at `endedAt` and return normalized attendee map
+  const buildFinalizedAttendeesUpdates = useCallback(
+    (
+      existingAttended: Record<string, MeetingScheduleAttendee> | undefined,
+      meetingStartMs: number,
+      endedAt: number
+    ): {
+      updates: Record<string, any>;
+      finalMap: Record<string, MeetingScheduleAttendee>;
+    } => {
+      const updates: Record<string, any> = {};
+      const finalMap: Record<string, MeetingScheduleAttendee> = {};
+      const safeEnd = Math.max(meetingStartMs, endedAt);
+
+      Object.entries(existingAttended || {}).forEach(([safeKey, att]) => {
+        if (!att || !att.account) return;
+        const closedDuration = computeAttendeeDurationMs(att, meetingStartMs, safeEnd);
+        const normalized: MeetingScheduleAttendee = {
+          ...att,
+          joinedAt: Math.max(meetingStartMs, att.joinedAt || meetingStartMs),
+          lastSeenAt: safeEnd,
+          leftAt: att.leftAt || safeEnd,
+          activeSessionStartAt: null,
+          totalActiveMs: closedDuration,
+        };
+        finalMap[safeKey] = normalized;
+        if (att.activeSessionStartAt || att.totalActiveMs !== closedDuration || !att.leftAt) {
+          updates[`attended/${safeKey}/totalActiveMs`] = closedDuration;
+          updates[`attended/${safeKey}/leftAt`] = normalized.leftAt;
+          updates[`attended/${safeKey}/lastSeenAt`] = safeEnd;
+          updates[`attended/${safeKey}/activeSessionStartAt`] = null;
+        }
+      });
+
+      return { updates, finalMap };
+    },
+    []
+  );
+
+  // Duplicate-safe auto-creation of 1 individual 100%-Done meeting task per attendee after a meeting ends
+  const createAutoMeetingTasksIfEnabled = useCallback(
+    async (params: {
+      schedule: MeetingScheduleRecord;
+      dateKey: string;
+      startedAt: number;
+      endedAt: number;
+      attendedMap: Record<string, MeetingScheduleAttendee>;
+    }): Promise<number> => {
+      const { schedule, dateKey, startedAt, endedAt, attendedMap } = params;
+      if (!schedule.autoCreateMeetingTasks) return 0;
+
+      const dedupKey = `${schedule.id}::${dateKey}`;
+      if (createdMeetingTasksKeysRef.current.has(dedupKey)) return 0;
+
+      const occRef = ref(
+        database,
+        `${MEETINGS_ROOT_NODE}/schedules/${schedule.id}/completedOccurrences/${dateKey}`
+      );
+
+      let mergedAttended: Record<string, MeetingScheduleAttendee> = { ...attendedMap };
+      try {
+        const snap = await get(occRef);
+        if (snap.exists()) {
+          const val = snap.val() as Partial<MeetingScheduleOccurrenceState>;
+          if (val?.tasksCreatedAt) {
+            createdMeetingTasksKeysRef.current.add(dedupKey);
+            return 0;
+          }
+          if (val?.attended && typeof val.attended === 'object') {
+            Object.entries(val.attended).forEach(([k, v]) => {
+              if (v && v.account && !mergedAttended[k]) {
+                mergedAttended[k] = v;
+              }
+            });
+          }
+        }
+      } catch {
+        // Proceed with local attendedMap if transient read fails
+      }
+
+      const attendeesList = Object.values(mergedAttended).filter((a) => a && a.account);
+      if (attendeesList.length === 0) return 0;
+
+      // Mark immediately before creating to eliminate concurrent multi-client duplicates
+      createdMeetingTasksKeysRef.current.add(dedupKey);
+      const createdAtMs = Date.now();
+      try {
+        await update(occRef, { tasksCreatedAt: createdAtMs });
+      } catch {}
+
+      const allUsers = usersRef.current || [];
+      const allRoles = rolesRef.current || [];
+      const weekNum = selectedWeekRef.current;
+      const yearNum = selectedYearRef.current;
+
+      const fmtClock = (ms: number) => {
+        const d = new Date(ms);
+        return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      };
+      const displayDate = /^\d{4}-\d{2}-\d{2}$/.test(dateKey)
+        ? dateKey.split('-').reverse().join('/')
+        : dateKey;
+
+      const seenAccounts = new Set<string>();
+      const payloads: Omit<Task, 'id' | 'orderInMilestone'>[] = [];
+
+      attendeesList.forEach((att) => {
+        const accLower = att.account.trim().toLowerCase();
+        if (!accLower || seenAccounts.has(accLower)) return;
+        seenAccounts.add(accLower);
+
+        const matchedUser = allUsers.find(
+          (u) => u.account.trim().toLowerCase() === accLower
+        );
+        const canonicalAccount = matchedUser?.account || att.account.trim();
+        const displayName = matchedUser?.name || att.name || canonicalAccount;
+
+        const durationMs = computeAttendeeDurationMs(att, startedAt, endedAt);
+        const effortHours = msToMeetingEffortHours(durationMs);
+        const durationMin = Math.max(1, Math.round(durationMs / 60_000));
+        const durationLabel =
+          durationMin >= 60
+            ? `${Math.floor(durationMin / 60)}h${durationMin % 60 > 0 ? `${durationMin % 60}p` : ''}`
+            : `${durationMin} phút`;
+
+        const userSpecs = matchedUser?.specializations || [];
+        const resolvedRole =
+          allRoles.find((r) =>
+            userSpecs.some((sp) => sp.trim().toLowerCase() === r.code.trim().toLowerCase())
+          )?.code ||
+          userSpecs[0] ||
+          allRoles[0]?.code ||
+          'BA';
+
+        payloads.push({
+          title: `Họp: ${schedule.topic}`,
+          role: resolvedRole,
+          milestoneId: '',
+          assigneeAccount: canonicalAccount,
+          estimatedEffort: effortHours,
+          actualEffort: effortHours,
+          memberEfforts: { [canonicalAccount]: effortHours },
+          completionPercentage: 100,
+          status: 'Done',
+          priority: 'Medium',
+          startDate: dateKey,
+          endDate: dateKey,
+          weekNumber: weekNum,
+          year: yearNum,
+          description: [
+            `Task họp được tạo tự động sau khi kết thúc cuộc họp "${schedule.topic}".`,
+            `• Phòng họp: ${schedule.roomTitle || schedule.roomId}`,
+            `• Thời gian họp: ${displayDate} (${fmtClock(startedAt)} – ${fmtClock(endedAt)})`,
+            `• Thời lượng tham gia (${displayName}): ${durationLabel} (${effortHours}h)`,
+            schedule.description?.trim() ? `• Nội dung: ${schedule.description.trim()}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        });
+      });
+
+      if (payloads.length === 0) return 0;
+
+      const createdTasks = addTasksBatchRef.current(payloads);
+      update(occRef, {
+        tasksCreatedAt: createdAtMs,
+        createdTaskCount: createdTasks.length,
+      }).catch(() => {});
+
+      sahoToast.success(
+        `Đã tự động tạo ${createdTasks.length} task họp`,
+        `Đã gán task hoàn thành 100% theo thời lượng tham gia của từng thành viên cho "${schedule.topic}".`
+      );
+      return createdTasks.length;
+    },
+    []
+  );
+
   // Lightweight 15s clock tick so scheduled meetings automatically flip to "in-progress" right at startTime
   useEffect(() => {
     if (!canUseMeetings) return;
@@ -1328,7 +1678,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [canUseMeetings]);
 
   // Auto-start scheduled meeting strictly at its configured startTime once participants are in the room,
-  // and continuously record actual attendees into `completedOccurrences/{dateKey}/attended/{safeKey}` (atomic update)
+  // and continuously track each attendee's presence duration starting strictly from `active.startMs`
   useEffect(() => {
     if (!activeRoom || connectionState !== 'connected' || !canUseMeetings) return;
     const active = getActiveScheduleForRoom(activeRoom.id, schedules, scheduleClockNow);
@@ -1337,6 +1687,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (existingOcc?.status === 'completed') return;
 
     const toSafeKey = (acc: string) => acc.trim().toLowerCase().replace(/[.#$/\[\]]/g, '_');
+    const now = Date.now();
     const updates: Record<string, any> = {};
 
     if (existingOcc?.status !== 'in-progress') {
@@ -1345,15 +1696,48 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     const existingAttended = existingOcc?.attended || {};
+    const liveKeys = new Set<string>();
+
     Object.values(activeRoom.participants || {}).forEach((p) => {
       if (!p?.account) return;
       const safeKey = toSafeKey(p.account);
-      if (!safeKey || existingAttended[safeKey]) return;
-      updates[`attended/${safeKey}`] = {
-        account: p.account,
-        name: p.name || p.account,
-        joinedAt: p.joinedAt || Date.now(),
-      };
+      if (!safeKey) return;
+      liveKeys.add(safeKey);
+
+      const clampedJoin = Math.max(active.startMs, p.joinedAt || now);
+      const prev = existingAttended[safeKey];
+
+      if (!prev) {
+        updates[`attended/${safeKey}`] = {
+          account: p.account,
+          name: p.name || p.account,
+          joinedAt: clampedJoin,
+          lastSeenAt: now,
+          activeSessionStartAt: clampedJoin,
+          totalActiveMs: 0,
+        };
+      } else if (!prev.activeSessionStartAt || prev.leftAt) {
+        // Attendee re-joined the meeting after leaving earlier -> open a new active segment
+        updates[`attended/${safeKey}/activeSessionStartAt`] = Math.max(active.startMs, p.joinedAt || now);
+        updates[`attended/${safeKey}/lastSeenAt`] = now;
+        updates[`attended/${safeKey}/leftAt`] = null;
+      } else if (now - (prev.lastSeenAt || 0) >= 14_000) {
+        // Periodic heartbeat so browser crash / tab close preserves accurate lastSeenAt
+        updates[`attended/${safeKey}/lastSeenAt`] = now;
+      }
+    });
+
+    // Close open session for any attendee who has left the room while the meeting continues
+    Object.entries(existingAttended).forEach(([safeKey, prev]) => {
+      if (!prev || liveKeys.has(safeKey)) return;
+      if (!prev.activeSessionStartAt) return;
+      const segStart = Math.max(active.startMs, prev.activeSessionStartAt);
+      const segEnd = Math.max(segStart, prev.lastSeenAt || now);
+      const nextTotal = (prev.totalActiveMs || 0) + Math.max(0, segEnd - segStart);
+      updates[`attended/${safeKey}/totalActiveMs`] = nextTotal;
+      updates[`attended/${safeKey}/leftAt`] = segEnd;
+      updates[`attended/${safeKey}/lastSeenAt`] = segEnd;
+      updates[`attended/${safeKey}/activeSessionStartAt`] = null;
     });
 
     if (Object.keys(updates).length === 0) return;
@@ -1368,7 +1752,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [activeRoom, connectionState, schedules, scheduleClockNow, canUseMeetings]);
 
   // Case 2 safety net: if an "in-progress" scheduled meeting's room becomes empty (e.g. last person closed tab),
-  // wait 20s grace (protects against quick F5 reload) and auto-complete it (preserving `attended`).
+  // wait 20s grace (protects against quick F5 reload) and auto-complete it (preserving `attended` & creating meeting tasks).
   useEffect(() => {
     if (!canUseMeetings || !currentUser) return;
     const todayKey = getMeetingDateKey(Date.now());
@@ -1394,12 +1778,21 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               todayKey,
               summariesRef.current
             );
+            const endMs = Date.now();
+            const startMs =
+              latestOcc.startedAt || parseScheduleStartMs(todayKey, latestSched.startTime);
+            const { updates: attUpdates, finalMap } = buildFinalizedAttendeesUpdates(
+              latestOcc.attended,
+              startMs,
+              endMs
+            );
             const completedUpdates: Record<string, any> = {
               status: 'completed',
-              endedAt: Date.now(),
+              startedAt: startMs,
+              endedAt: endMs,
               endedByAccount: currentUser.account,
               endedByName: 'Tự động (mọi người đã rời phòng)',
-              ...(latestOcc.startedAt ? { startedAt: latestOcc.startedAt } : {}),
+              ...attUpdates,
               ...(matchedSum ? { summaryId: matchedSum.id } : {}),
             };
             update(
@@ -1408,7 +1801,17 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 `${MEETINGS_ROOT_NODE}/schedules/${latestSched.id}/completedOccurrences/${todayKey}`
               ),
               completedUpdates
-            ).catch(() => {});
+            )
+              .then(() =>
+                createAutoMeetingTasksIfEnabled({
+                  schedule: latestSched,
+                  dateKey: todayKey,
+                  startedAt: startMs,
+                  endedAt: endMs,
+                  attendedMap: finalMap,
+                })
+              )
+              .catch(() => {});
             if (matchedSum) {
               update(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${matchedSum.id}`), {
                 scheduleId: latestSched.id,
@@ -1429,7 +1832,69 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         emptyRoomAutoEndTimersRef.current.delete(key);
       }
     });
-  }, [rooms, schedules, canUseMeetings, currentUser]);
+  }, [
+    rooms,
+    schedules,
+    canUseMeetings,
+    currentUser,
+    parseScheduleStartMs,
+    buildFinalizedAttendeesUpdates,
+    createAutoMeetingTasksIfEnabled,
+  ]);
+
+  // Auto-complete booked meetings where NOBODY ever joined once the configured `endTime` is reached
+  useEffect(() => {
+    if (!canUseMeetings || !currentUser || schedules.length === 0) return;
+    const now = scheduleClockNow;
+    const todayDate = new Date(now);
+    const todayKey = getMeetingDateKey(now);
+
+    schedules.forEach((sc) => {
+      let targetDateKey: string | null = null;
+      if (sc.recurrence === 'one-time') {
+        if (sc.date && sc.date <= todayKey) {
+          targetDateKey = sc.date;
+        }
+      } else if (doesScheduleOccurOnDate(sc, todayDate)) {
+        targetDateKey = todayKey;
+      }
+
+      if (!targetDateKey || !/^\d{4}-\d{2}-\d{2}$/.test(targetDateKey)) return;
+
+      const occ = sc.completedOccurrences?.[targetDateKey];
+      // Skip if already completed, already started (in-progress), or anyone attended
+      if (occ?.status === 'completed' || occ?.status === 'in-progress') return;
+      if (occ?.attended && Object.keys(occ.attended).length > 0) return;
+
+      // If checking today's occurrence and someone is currently in the room, do not auto-expire
+      if (targetDateKey === todayKey) {
+        const targetRoom = rooms.find((r) => r.id === sc.roomId);
+        if (Object.keys(targetRoom?.participants || {}).length > 0) return;
+      }
+
+      const endMs = parseScheduleStartMs(targetDateKey, sc.endTime || '23:59');
+      if (now < endMs) return;
+
+      const expireKey = `${sc.id}::${targetDateKey}`;
+      if (autoExpiredNoAttendeeKeysRef.current.has(expireKey)) return;
+      autoExpiredNoAttendeeKeysRef.current.add(expireKey);
+
+      update(
+        ref(
+          database,
+          `${MEETINGS_ROOT_NODE}/schedules/${sc.id}/completedOccurrences/${targetDateKey}`
+        ),
+        {
+          status: 'completed',
+          endedAt: endMs,
+          endedByAccount: 'system',
+          endedByName: 'Tự động (hết giờ, không có người tham gia)',
+        }
+      ).catch(() => {
+        autoExpiredNoAttendeeKeysRef.current.delete(expireKey);
+      });
+    });
+  }, [schedules, rooms, scheduleClockNow, canUseMeetings, currentUser, parseScheduleStartMs]);
 
   useEffect(() => {
     const timersMap = emptyRoomAutoEndTimersRef.current;
@@ -3390,52 +3855,112 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     subSessionIdRef.current = null;
 
     if (rId && pId) {
+      const leaveNow = Date.now();
+      const myPeerObj = activeParticipantsByPeerRef.current?.[pId];
+      const activeSched = getActiveScheduleForRoom(rId, schedulesRef.current, leaveNow);
+      const toSafeKey = (acc: string) => acc.trim().toLowerCase().replace(/[.#$/\[\]]/g, '_');
+
       try {
         await remove(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`));
       } catch {}
 
-      // Case 2: If the departing user is the LAST person in the room and a scheduled meeting
-      // had already reached its configured startTime (and isn't completed yet), auto-end it & persist attendees!
-      if (remainingOtherPeersCount === 0) {
-        const activeSched = getActiveScheduleForRoom(rId, schedulesRef.current, Date.now());
-        if (activeSched) {
+      if (activeSched) {
+        const existingOcc = activeSched.schedule.completedOccurrences?.[activeSched.dateKey];
+        const existingAttended = existingOcc?.attended || {};
+        const schedStartMs = existingOcc?.startedAt || activeSched.startMs;
+
+        // Always finalize the departing user's own active presence session so individual meeting duration is exact
+        if (currentUser?.account && remainingOtherPeersCount > 0) {
+          const myKey = toSafeKey(currentUser.account);
+          if (myKey) {
+            const prevMine = existingAttended[myKey];
+            const clampedJoin = Math.max(
+              schedStartMs,
+              prevMine?.joinedAt || myPeerObj?.joinedAt || schedStartMs
+            );
+            const segStart = Math.max(
+              schedStartMs,
+              prevMine?.activeSessionStartAt || clampedJoin
+            );
+            const nextTotal =
+              (prevMine?.totalActiveMs || 0) + Math.max(0, leaveNow - segStart);
+            update(
+              ref(
+                database,
+                `${MEETINGS_ROOT_NODE}/schedules/${activeSched.schedule.id}/completedOccurrences/${activeSched.dateKey}`
+              ),
+              {
+                [`attended/${myKey}`]: {
+                  account: currentUser.account,
+                  name: currentUser.name || currentUser.account,
+                  joinedAt: clampedJoin,
+                  lastSeenAt: leaveNow,
+                  leftAt: leaveNow,
+                  activeSessionStartAt: null,
+                  totalActiveMs: nextTotal,
+                },
+              }
+            ).catch(() => {});
+          }
+        }
+
+        // Case 2: If the departing user is the LAST person in the room and a scheduled meeting
+        // had already reached its configured startTime (and isn't completed yet), auto-end it,
+        // persist exact attendee durations & auto-create meeting tasks if enabled!
+        if (remainingOtherPeersCount === 0) {
           const matchedSum = findMatchingSummaryForSchedule(
             activeSched.schedule,
             activeSched.dateKey,
             summariesRef.current
           );
-          const existingAttended =
-            activeSched.schedule.completedOccurrences?.[activeSched.dateKey]?.attended || {};
-          const toSafeKey = (acc: string) => acc.trim().toLowerCase().replace(/[.#$/\[\]]/g, '_');
+          const { updates: attUpdates, finalMap } = buildFinalizedAttendeesUpdates(
+            existingAttended,
+            schedStartMs,
+            leaveNow
+          );
           const completedUpdates: Record<string, any> = {
             status: 'completed',
-            startedAt: activeSched.startMs,
-            endedAt: Date.now(),
+            startedAt: schedStartMs,
+            endedAt: leaveNow,
             endedByAccount: currentUser?.account || 'system',
             endedByName: 'Tự động (mọi người đã rời phòng)',
+            ...attUpdates,
             ...(matchedSum ? { summaryId: matchedSum.id } : {}),
           };
           // Ensure every participant observed in this session is also saved into `attended`
           sessionParticipantsRef.current.forEach((formattedLabel, accLower) => {
             const safeKey = toSafeKey(accLower);
-            if (!safeKey || existingAttended[safeKey]) return;
+            if (!safeKey || finalMap[safeKey]) return;
             const accMatch = /@([A-Za-z0-9._-]+)/.exec(formattedLabel);
             const acc = accMatch?.[1] || accLower;
             const name = formattedLabel.replace(/\s*\(@[^)]+\)\s*$/, '').trim() || acc;
-            completedUpdates[`attended/${safeKey}`] = {
+            const entry: MeetingScheduleAttendee = {
               account: acc,
               name,
-              joinedAt: Date.now(),
+              joinedAt: schedStartMs,
+              lastSeenAt: leaveNow,
+              leftAt: leaveNow,
+              activeSessionStartAt: null,
+              totalActiveMs: Math.max(0, leaveNow - schedStartMs),
             };
+            finalMap[safeKey] = entry;
+            completedUpdates[`attended/${safeKey}`] = entry;
           });
           if (currentUser?.account) {
             const myKey = toSafeKey(currentUser.account);
-            if (myKey && !existingAttended[myKey] && !completedUpdates[`attended/${myKey}`]) {
-              completedUpdates[`attended/${myKey}`] = {
+            if (myKey && !finalMap[myKey]) {
+              const clampedJoin = Math.max(schedStartMs, myPeerObj?.joinedAt || schedStartMs);
+              const entry: MeetingScheduleAttendee = {
                 account: currentUser.account,
                 name: currentUser.name || currentUser.account,
-                joinedAt: Date.now(),
+                joinedAt: clampedJoin,
+                lastSeenAt: leaveNow,
+                leftAt: leaveNow,
+                activeSessionStartAt: null,
+                totalActiveMs: Math.max(0, leaveNow - clampedJoin),
               };
+              finalMap[myKey] = entry;
+              completedUpdates[`attended/${myKey}`] = entry;
             }
           }
           update(
@@ -3444,7 +3969,17 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               `${MEETINGS_ROOT_NODE}/schedules/${activeSched.schedule.id}/completedOccurrences/${activeSched.dateKey}`
             ),
             completedUpdates
-          ).catch(() => {});
+          )
+            .then(() =>
+              createAutoMeetingTasksIfEnabled({
+                schedule: activeSched.schedule,
+                dateKey: activeSched.dateKey,
+                startedAt: schedStartMs,
+                endedAt: leaveNow,
+                attendedMap: finalMap,
+              })
+            )
+            .catch(() => {});
           if (matchedSum) {
             update(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${matchedSum.id}`), {
               scheduleId: activeSched.schedule.id,
@@ -3564,7 +4099,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     presenceSoundInitializedForRoomRef.current = null;
     lastHandledMuteCmdRef.current = 0;
     sessionParticipantsRef.current.clear();
-  }, [stopLocalRecording, stopAiAudioCapture, unregisterAudioStreamForPeer]);
+  }, [
+    stopLocalRecording,
+    stopAiAudioCapture,
+    unregisterAudioStreamForPeer,
+    buildFinalizedAttendeesUpdates,
+    createAutoMeetingTasksIfEnabled,
+  ]);
 
   useEffect(() => {
     leaveRoomRef.current = leaveRoom;
@@ -3707,6 +4248,42 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return true;
       }
       if (isJoiningRef.current) {
+        return false;
+      }
+
+      // Enforce Private room & Private active scheduled meeting access strictly (including deep-link URLs!)
+      let resolvedRoomForAuth: Partial<MeetingRoomRecord> | null =
+        dbRoomsMap[roomId] || roomMeta || null;
+      if (!resolvedRoomForAuth) {
+        try {
+          const roomSnap = await get(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}`));
+          if (roomSnap.exists()) {
+            const val = roomSnap.val() as Partial<MeetingRoomRecord>;
+            resolvedRoomForAuth = {
+              ...val,
+              id: val.id || roomId,
+              isPrivate: Boolean(val.isPrivate),
+              allowedAccounts: Array.isArray(val.allowedAccounts)
+                ? val.allowedAccounts
+                : val.allowedAccounts && typeof val.allowedAccounts === 'object'
+                ? (Object.values(val.allowedAccounts) as string[])
+                : [],
+            };
+          }
+        } catch {}
+      }
+
+      const accessCheck = canUserAccessMeetingRoom(
+        resolvedRoomForAuth ? { ...resolvedRoomForAuth, id: roomId } : { id: roomId },
+        currentUser.account,
+        schedulesRef.current,
+        Date.now()
+      );
+      if (!accessCheck.allowed) {
+        sahoToast.error(
+          'Phòng họp riêng tư (Private)',
+          accessCheck.reason || 'Chỉ những thành viên được mời mới có thể tham gia phòng họp này.'
+        );
         return false;
       }
 
@@ -4588,12 +5165,23 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }).catch(() => {});
   }, [isHandRaised, isSpeakerMuted]);
 
-  // Create custom meeting room (urgent / transfer)
+  // Create custom meeting room (supports Private rooms with explicit invited allowlist)
   const createRoom = useCallback(
     async (input: CreateRoomInput): Promise<MeetingRoomRecord | null> => {
       if (!currentUser || !canUseMeetings) return null;
       const cleanTitle = input.title.trim();
       if (!cleanTitle) return null;
+
+      const isPrivateRoom = Boolean(input.isPrivate);
+      const dedupAllowedMap = new Map<string, string>();
+      if (isPrivateRoom) {
+        dedupAllowedMap.set(currentUser.account.trim().toLowerCase(), currentUser.account.trim());
+        (input.allowedAccounts || []).forEach((acc) => {
+          const clean = (acc || '').trim();
+          if (clean) dedupAllowedMap.set(clean.toLowerCase(), clean);
+        });
+      }
+      const allowedAccounts = Array.from(dedupAllowedMap.values());
 
       const id = `room-${slugifyRoomId(cleanTitle) || 'meet'}-${Date.now().toString(36).slice(-4)}`;
       const room: MeetingRoomRecord = {
@@ -4602,6 +5190,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         kind: input.kind || 'urgent',
         roleCode: input.roleCode || '',
         isPermanent: false,
+        isPrivate: isPrivateRoom,
+        allowedAccounts,
         description: (input.description || '').trim(),
         relatedMilestoneId: input.relatedMilestoneId || '',
         relatedTaskId: input.relatedTaskId || '',
@@ -4612,29 +5202,76 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         sharedNotes: '',
       };
       await set(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${id}`), room);
+
+      // Notify invited members when a new Private room is created
+      if (isPrivateRoom) {
+        const myLower = currentUser.account.trim().toLowerCase();
+        allowedAccounts.forEach((acc) => {
+          if (acc.toLowerCase() === myLower) return;
+          sendPushNotification({
+            targetAccount: acc,
+            title: `🔒 Phòng họp riêng tư mới: ${room.title}`,
+            body: `${currentUser.name || currentUser.account} đã mời bạn vào phòng họp riêng tư "${room.title}".`,
+            url: `/meetings/${encodeURIComponent(id)}`,
+            senderAccount: currentUser.account,
+            senderName: currentUser.name || currentUser.account,
+            type: 'GENERAL',
+          }).catch(() => {});
+        });
+      }
+
       return room;
     },
     [currentUser, canUseMeetings]
   );
 
-  // Update room title & description (works for both permanent team rooms and custom rooms)
+  // Update room title, description & privacy/allowlist (allowed for users with meeting_edit OR the room's own creator)
   const updateRoom = useCallback(
     async (
       roomId: string,
-      updates: { title: string; description: string },
+      updates: {
+        title: string;
+        description: string;
+        isPrivate?: boolean;
+        allowedAccounts?: string[];
+      },
       roomMeta?: Partial<MeetingRoomRecord>
     ): Promise<boolean> => {
       if (!currentUser || !canUseMeetings) return false;
+      const existing = dbRoomsMap[roomId];
+      const creatorAcc = (existing?.createdByAccount || roomMeta?.createdByAccount || '')
+        .trim()
+        .toLowerCase();
+      const myAcc = (currentUser.account || '').trim().toLowerCase();
+      const isCreator = Boolean(creatorAcc && creatorAcc !== 'system' && myAcc && creatorAcc === myAcc);
+      if (!canEditMeetingRooms && !isCreator) return false;
+
       const cleanTitle = updates.title.trim();
       if (!cleanTitle) return false;
       const cleanDesc = updates.description.trim();
 
-      const existing = dbRoomsMap[roomId];
       const payload: Record<string, any> = {
         title: cleanTitle,
         description: cleanDesc,
         updatedAt: Date.now(),
       };
+
+      if (updates.isPrivate !== undefined) {
+        payload.isPrivate = Boolean(updates.isPrivate);
+      }
+      if (updates.allowedAccounts !== undefined) {
+        const dedup = new Map<string, string>();
+        const ownerAcc = existing?.createdByAccount || roomMeta?.createdByAccount || currentUser.account;
+        if (ownerAcc && ownerAcc !== 'system') {
+          dedup.set(ownerAcc.trim().toLowerCase(), ownerAcc.trim());
+        }
+        dedup.set(currentUser.account.trim().toLowerCase(), currentUser.account.trim());
+        updates.allowedAccounts.forEach((acc) => {
+          const clean = (acc || '').trim();
+          if (clean) dedup.set(clean.toLowerCase(), clean);
+        });
+        payload.allowedAccounts = Array.from(dedup.values());
+      }
 
       // If this permanent room hasn't been persisted to Firebase yet, include base metadata
       if (!existing) {
@@ -4650,18 +5287,266 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       await update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}`), payload);
       return true;
     },
-    [currentUser, canUseMeetings, dbRoomsMap]
+    [currentUser, canUseMeetings, canEditMeetingRooms, dbRoomsMap]
+  );
+
+  // Invite members directly into a meeting room (grants access to Private rooms & active Private schedules + notifies them)
+  const inviteUsersToRoom = useCallback(
+    async (roomId: string, accounts: string[]): Promise<boolean> => {
+      if (!currentUser || !canUseMeetings || !roomId) return false;
+      const cleanTargets = Array.from(
+        new Map(
+          (accounts || [])
+            .map((a) => (a || '').trim())
+            .filter(Boolean)
+            .map((a) => [a.toLowerCase(), a] as const)
+        ).values()
+      );
+      if (cleanTargets.length === 0) return false;
+
+      const existingRoom = dbRoomsMap[roomId] || rooms.find((r) => r.id === roomId);
+      const roomTitle = existingRoom?.title || roomId;
+
+      // 1. Merge invited accounts into the room's allowedAccounts (critical for Private rooms)
+      if (existingRoom?.isPrivate) {
+        const merged = new Map<string, string>();
+        if (existingRoom.createdByAccount && existingRoom.createdByAccount !== 'system') {
+          merged.set(existingRoom.createdByAccount.trim().toLowerCase(), existingRoom.createdByAccount.trim());
+        }
+        (existingRoom.allowedAccounts || []).forEach((a) => {
+          const c = (a || '').trim();
+          if (c) merged.set(c.toLowerCase(), c);
+        });
+        cleanTargets.forEach((a) => merged.set(a.toLowerCase(), a));
+        await update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}`), {
+          allowedAccounts: Array.from(merged.values()),
+          updatedAt: Date.now(),
+        });
+      }
+
+      // 2. If there is an active or upcoming private/public schedule in this room, also add them to its invitedAccounts
+      const nowMs = Date.now();
+      const activeSched =
+        getActiveScheduleForRoom(roomId, schedulesRef.current, nowMs) ||
+        getActivePrivateScheduleForRoom(roomId, schedulesRef.current, nowMs);
+      if (activeSched) {
+        const mergedInv = new Map<string, string>();
+        (activeSched.schedule.invitedAccounts || []).forEach((a) => {
+          const c = (a || '').trim();
+          if (c) mergedInv.set(c.toLowerCase(), c);
+        });
+        cleanTargets.forEach((a) => mergedInv.set(a.toLowerCase(), a));
+        await update(
+          ref(database, `${MEETINGS_ROOT_NODE}/schedules/${activeSched.schedule.id}`),
+          {
+            invitedAccounts: Array.from(mergedInv.values()),
+            updatedAt: nowMs,
+          }
+        ).catch(() => {});
+      }
+
+      // 3. Send instant in-app bell + web push invite notification with direct join link
+      const myLower = currentUser.account.trim().toLowerCase();
+      const notifiedTargets = cleanTargets.filter((acc) => acc.toLowerCase() !== myLower);
+      notifiedTargets.forEach((acc) => {
+        sendPushNotification({
+          targetAccount: acc,
+          title: `📩 Mời tham gia phòng họp: ${roomTitle}`,
+          body: `${currentUser.name || currentUser.account} mời bạn vào phòng họp "${roomTitle}" ngay bây giờ.`,
+          url: `/meetings/${encodeURIComponent(roomId)}`,
+          senderAccount: currentUser.account,
+          senderName: currentUser.name || currentUser.account,
+          type: 'GENERAL',
+        }).catch(() => {});
+      });
+
+      sahoToast.success(
+        `Đã gửi lời mời (${cleanTargets.length} thành viên)`,
+        `Đã mời tham gia phòng họp "${roomTitle}".`
+      );
+      return true;
+    },
+    [currentUser, canUseMeetings, dbRoomsMap, rooms]
   );
 
   const deleteRoom = useCallback(async (roomId: string) => {
+    if (!currentUser || !canUseMeetings) return;
+    const existing = dbRoomsMap[roomId] || rooms.find((r) => r.id === roomId);
+    const creatorAcc = (existing?.createdByAccount || '').trim().toLowerCase();
+    const myAcc = (currentUser.account || '').trim().toLowerCase();
+    const isCreator = Boolean(creatorAcc && creatorAcc !== 'system' && myAcc && creatorAcc === myAcc);
+    if (!canDeleteMeetingRooms && !isCreator) return;
     if (activeRoomIdRef.current === roomId) {
       await leaveRoom();
     }
-    await Promise.all([
+    const isSeededDefaultRoom = roomId === 'room-all-hands' || roomId.startsWith('room-team-');
+
+    // Optimistic local state update for instant zero-lag removal
+    setDbRoomsMap((prev) => {
+      if (!prev[roomId]) return prev;
+      const next = { ...prev };
+      delete next[roomId];
+      saveLocalMeetingRoomsCache(next);
+      return next;
+    });
+    if (isSeededDefaultRoom) {
+      setDeletedDefaultRoomsMap((prev) => {
+        const next = { ...prev, [roomId]: true };
+        saveLocalDeletedDefaultRoomsCache(next);
+        return next;
+      });
+    }
+
+    const ops: Promise<unknown>[] = [
       remove(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}`)),
       remove(ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}`)).catch(() => {}),
-    ]);
-  }, [leaveRoom]);
+    ];
+    if (isSeededDefaultRoom) {
+      ops.push(
+        set(ref(database, `${MEETINGS_ROOT_NODE}/deletedDefaultRooms/${roomId}`), true).catch(
+          () => {}
+        )
+      );
+    }
+    await Promise.all(ops);
+  }, [currentUser, canUseMeetings, canDeleteMeetingRooms, dbRoomsMap, rooms, leaveRoom]);
+
+  const togglePinRoom = useCallback(
+    async (roomId: string) => {
+      if (!currentUser || !canUseMeetings || !canEditMeetingRooms) return;
+      const target = rooms.find((r) => r.id === roomId);
+      if (!target) return;
+
+      const nextPinned = !Boolean(target.isPinned);
+      const sameBucket = rooms.filter(
+        (r) => r.id !== roomId && Boolean(r.isPinned) === nextPinned
+      );
+      const nextSortOrder = nextPinned
+        ? sameBucket.reduce((max, r, idx) => Math.max(max, typeof r.sortOrder === 'number' ? r.sortOrder : idx * 10), -10) + 10
+        : (sameBucket.length > 0
+            ? Math.min(
+                ...sameBucket.map((r, idx) =>
+                  typeof r.sortOrder === 'number' ? r.sortOrder : idx * 10
+                )
+              ) - 10
+            : 0);
+
+      const now = Date.now();
+      const existing = dbRoomsMap[roomId];
+      const payload: Record<string, any> = {
+        isPinned: nextPinned,
+        sortOrder: nextSortOrder,
+        updatedAt: now,
+      };
+      if (!existing) {
+        payload.id = target.id;
+        payload.title = target.title;
+        payload.kind = target.kind;
+        payload.roleCode = target.roleCode || null;
+        payload.isPermanent = Boolean(target.isPermanent);
+        payload.description = target.description || '';
+        payload.createdByAccount = target.createdByAccount || 'system';
+        payload.createdByName = target.createdByName || 'Hệ thống';
+        payload.createdAt = target.createdAt || 0;
+      }
+
+      // Optimistic local state update
+      setDbRoomsMap((prev) => {
+        const merged: MeetingRoomRecord = {
+          ...(prev[roomId] || target),
+          isPinned: nextPinned,
+          sortOrder: nextSortOrder,
+          updatedAt: now,
+        };
+        const next = { ...prev, [roomId]: merged };
+        saveLocalMeetingRoomsCache(next);
+        return next;
+      });
+
+      await update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${roomId}`), payload);
+    },
+    [currentUser, canUseMeetings, canEditMeetingRooms, rooms, dbRoomsMap]
+  );
+
+  const reorderRooms = useCallback(
+    async (
+      orderedIds: string[],
+      options?: { pinUpdates?: Record<string, boolean> }
+    ) => {
+      if (!currentUser || !canUseMeetings || !canEditMeetingRooms || orderedIds.length === 0) return;
+
+      const roomById = new Map<string, MeetingRoomRecord>();
+      rooms.forEach((r) => roomById.set(r.id, r));
+
+      const pinUpdates = options?.pinUpdates || {};
+      const now = Date.now();
+      const multiPathPatch: Record<string, any> = {};
+
+      // Optimistic state update + build single atomic multi-path RTDB patch
+      setDbRoomsMap((prev) => {
+        const next = { ...prev };
+        orderedIds.forEach((rId, index) => {
+          const base = prev[rId] || roomById.get(rId);
+          if (!base) return;
+          const nextOrder = index * 10;
+          const nextPinned =
+            pinUpdates[rId] !== undefined ? pinUpdates[rId] : Boolean(base.isPinned);
+
+          next[rId] = {
+            ...base,
+            sortOrder: nextOrder,
+            isPinned: nextPinned,
+            updatedAt: now,
+          };
+
+          if (!prev[rId]) {
+            multiPathPatch[`${rId}/id`] = base.id;
+            multiPathPatch[`${rId}/title`] = base.title;
+            multiPathPatch[`${rId}/kind`] = base.kind;
+            multiPathPatch[`${rId}/roleCode`] = base.roleCode || null;
+            multiPathPatch[`${rId}/isPermanent`] = Boolean(base.isPermanent);
+            multiPathPatch[`${rId}/description`] = base.description || '';
+            multiPathPatch[`${rId}/createdByAccount`] = base.createdByAccount || 'system';
+            multiPathPatch[`${rId}/createdByName`] = base.createdByName || 'Hệ thống';
+            multiPathPatch[`${rId}/createdAt`] = base.createdAt || 0;
+          }
+          multiPathPatch[`${rId}/sortOrder`] = nextOrder;
+          multiPathPatch[`${rId}/isPinned`] = nextPinned;
+          multiPathPatch[`${rId}/updatedAt`] = now;
+        });
+        saveLocalMeetingRoomsCache(next);
+        return next;
+      });
+
+      // Fallback build in case React batches the setDbRoomsMap updater asynchronously
+      orderedIds.forEach((rId, index) => {
+        const base = dbRoomsMap[rId] || roomById.get(rId);
+        if (!base) return;
+        const nextOrder = index * 10;
+        const nextPinned =
+          pinUpdates[rId] !== undefined ? pinUpdates[rId] : Boolean(base.isPinned);
+        if (!dbRoomsMap[rId]) {
+          multiPathPatch[`${rId}/id`] = base.id;
+          multiPathPatch[`${rId}/title`] = base.title;
+          multiPathPatch[`${rId}/kind`] = base.kind;
+          multiPathPatch[`${rId}/roleCode`] = base.roleCode || null;
+          multiPathPatch[`${rId}/isPermanent`] = Boolean(base.isPermanent);
+          multiPathPatch[`${rId}/description`] = base.description || '';
+          multiPathPatch[`${rId}/createdByAccount`] = base.createdByAccount || 'system';
+          multiPathPatch[`${rId}/createdByName`] = base.createdByName || 'Hệ thống';
+          multiPathPatch[`${rId}/createdAt`] = base.createdAt || 0;
+        }
+        multiPathPatch[`${rId}/sortOrder`] = nextOrder;
+        multiPathPatch[`${rId}/isPinned`] = nextPinned;
+        multiPathPatch[`${rId}/updatedAt`] = now;
+      });
+
+      if (Object.keys(multiPathPatch).length > 0) {
+        await update(ref(database, `${MEETINGS_ROOT_NODE}/rooms`), multiPathPatch);
+      }
+    },
+    [currentUser, canUseMeetings, canEditMeetingRooms, rooms, dbRoomsMap]
+  );
 
   const sendChatMessage = useCallback(
     async (text: string, replyTo?: MeetingChatReplyTo) => {
@@ -5066,6 +5951,62 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return 'stopped-empty';
     }
   }, [isAiAudioCapturing, ensureAudioMixer, stopAiAudioCapture, startAiRecordSegment]);
+
+  // Auto-start AI Record right when a scheduled meeting with `autoRecordMeetingNote` begins
+  // (runs once per occurrence so manually turning it off is respected; auto-stops if the schedule completes)
+  useEffect(() => {
+    if (!activeRoom || connectionState !== 'connected' || !canUseMeetings) return;
+
+    const todayKey = getMeetingDateKey(scheduleClockNow);
+    // If an auto-started schedule was marked completed (by self or another member), auto-stop AI Record
+    if (isAiAudioCapturing && autoStartedAiRecordKeyRef.current) {
+      const [startedSchedId, startedDateKey] = autoStartedAiRecordKeyRef.current.split('::');
+      const matchedStarted = schedules.find((s) => s.id === startedSchedId);
+      if (
+        matchedStarted &&
+        matchedStarted.roomId === activeRoom.id &&
+        matchedStarted.completedOccurrences?.[startedDateKey]?.status === 'completed'
+      ) {
+        stopAiAudioCapture().catch(() => {});
+        sahoToast.info(
+          'Đã tự động dừng AI Record',
+          `Cuộc họp "${matchedStarted.topic}" đã kết thúc.`
+        );
+        return;
+      }
+    }
+
+    const active = getActiveScheduleForRoom(activeRoom.id, schedules, scheduleClockNow);
+    if (!active) return;
+    if (!active.schedule.autoRecordMeetingNote) return;
+    if (active.schedule.completedOccurrences?.[active.dateKey]?.status === 'completed') return;
+
+    const occKey = `${active.schedule.id}::${active.dateKey || todayKey}`;
+    if (autoStartedAiRecordKeyRef.current === occKey) return;
+
+    autoStartedAiRecordKeyRef.current = occKey;
+    if (!isAiAudioCapturing) {
+      toggleAiAudioCapture()
+        .then((res) => {
+          if (res === 'started') {
+            sahoToast.info(
+              'Đã tự động bật AI Record',
+              `Đang ghi âm tự động cho cuộc họp "${active.schedule.topic}". Bạn có thể tắt bất cứ lúc nào.`
+            );
+          }
+        })
+        .catch(() => {});
+    }
+  }, [
+    activeRoom,
+    connectionState,
+    canUseMeetings,
+    schedules,
+    scheduleClockNow,
+    isAiAudioCapturing,
+    toggleAiAudioCapture,
+    stopAiAudioCapture,
+  ]);
 
   // Download captured AI Record audio (.webm) cleanly to the user's computer
   const downloadAiRecording = useCallback(() => {
@@ -5622,11 +6563,32 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         roomTitle: input.roomTitle || input.roomId,
         description: (input.description || '').trim(),
         invitedAccounts: Array.from(new Set((input.invitedAccounts || []).filter(Boolean))),
+        isPrivate: Boolean(input.isPrivate),
+        autoRecordMeetingNote: Boolean(input.autoRecordMeetingNote),
+        autoCreateMeetingTasks: Boolean(input.autoCreateMeetingTasks),
         createdByAccount: currentUser.account,
         createdByName: currentUser.name || currentUser.account,
         createdAt: Date.now(),
       };
       await set(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`), record);
+
+      // If booked into a Private room, ensure all invited schedule members are also allowed in that room
+      const targetRoomObj = dbRoomsMap[record.roomId];
+      if (targetRoomObj?.isPrivate && record.invitedAccounts.length > 0) {
+        const merged = new Map<string, string>();
+        (targetRoomObj.allowedAccounts || []).forEach((a) => {
+          const c = (a || '').trim();
+          if (c) merged.set(c.toLowerCase(), c);
+        });
+        record.invitedAccounts.forEach((a) => {
+          const c = (a || '').trim();
+          if (c) merged.set(c.toLowerCase(), c);
+        });
+        update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${record.roomId}`), {
+          allowedAccounts: Array.from(merged.values()),
+          updatedAt: Date.now(),
+        }).catch(() => {});
+      }
 
       // Notify every invited member (excluding creator) via in-app bell + web push
       const displayDate = /^\d{4}-\d{2}-\d{2}$/.test(record.date)
@@ -5647,7 +6609,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       return record;
     },
-    [currentUser, canUseMeetings]
+    [currentUser, canUseMeetings, dbRoomsMap]
   );
 
   const updateSchedule = useCallback(
@@ -5670,6 +6632,15 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (updates.invitedAccounts !== undefined) {
         payload.invitedAccounts = Array.from(new Set(updates.invitedAccounts.filter(Boolean)));
       }
+      if (updates.isPrivate !== undefined) {
+        payload.isPrivate = Boolean(updates.isPrivate);
+      }
+      if (updates.autoRecordMeetingNote !== undefined) {
+        payload.autoRecordMeetingNote = Boolean(updates.autoRecordMeetingNote);
+      }
+      if (updates.autoCreateMeetingTasks !== undefined) {
+        payload.autoCreateMeetingTasks = Boolean(updates.autoCreateMeetingTasks);
+      }
       await update(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`), payload);
       return true;
     },
@@ -5685,21 +6656,51 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (scheduleId: string, dateKey: string, summaryId?: string): Promise<boolean> => {
       if (!currentUser || !canUseMeetings || !scheduleId || !dateKey) return false;
       const targetSchedule = schedules.find((s) => s.id === scheduleId);
+      const isCreator = Boolean(
+        targetSchedule?.createdByAccount &&
+          currentUser.account &&
+          targetSchedule.createdByAccount.trim().toLowerCase() ===
+            currentUser.account.trim().toLowerCase()
+      );
+      if (currentUser.role !== 'Admin' && !isCreator) {
+        return false;
+      }
       const matchedSummary = summaryId
         ? summaries.find((s) => s.id === summaryId) || null
         : targetSchedule
           ? findMatchingSummaryForSchedule(targetSchedule, dateKey, summaries)
           : null;
 
+      // If AI Record is currently running in this meeting's room, stop it cleanly when the meeting ends
+      if (
+        targetSchedule &&
+        activeRoomIdRef.current === targetSchedule.roomId &&
+        aiAudioRecorderRef.current
+      ) {
+        await stopAiAudioCapture().catch(() => {});
+      }
+
+      const endMs = Date.now();
       const existingOcc = targetSchedule?.completedOccurrences?.[dateKey];
       const existingAttended = existingOcc?.attended || {};
+      const startMs =
+        existingOcc?.startedAt ||
+        (targetSchedule ? parseScheduleStartMs(dateKey, targetSchedule.startTime) : endMs);
       const toSafeKey = (acc: string) => acc.trim().toLowerCase().replace(/[.#$/\[\]]/g, '_');
+
+      const { updates: attUpdates, finalMap } = buildFinalizedAttendeesUpdates(
+        existingAttended,
+        startMs,
+        endMs
+      );
+
       const occUpdates: Record<string, any> = {
         status: 'completed',
-        ...(existingOcc?.startedAt ? { startedAt: existingOcc.startedAt } : {}),
-        endedAt: Date.now(),
+        startedAt: startMs,
+        endedAt: endMs,
         endedByAccount: currentUser.account,
         endedByName: currentUser.name || currentUser.account,
+        ...attUpdates,
         ...(matchedSummary ? { summaryId: matchedSummary.id } : {}),
       };
 
@@ -5710,25 +6711,38 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       Object.values(targetRoomObj?.participants || {}).forEach((p) => {
         if (!p?.account) return;
         const safeKey = toSafeKey(p.account);
-        if (!safeKey || existingAttended[safeKey]) return;
-        occUpdates[`attended/${safeKey}`] = {
+        if (!safeKey || finalMap[safeKey]) return;
+        const clampedJoin = Math.max(startMs, p.joinedAt || startMs);
+        const entry: MeetingScheduleAttendee = {
           account: p.account,
           name: p.name || p.account,
-          joinedAt: p.joinedAt || Date.now(),
+          joinedAt: clampedJoin,
+          lastSeenAt: endMs,
+          leftAt: endMs,
+          activeSessionStartAt: null,
+          totalActiveMs: Math.max(0, endMs - clampedJoin),
         };
+        finalMap[safeKey] = entry;
+        occUpdates[`attended/${safeKey}`] = entry;
       });
       if (targetSchedule && activeRoomIdRef.current === targetSchedule.roomId) {
         sessionParticipantsRef.current.forEach((formattedLabel, accLower) => {
           const safeKey = toSafeKey(accLower);
-          if (!safeKey || existingAttended[safeKey] || occUpdates[`attended/${safeKey}`]) return;
+          if (!safeKey || finalMap[safeKey]) return;
           const accMatch = /@([A-Za-z0-9._-]+)/.exec(formattedLabel);
           const acc = accMatch?.[1] || accLower;
           const name = formattedLabel.replace(/\s*\(@[^)]+\)\s*$/, '').trim() || acc;
-          occUpdates[`attended/${safeKey}`] = {
+          const entry: MeetingScheduleAttendee = {
             account: acc,
             name,
-            joinedAt: Date.now(),
+            joinedAt: startMs,
+            lastSeenAt: endMs,
+            leftAt: endMs,
+            activeSessionStartAt: null,
+            totalActiveMs: Math.max(0, endMs - startMs),
           };
+          finalMap[safeKey] = entry;
+          occUpdates[`attended/${safeKey}`] = entry;
         });
       }
 
@@ -5745,14 +6759,40 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           scheduleTopic: targetSchedule.topic,
         }).catch(() => {});
       }
+
+      // Auto-create individual 100%-Done meeting tasks per attendee if option is enabled
+      if (targetSchedule) {
+        await createAutoMeetingTasksIfEnabled({
+          schedule: targetSchedule,
+          dateKey,
+          startedAt: startMs,
+          endedAt: endMs,
+          attendedMap: finalMap,
+        });
+      }
       return true;
     },
-    [currentUser, canUseMeetings, schedules, summaries, rooms]
+    [
+      currentUser,
+      canUseMeetings,
+      schedules,
+      summaries,
+      rooms,
+      stopAiAudioCapture,
+      parseScheduleStartMs,
+      buildFinalizedAttendeesUpdates,
+      createAutoMeetingTasksIfEnabled,
+    ]
   );
 
   const reopenSchedule = useCallback(
     async (scheduleId: string, dateKey: string): Promise<boolean> => {
       if (!currentUser || !canUseMeetings || !scheduleId || !dateKey) return false;
+      const key = `${scheduleId}::${dateKey}`;
+      createdMeetingTasksKeysRef.current.delete(key);
+      if (autoStartedAiRecordKeyRef.current === key) {
+        autoStartedAiRecordKeyRef.current = null;
+      }
       await remove(
         ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}/completedOccurrences/${dateKey}`)
       );
@@ -5831,7 +6871,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         clearAiSummaryError,
         createRoom,
         updateRoom,
+        inviteUsersToRoom,
         deleteRoom,
+        togglePinRoom,
+        reorderRooms,
         joinRoom,
         leaveRoom,
         toggleMute,

@@ -190,6 +190,7 @@ interface AppContextType {
   
   tasks: Task[];
   addTask: (task: Omit<Task, 'id' | 'orderInMilestone'>) => Task;
+  addTasksBatch: (taskList: Omit<Task, 'id' | 'orderInMilestone'>[]) => Task[];
   createGroupWithSubtasks: (
     groupData: Omit<Task, 'id' | 'orderInMilestone'>,
     initialSubtasks?: Array<{
@@ -2830,6 +2831,111 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
     return newTask;
+  };
+
+  const addTasksBatch = (taskDataList: Omit<Task, 'id' | 'orderInMilestone'>[]): Task[] => {
+    if (!taskDataList || taskDataList.length === 0) return [];
+    const nowIso = new Date().toISOString();
+    const authorName = authSession?.name || 'Admin';
+    const authorAccount = authSession?.account || 'Admin';
+    const authorRole = authSession?.role || 'Admin';
+    const creatorDisplay = `${authorName} (@${authorAccount})`;
+
+    const createdList: Task[] = [];
+    let workingList = [...tasks];
+
+    taskDataList.forEach((taskData, idx) => {
+      const effectiveMilestoneId = taskData.milestoneId || '';
+      const milestoneTasks = workingList.filter((t) => t.milestoneId === effectiveMilestoneId);
+      const assignedCode =
+        taskData.code ||
+        generateNextTaskCode({
+          milestoneId: effectiveMilestoneId,
+          role: taskData.role,
+          isSubtask: false,
+          existingTasks: workingList,
+          milestones,
+          roles,
+        });
+
+      const pct = taskData.completionPercentage ?? 0;
+      let initialStatus: TaskStatus = taskData.status || 'To do';
+      if (pct >= 100) {
+        initialStatus = 'Done';
+      } else if (pct > 0 && initialStatus === 'To do') {
+        initialStatus = 'In Progress';
+      }
+
+      const safeTitle = ensureTaskTitlePrefix(taskData.title, taskData.role, roles);
+      const initialLog: TaskActivityLog = {
+        id: `log-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: nowIso,
+        authorName,
+        authorAccount,
+        authorRole,
+        actionType: 'CREATE',
+        summary: `Tự động tạo task họp [${assignedCode}] (${initialStatus} · ${pct}%)`,
+      };
+
+      const newTask: Task = {
+        ...taskData,
+        milestoneId: effectiveMilestoneId,
+        code: assignedCode,
+        title: safeTitle,
+        id: `tsk-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 5)}`,
+        orderInMilestone: milestoneTasks.length + 1,
+        status: initialStatus,
+        estimatedEffort: Math.min(
+          24,
+          Math.max(0, taskData.estimatedEffort !== undefined ? Number(taskData.estimatedEffort) || 0 : 1)
+        ),
+        actualEffort: Math.min(24, Math.max(0, Number(taskData.actualEffort) || 0)),
+        memberEfforts: taskData.memberEfforts,
+        completionPercentage: pct,
+        weekNumber:
+          taskData.weekNumber !== undefined
+            ? taskData.weekNumber
+            : taskData.assigneeAccount
+            ? selectedWeek
+            : undefined,
+        year: taskData.year || selectedYear,
+        createdBy: taskData.createdBy || creatorDisplay,
+        createdAt: taskData.createdAt || nowIso,
+        updatedBy: creatorDisplay,
+        updatedAt: nowIso,
+        priority: taskData.priority || 'Medium',
+        activityLogs:
+          Array.isArray(taskData.activityLogs) && taskData.activityLogs.length > 0
+            ? taskData.activityLogs
+            : [initialLog],
+      };
+
+      workingList = [...workingList, newTask];
+      createdList.push(newTask);
+      saveTaskToFirebase(newTask).catch(console.error);
+
+      if (newTask.assigneeAccount) {
+        const isSelf =
+          newTask.assigneeAccount.trim().toLowerCase() ===
+          (authSession?.account || '').trim().toLowerCase();
+        if (!isSelf) {
+          sendPushNotification({
+            targetAccount: newTask.assigneeAccount,
+            senderAccount: authorAccount,
+            senderName: authorName,
+            title: `Task họp tự động: ${newTask.title}`,
+            body: `Đã ghi nhận ${newTask.actualEffort}h tham gia cuộc họp (100% Done).`,
+            taskId: newTask.id,
+            type: 'TASK_ASSIGNED',
+            url: `/task/${encodeURIComponent(newTask.code || newTask.id)}`,
+          }).catch(console.error);
+        }
+      }
+    });
+
+    setTasks(workingList);
+    saveLocalTasksCache(workingList);
+    return createdList;
   };
 
   // Atomic creation of a Main task along with detailed new subtasks and/or linked existing tasks
@@ -6817,6 +6923,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteMilestone,
         tasks,
         addTask,
+        addTasksBatch,
         createGroupWithSubtasks,
         wrapTaskIntoNewGroup,
         dismissGroupLegacyEffort,

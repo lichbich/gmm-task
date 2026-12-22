@@ -2,13 +2,14 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
-import { UserRole, User } from '../types/task';
+import { UserRole, User, isUserAdminOrPO } from '../types/task';
 import {
   SYSTEM_FEATURES,
   SYSTEM_FEATURE_CATEGORIES,
   SystemFeatureDefinition,
   SystemPermissionsMatrix,
   getDefaultPermissionsMatrix,
+  getEffectiveRolePermission,
   checkUserSystemPermission,
 } from '../lib/permissionsHelper';
 import {
@@ -75,9 +76,10 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
 }) => {
   const { users, currentUser, systemPermissions, updateSystemPermissions, confirmDialog } = useApp();
 
+  // Both Admin and PO (or anyone granted `permissions_manage`) can configure the Permissions Matrix
   const isAdmin =
-    currentUser?.account?.toLowerCase() === 'admin' ||
-    currentUser?.role === 'Admin';
+    isUserAdminOrPO(currentUser) ||
+    checkUserSystemPermission(currentUser, 'permissions_manage', systemPermissions);
 
   const [activeMode, setActiveMode] = useState<'ROLES' | 'USERS'>('ROLES');
   const [matrixState, setMatrixState] = useState<SystemPermissionsMatrix>(() => {
@@ -108,7 +110,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
 
     setMatrixState((prev) => {
       const currentRolePerms = prev.rolePermissions?.[role] || {};
-      const currentVal = !!currentRolePerms[featureKey];
+      const currentVal = getEffectiveRolePermission(role, featureKey, prev);
       const nextRolePerms = {
         ...currentRolePerms,
         [featureKey]: !currentVal,
@@ -130,8 +132,9 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
     if (!isAdmin || role === 'Admin') return;
 
     setMatrixState((prev) => {
-      const currentRolePerms = prev.rolePermissions?.[role] || {};
-      const allEnabled = SYSTEM_FEATURES.every((f) => !!currentRolePerms[f.key]);
+      const allEnabled = SYSTEM_FEATURES.every((f) =>
+        getEffectiveRolePermission(role, f.key, prev)
+      );
       const nextRolePerms: Record<string, boolean> = {};
 
       SYSTEM_FEATURES.forEach((f) => {
@@ -500,7 +503,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                               const isRoleAdmin = role === 'Admin';
                               const isChecked = isRoleAdmin
                                 ? true
-                                : !!matrixState.rolePermissions?.[role]?.[feat.key];
+                                : getEffectiveRolePermission(role, feat.key, matrixState);
 
                               return (
                                 <td

@@ -147,7 +147,17 @@ export interface MeetingWhiteboardPoint {
 
 export interface MeetingWhiteboardItem {
   id: string;
-  type: 'pen' | 'highlighter' | 'line' | 'arrow' | 'rect' | 'ellipse' | 'text' | 'sticky' | 'image';
+  type:
+    | 'pen'
+    | 'highlighter'
+    | 'eraser'
+    | 'line'
+    | 'arrow'
+    | 'rect'
+    | 'ellipse'
+    | 'text'
+    | 'sticky'
+    | 'image';
   color: string;
   strokeWidth: number;
   points?: MeetingWhiteboardPoint[];
@@ -181,6 +191,10 @@ export interface MeetingRoomRecord {
   kind: MeetingRoomKind;
   roleCode?: string;
   isPermanent?: boolean;
+  isPinned?: boolean;
+  isPrivate?: boolean;
+  allowedAccounts?: string[];
+  sortOrder?: number;
   description?: string;
   relatedMilestoneId?: string;
   relatedTaskId?: string;
@@ -202,6 +216,10 @@ export interface MeetingScheduleAttendee {
   account: string;
   name?: string;
   joinedAt: number;
+  lastSeenAt?: number;
+  leftAt?: number | null;
+  activeSessionStartAt?: number | null;
+  totalActiveMs?: number;
 }
 
 export interface MeetingScheduleOccurrenceState {
@@ -211,6 +229,8 @@ export interface MeetingScheduleOccurrenceState {
   endedByAccount?: string;
   endedByName?: string;
   summaryId?: string;
+  tasksCreatedAt?: number;
+  createdTaskCount?: number;
   attended?: Record<string, MeetingScheduleAttendee>;
 }
 
@@ -225,11 +245,52 @@ export interface MeetingScheduleRecord {
   roomTitle: string;
   description?: string;
   invitedAccounts: string[];
+  isPrivate?: boolean;
+  autoRecordMeetingNote?: boolean;
+  autoCreateMeetingTasks?: boolean;
   createdByAccount: string;
   createdByName: string;
   createdAt: number;
   updatedAt?: number;
   completedOccurrences?: Record<string, MeetingScheduleOccurrenceState>;
+}
+
+/**
+ * Computes an attendee's exact active duration (in ms) during a scheduled meeting,
+ * strictly starting from `meetingStartMs` (scheduled start time) even if they entered early.
+ */
+export function computeAttendeeDurationMs(
+  attendee: MeetingScheduleAttendee,
+  meetingStartMs: number,
+  meetingEndMs: number
+): number {
+  const safeEnd = Math.max(meetingStartMs, meetingEndMs);
+  const priorMs = Math.max(0, attendee.totalActiveMs || 0);
+
+  if (attendee.activeSessionStartAt) {
+    const sessStart = Math.max(meetingStartMs, attendee.activeSessionStartAt);
+    const rawSessEnd = attendee.leftAt || attendee.lastSeenAt || safeEnd;
+    const sessEnd = Math.min(safeEnd, Math.max(sessStart, rawSessEnd));
+    return priorMs + Math.max(0, sessEnd - sessStart);
+  }
+
+  if (priorMs > 0) {
+    return priorMs;
+  }
+
+  const sessStart = Math.max(meetingStartMs, attendee.joinedAt || meetingStartMs);
+  const rawSessEnd = attendee.leftAt || attendee.lastSeenAt || safeEnd;
+  const sessEnd = Math.min(safeEnd, Math.max(sessStart, rawSessEnd));
+  return Math.max(0, sessEnd - sessStart);
+}
+
+/**
+ * Converts meeting duration in ms to Saho Task effort hours (rounded to 2 decimals, min 0.1h, max 24h).
+ */
+export function msToMeetingEffortHours(durationMs: number): number {
+  const hours = durationMs / 3_600_000;
+  const rounded = Math.round(hours * 100) / 100;
+  return Math.max(0.1, Math.min(24, rounded));
 }
 
 export function getMeetingDateKey(dateOrMs: Date | number): string {
@@ -437,4 +498,118 @@ export function doesScheduleOccurOnDate(
     return td === expectedDay;
   }
   return false;
+}
+
+/**
+ * Returns true if `userAccount` is allowed to view/join a meeting schedule.
+ * Public schedules are visible to everyone; Private schedules are visible ONLY to creator + invited members.
+ */
+export function canUserSeeMeetingSchedule(
+  schedule: MeetingScheduleRecord | null | undefined,
+  userAccount?: string | null
+): boolean {
+  if (!schedule) return false;
+  if (!schedule.isPrivate) return true;
+  const acc = (userAccount || '').trim().toLowerCase();
+  if (!acc) return false;
+  if ((schedule.createdByAccount || '').trim().toLowerCase() === acc) return true;
+  return (schedule.invitedAccounts || []).some(
+    (a) => typeof a === 'string' && a.trim().toLowerCase() === acc
+  );
+}
+
+/**
+ * Finds an active or imminent (within 10 min pre-join window) Private scheduled meeting occupying `roomId`.
+ */
+export function getActivePrivateScheduleForRoom(
+  roomId: string,
+  schedules: MeetingScheduleRecord[],
+  nowMs: number = Date.now()
+): ActiveRoomScheduleMatch | null {
+  if (!roomId || !schedules.length) return null;
+  const nowDate = new Date(nowMs);
+  const dateKey = getMeetingDateKey(nowDate);
+  const PRE_JOIN_LOCK_MS = 10 * 60_000;
+  const MAX_OVERTIME_MS = 4 * 60 * 60_000;
+
+  for (const sc of schedules) {
+    if (!sc.isPrivate || sc.roomId !== roomId) continue;
+    if (!doesScheduleOccurOnDate(sc, nowDate)) continue;
+    const occ = sc.completedOccurrences?.[dateKey];
+    if (occ?.status === 'completed') continue;
+    const win = getScheduleWindowMs(dateKey, sc.startTime, sc.endTime);
+    if (!win) continue;
+
+    const isInProgress = occ?.status === 'in-progress' && nowMs <= win.endMs + MAX_OVERTIME_MS;
+    const isInScheduledWindow =
+      nowMs >= win.startMs - PRE_JOIN_LOCK_MS && nowMs <= win.endMs;
+    if (isInProgress || isInScheduledWindow) {
+      return {
+        schedule: sc,
+        dateKey,
+        startMs: win.startMs,
+        endMs: win.endMs,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Checks whether `userAccount` can see/enter a private room or a room currently hosting an active private meeting.
+ */
+export function canUserAccessMeetingRoom(
+  room: Partial<MeetingRoomRecord> | null | undefined,
+  userAccount?: string | null,
+  schedules: MeetingScheduleRecord[] = [],
+  nowMs: number = Date.now()
+): { allowed: boolean; reason?: string; lockedByPrivateSchedule?: MeetingScheduleRecord } {
+  const acc = (userAccount || '').trim().toLowerCase();
+  if (!acc) {
+    return {
+      allowed: false,
+      reason: 'Vui lòng đăng nhập để tham gia phòng họp.',
+    };
+  }
+
+  if (room?.isPrivate) {
+    const isCreator =
+      Boolean(room.createdByAccount) &&
+      (room.createdByAccount || '').trim().toLowerCase() === acc;
+    const isExplicitlyAllowed = (room.allowedAccounts || []).some(
+      (a) => typeof a === 'string' && a.trim().toLowerCase() === acc
+    );
+    const isInvitedToRoomSchedule = Boolean(
+      room.id &&
+        schedules.some(
+          (sc) =>
+            sc.roomId === room.id &&
+            ((sc.createdByAccount || '').trim().toLowerCase() === acc ||
+              (sc.invitedAccounts || []).some(
+                (a) => typeof a === 'string' && a.trim().toLowerCase() === acc
+              ))
+        )
+    );
+    if (!isCreator && !isExplicitlyAllowed && !isInvitedToRoomSchedule) {
+      return {
+        allowed: false,
+        reason:
+          'Đây là phòng họp riêng tư (Private). Chỉ những thành viên được mời mới có thể tham gia.',
+      };
+    }
+  }
+
+  if (room?.id) {
+    const activePriv = getActivePrivateScheduleForRoom(room.id, schedules, nowMs);
+    if (activePriv && !canUserSeeMeetingSchedule(activePriv.schedule, acc)) {
+      return {
+        allowed: false,
+        reason:
+          'Phòng họp đang có cuộc họp riêng tư (Private). Chỉ thành viên được mời mới có thể tham gia.',
+        lockedByPrivateSchedule: activePriv.schedule,
+      };
+    }
+  }
+
+  return { allowed: true };
 }

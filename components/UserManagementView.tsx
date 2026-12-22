@@ -333,11 +333,14 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     currentUser,
     confirmDialog,
     releaseTasksOfDisabledUsers,
+    hasPermission,
   } = useApp();
 
   // SUB-TAB & SEARCH STATE (controlled by Sidebar/MainAppClient when props provided)
   const isAdmin = currentUser?.role === 'Admin';
   const canViewTempPassword = isUserAdminOrPO(currentUser);
+  const canManagePermissions =
+    isUserAdminOrPO(currentUser) || hasPermission('permissions_manage', currentUser);
   const [internalSubTab, setInternalSubTab] = useState<'USERS' | 'ROLES' | 'PERMISSIONS'>(() => {
     if (typeof window !== 'undefined') {
       const parsed = parseSahoRoute(window.location.pathname, window.location.search);
@@ -345,18 +348,27 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     }
     return 'USERS';
   });
-  const activeSubTab: 'USERS' | 'ROLES' | 'PERMISSIONS' = !isAdmin
-    ? 'USERS'
-    : activeSubTabProp ?? internalSubTab;
+  const resolveAllowedSubTab = useCallback(
+    (tab: 'USERS' | 'ROLES' | 'PERMISSIONS'): 'USERS' | 'ROLES' | 'PERMISSIONS' => {
+      if (isAdmin) return tab;
+      if (tab === 'PERMISSIONS' && canManagePermissions) return 'PERMISSIONS';
+      return 'USERS';
+    },
+    [isAdmin, canManagePermissions]
+  );
+  const activeSubTab: 'USERS' | 'ROLES' | 'PERMISSIONS' = resolveAllowedSubTab(
+    activeSubTabProp ?? internalSubTab
+  );
   const setActiveSubTab = useCallback(
     (tab: 'USERS' | 'ROLES' | 'PERMISSIONS') => {
+      const allowed = resolveAllowedSubTab(tab);
       if (onChangeSubTab) {
-        onChangeSubTab(tab);
+        onChangeSubTab(allowed);
       } else {
-        setInternalSubTab(tab);
+        setInternalSubTab(allowed);
       }
     },
-    [onChangeSubTab]
+    [onChangeSubTab, resolveAllowedSubTab]
   );
   const [userDetailEditMode, setUserDetailEditMode] = useState(false);
   const [userSearchQuery, setUserSearchQuery] = useState('');
@@ -364,21 +376,22 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const permActionsRef = useRef<{ resetToDefaults: () => void; save: () => void } | null>(null);
   const isMouseDownOnBatchBackdrop = useRef(false);
 
-  // Non-admin roles should only see the USERS list
+  // Restrict disallowed sub-tabs for non-admin/non-PO users
   useEffect(() => {
-    if (!isAdmin && internalSubTab !== 'USERS') {
-      setInternalSubTab('USERS');
+    const allowed = resolveAllowedSubTab(internalSubTab);
+    if (allowed !== internalSubTab) {
+      setInternalSubTab(allowed);
     }
-  }, [isAdmin, internalSubTab]);
+  }, [internalSubTab, resolveAllowedSubTab]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || activeSubTabProp !== undefined) return;
     return subscribeSahoRoutePopState(({ parsed }) => {
       if (parsed.section === 'users' && parsed.userSubTab && !parsed.modal) {
-        setInternalSubTab(isAdmin ? parsed.userSubTab : 'USERS');
+        setInternalSubTab(resolveAllowedSubTab(parsed.userSubTab));
       }
     });
-  }, [isAdmin, activeSubTabProp]);
+  }, [activeSubTabProp, resolveAllowedSubTab]);
 
   // SORT STATE FOR USER TABLE
   const [sortField, setSortField] = useState<'account' | 'name' | 'role' | 'level' | null>(null);
@@ -1577,7 +1590,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                     <Shield className="w-5 h-5 sm:w-6 sm:h-6 text-[#1890FF]" />
                     <span>Danh Mục Role & Chuyên Môn ({roles.length})</span>
                   </>
-                ) : activeSubTab === 'PERMISSIONS' && isAdmin ? (
+                ) : activeSubTab === 'PERMISSIONS' && canManagePermissions ? (
                   <>
                     <ShieldCheck className="w-5 h-5 sm:w-6 sm:h-6 text-[#1890FF]" />
                     <span>Phân Quyền Hệ Thống</span>
@@ -1589,17 +1602,21 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                   </>
                 )}
               </h2>
-              {isAdmin ? (
+              {activeSubTab === 'PERMISSIONS' && canManagePermissions ? (
                 <>
                   <span className="text-xs font-medium px-2.5 py-0.5 rounded-[12px] bg-[rgba(179,127,235,0.16)] text-[#9254DE]">
-                    Admin Only
+                    Admin &amp; PO
                   </span>
-                  {activeSubTab === 'PERMISSIONS' && permState.isDirty && (
+                  {permState.isDirty && (
                     <span className="px-2.5 py-0.5 rounded-[12px] text-[11px] font-medium bg-[rgba(255,77,79,0.16)] text-[#FF4D4F] animate-pulse">
                       Có thay đổi chưa lưu
                     </span>
                   )}
                 </>
+              ) : isAdmin ? (
+                <span className="text-xs font-medium px-2.5 py-0.5 rounded-[12px] bg-[rgba(179,127,235,0.16)] text-[#9254DE]">
+                  Admin Only
+                </span>
               ) : (
                 <span className="text-xs font-medium px-2.5 py-0.5 rounded-[12px] bg-[rgba(24,144,255,0.14)] text-[#1890FF]">
                   {users.filter((u) => !u.disabled && u.status !== 'disabled').length} thành viên
@@ -1609,7 +1626,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
             <p className="text-xs text-[#838899] dark:text-slate-400 mt-1">
               {activeSubTab === 'ROLES' && isAdmin
                 ? 'Quản lý danh mục các Role/Chuyên môn, mô tả và thứ tự hiển thị trên toàn hệ thống.'
-                : activeSubTab === 'PERMISSIONS' && isAdmin
+                : activeSubTab === 'PERMISSIONS' && canManagePermissions
                 ? 'Cấu hình quyền truy cập chức năng theo từng Vai trò (Role) và tùy biến quyền riêng cho từng Thành viên.'
                 : isAdmin
                 ? 'Admin tạo, sửa, khóa tài khoản thành viên và cấp mật khẩu khởi tạo trong toàn hệ thống.'
@@ -1617,7 +1634,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
             </p>
           </div>
 
-          {isAdmin && (
+          {(isAdmin || (activeSubTab === 'PERMISSIONS' && canManagePermissions)) && (
             <div className="shrink-0 flex items-center gap-2 flex-wrap">
               {activeSubTab === 'PERMISSIONS' ? (
                 <>

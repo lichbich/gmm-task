@@ -14,6 +14,7 @@ import {
   Trash2,
   Copy,
   Check,
+  Lock,
 } from 'lucide-react';
 import { Modal } from './common/Modal';
 import { UserAvatar } from './common/UserAvatar';
@@ -21,6 +22,7 @@ import {
   MeetingRoomRecord,
   MeetingScheduleRecord,
   doesScheduleOccurOnDate,
+  canUserSeeMeetingSchedule,
 } from '../types/meeting';
 import { User } from '../types/task';
 
@@ -29,6 +31,7 @@ interface MeetingRoomDetailModalProps {
   onClose: () => void;
   schedules: MeetingScheduleRecord[];
   users: User[];
+  currentUserAccount?: string;
   initialDate?: Date;
   canEdit: boolean;
   canDelete: boolean;
@@ -72,6 +75,7 @@ export const MeetingRoomDetailModal: React.FC<MeetingRoomDetailModalProps> = ({
   onClose,
   schedules,
   users,
+  currentUserAccount,
   initialDate,
   canEdit,
   canDelete,
@@ -180,8 +184,14 @@ export const MeetingRoomDetailModal: React.FC<MeetingRoomDetailModalProps> = ({
               >
                 <Video className="w-4 h-4" />
               </div>
-              <div className="flex-1 min-w-0 min-h-[40px] px-3.5 py-2 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] text-[14px] font-semibold text-[#1D202A] dark:text-slate-100 flex items-center">
+              <div className="flex-1 min-w-0 min-h-[40px] px-3.5 py-2 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] text-[14px] font-semibold text-[#1D202A] dark:text-slate-100 flex items-center justify-between gap-2">
                 <span className="truncate">{room.title}</span>
+                {room.isPrivate && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[rgba(245,158,11,0.14)] text-[#B45309] dark:text-amber-300 text-[11px] font-semibold shrink-0">
+                    <Lock className="w-3 h-3" />
+                    <span>Riêng tư{room.allowedAccounts?.length ? ` · ${room.allowedAccounts.length}` : ''}</span>
+                  </span>
+                )}
               </div>
             </div>
 
@@ -447,6 +457,23 @@ export const MeetingRoomDetailModal: React.FC<MeetingRoomDetailModalProps> = ({
                   {/* Booked Slots in THIS Room */}
                   {roomDaySchedules.map((sc) => {
                     const { topPx, heightPx } = getBlockTopAndHeight(sc.startTime, sc.endTime);
+                    const canSeeDetails = canUserSeeMeetingSchedule(sc, currentUserAccount);
+                    if (!canSeeDetails) {
+                      return (
+                        <div
+                          key={sc.id}
+                          style={{ top: topPx + 1, height: Math.max(26, heightPx - 2) }}
+                          title={`${sc.startTime}–${sc.endTime} · Lịch họp riêng tư`}
+                          className="absolute left-1 right-1 z-10 rounded-[6px] border-l-[3px] border-[#D97706] bg-[rgba(245,158,11,0.12)] dark:bg-amber-950/45 px-2 py-1 overflow-hidden text-left"
+                        >
+                          <div className="flex items-center gap-1 text-[10.5px] font-bold text-[#B45309] dark:text-amber-300 leading-tight truncate">
+                            <Lock className="w-2.5 h-2.5 shrink-0" />
+                            <span className="font-mono shrink-0">{sc.startTime}</span>
+                            <span className="truncate">Lịch họp riêng tư</span>
+                          </div>
+                        </div>
+                      );
+                    }
                     return (
                       <button
                         key={sc.id}
@@ -461,6 +488,7 @@ export const MeetingRoomDetailModal: React.FC<MeetingRoomDetailModalProps> = ({
                         className="absolute left-1 right-1 z-10 rounded-[6px] border-l-[3px] border-[#0AB185] bg-[rgba(10,177,133,0.14)] dark:bg-emerald-950/55 hover:bg-[rgba(10,177,133,0.22)] px-2 py-1 overflow-hidden text-left transition cursor-pointer"
                       >
                         <div className="flex items-center gap-1 text-[10.5px] font-bold text-[#088E6A] dark:text-emerald-300 leading-tight truncate">
+                          {sc.isPrivate && <Lock className="w-2.5 h-2.5 text-[#D97706] shrink-0" />}
                           <span className="font-mono shrink-0">{sc.startTime}</span>
                           <span className="truncate text-[#1D202A] dark:text-slate-100">
                             {sc.topic}

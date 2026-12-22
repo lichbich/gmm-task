@@ -24,7 +24,11 @@ import {
 import { useApp } from '../context/AppContext';
 import { useMeeting } from '../context/MeetingContext';
 import { Task, Milestone, Ticket, User, ProjectResource, getEffectiveTaskStatus } from '../types/task';
-import { MeetingRoomRecord, MeetingScheduleRecord } from '../types/meeting';
+import {
+  MeetingRoomRecord,
+  MeetingScheduleRecord,
+  canUserSeeMeetingSchedule,
+} from '../types/meeting';
 import { UserAvatar } from './common/UserAvatar';
 import { SahoStatusTag } from './common/SahoControls';
 import {
@@ -618,6 +622,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = React.memo(({
       });
 
       const matchedSchedules = schedules.filter((sc: MeetingScheduleRecord) => {
+        if (!canUserSeeMeetingSchedule(sc, currentUser?.account)) return false;
         if (effectiveFilter === 'all' && tokens.length === 0) return false;
         const searchable = [
           sc.topic,

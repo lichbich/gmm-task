@@ -21,12 +21,16 @@ import {
   CheckCircle2,
   ExternalLink,
   UserCheck,
+  HelpCircle,
+  FilePenLine,
+  Lock,
 } from 'lucide-react';
 import { Modal } from './common/Modal';
 import { DatePicker } from './common/DatePicker';
 import { TimePicker } from './common/TimePicker';
 import { Dropdown, DropdownOption } from './common/Dropdown';
 import { UserAvatar } from './common/UserAvatar';
+import { SahoToggle, SahoTooltip } from './common/SahoControls';
 import {
   MeetingRecurrence,
   MeetingRoomKind,
@@ -35,6 +39,8 @@ import {
   MeetingScheduleOccurrenceState,
   MeetingSummaryRecord,
   doesScheduleOccurOnDate,
+  canUserSeeMeetingSchedule,
+  computeAttendeeDurationMs,
 } from '../types/meeting';
 import { User, RoleItem, isUserDisabled, isRoleMatched } from '../types/task';
 import type { CreateMeetingScheduleInput } from '../context/MeetingContext';
@@ -58,6 +64,8 @@ interface BookMeetingModalProps {
     kind: MeetingRoomKind;
     roleCode?: string;
     description?: string;
+    isPrivate?: boolean;
+    allowedAccounts?: string[];
   }) => Promise<MeetingRoomRecord | null>;
   onSave: (
     input: CreateMeetingScheduleInput,
@@ -142,6 +150,9 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
   const [roomId, setRoomId] = useState('');
   const [description, setDescription] = useState('');
   const [invitedAccounts, setInvitedAccounts] = useState<string[]>([]);
+  const [isPrivate, setIsPrivate] = useState(false);
+  const [autoRecordMeetingNote, setAutoRecordMeetingNote] = useState(false);
+  const [autoCreateMeetingTasks, setAutoCreateMeetingTasks] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -155,6 +166,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
   const [isQuickCreateRoomOpen, setIsQuickCreateRoomOpen] = useState(false);
   const [quickRoomTitle, setQuickRoomTitle] = useState('');
   const [quickRoomDesc, setQuickRoomDesc] = useState('');
+  const [quickRoomPrivate, setQuickRoomPrivate] = useState(false);
   const [isCreatingQuickRoom, setIsCreatingQuickRoom] = useState(false);
 
   // Mobile collapsible toggle for Day Timeline (always visible on desktop `lg:`)
@@ -167,6 +179,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     setIsQuickCreateRoomOpen(false);
     setQuickRoomTitle('');
     setQuickRoomDesc('');
+    setQuickRoomPrivate(false);
     setIsMemberPickerOpen(false);
     setMemberSearch('');
     setShowMobileTimeline(false);
@@ -180,6 +193,9 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
       setRoomId(editingSchedule.roomId || rooms[0]?.id || '');
       setDescription(editingSchedule.description || '');
       setInvitedAccounts(editingSchedule.invitedAccounts || []);
+      setIsPrivate(Boolean(editingSchedule.isPrivate));
+      setAutoRecordMeetingNote(Boolean(editingSchedule.autoRecordMeetingNote));
+      setAutoCreateMeetingTasks(Boolean(editingSchedule.autoCreateMeetingTasks));
     } else {
       const defaults = getDefaultStartEndTimes();
       setTopic('');
@@ -190,6 +206,9 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
       setRoomId(rooms[0]?.id || '');
       setDescription('');
       setInvitedAccounts(currentUser?.account ? [currentUser.account] : []);
+      setIsPrivate(false);
+      setAutoRecordMeetingNote(false);
+      setAutoCreateMeetingTasks(false);
     }
   };
 
@@ -242,11 +261,25 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
   // Compute actual attendees for completed meeting detail (merging recorded room attendance + linked AI Meeting Note)
   const actualAttendeesList = useMemo(() => {
     if (!readOnly || occurrenceState?.status !== 'completed') return [];
-    const results: Array<{ account?: string; name: string; user?: User; joinedAt?: number; isInvited: boolean }> = [];
+    const results: Array<{
+      account?: string;
+      name: string;
+      user?: User;
+      joinedAt?: number;
+      durationMin?: number;
+      isInvited: boolean;
+    }> = [];
     const seen = new Set<string>();
     const invitedSet = new Set(invitedAccounts.map((a) => a.trim().toLowerCase()));
+    const meetStartMs = occurrenceState.startedAt || 0;
+    const meetEndMs = occurrenceState.endedAt || Date.now();
 
-    const addAttendee = (rawAcc?: string, rawName?: string, joinedAt?: number) => {
+    const addAttendee = (
+      rawAcc?: string,
+      rawName?: string,
+      joinedAt?: number,
+      durationMin?: number
+    ) => {
       let acc = (rawAcc || '').trim();
       let name = (rawName || '').trim();
       let user = acc ? usersByAccount.get(acc.toLowerCase()) : undefined;
@@ -275,6 +308,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
         name: resolvedName,
         user,
         joinedAt,
+        durationMin,
         isInvited: Boolean(resolvedAcc && invitedSet.has(resolvedAcc.toLowerCase())),
       });
     };
@@ -283,7 +317,12 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     if (occurrenceState?.attended && typeof occurrenceState.attended === 'object') {
       Object.values(occurrenceState.attended)
         .sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0))
-        .forEach((att) => addAttendee(att.account, att.name, att.joinedAt));
+        .forEach((att) => {
+          const durMs =
+            meetStartMs > 0 ? computeAttendeeDurationMs(att, meetStartMs, meetEndMs) : 0;
+          const durMin = durMs > 0 ? Math.max(1, Math.round(durMs / 60_000)) : undefined;
+          addAttendee(att.account, att.name, att.joinedAt, durMin);
+        });
     }
 
     // 2. Supplement from linked AI Meeting Note participants & transcript speakers
@@ -514,11 +553,14 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
         title: clean,
         kind: 'urgent',
         description: quickRoomDesc.trim() || undefined,
+        isPrivate: quickRoomPrivate,
+        allowedAccounts: quickRoomPrivate ? invitedAccounts : undefined,
       });
       if (created) {
         setRoomId(created.id);
         setQuickRoomTitle('');
         setQuickRoomDesc('');
+        setQuickRoomPrivate(false);
         setIsQuickCreateRoomOpen(false);
       }
     } finally {
@@ -547,6 +589,12 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
       setFormError('Vui lòng chọn phòng họp hoặc tạo phòng mới.');
       return;
     }
+    if (hasRoomConflict) {
+      setFormError(
+        'Phòng họp này đã có lịch họp trùng, vui lòng chọn phòng họp khác hoặc tạo phòng mới.'
+      );
+      return;
+    }
 
     const selectedRoom = rooms.find((r) => r.id === roomId);
     setFormError(null);
@@ -563,6 +611,9 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
           roomTitle: selectedRoom?.title || editingSchedule?.roomTitle || roomId,
           description: description.trim(),
           invitedAccounts,
+          isPrivate,
+          autoRecordMeetingNote,
+          autoCreateMeetingTasks,
         },
         editingSchedule?.id
       );
@@ -862,6 +913,15 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                             shape="circle"
                           />
                           <span className="truncate">{att.name}</span>
+                          {att.durationMin ? (
+                            <span className="text-[10px] font-mono font-semibold text-[#1890FF] tabular-nums shrink-0">
+                              {att.durationMin >= 60
+                                ? `${Math.floor(att.durationMin / 60)}h${
+                                    att.durationMin % 60 > 0 ? `${att.durationMin % 60}p` : ''
+                                  }`
+                                : `${att.durationMin}p`}
+                            </span>
+                          ) : null}
                           {invitedAccounts.length > 0 && !att.isInvited && (
                             <span className="text-[9.5px] font-semibold px-1.5 py-0.2 rounded-full bg-[rgba(24,144,255,0.12)] text-[#1890FF] shrink-0">
                               Tham gia thêm
@@ -1019,17 +1079,32 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                 <div className="flex-1 min-w-0 space-y-2">
                   <div className="flex items-center gap-2">
                     <div className="flex-1 min-w-0">
-                      <Dropdown
-                        value={roomId}
-                        onChange={(val) => {
-                          setRoomId(val);
-                          if (formError) setFormError(null);
-                        }}
-                        options={roomOptions}
-                        searchable
-                        placeholder="Tìm & chọn phòng họp có sẵn..."
-                        buttonClassName="h-10 rounded-[8px] border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#1B1B1C]"
-                      />
+                      <SahoTooltip
+                        disabled={!hasRoomConflict}
+                        placement="top"
+                        wrapperClassName="w-full"
+                        content={
+                          <span className="block max-w-[280px] whitespace-normal leading-relaxed">
+                            Phòng họp này đã có lịch họp trùng, vui lòng chọn phòng họp khác hoặc tạo phòng mới.
+                          </span>
+                        }
+                      >
+                        <Dropdown
+                          value={roomId}
+                          onChange={(val) => {
+                            setRoomId(val);
+                            if (formError) setFormError(null);
+                          }}
+                          options={roomOptions}
+                          searchable
+                          placeholder="Tìm & chọn phòng họp có sẵn..."
+                          buttonClassName={`h-10 rounded-[8px] bg-white dark:bg-[#1B1B1C] ${
+                            hasRoomConflict
+                              ? 'border-[#FF4D4F] ring-2 ring-[#FF4D4F]/15'
+                              : 'border-[#E8E9EF] dark:border-[#323438]'
+                          }`}
+                        />
+                      </SahoTooltip>
                     </div>
                     <button
                       type="button"
@@ -1080,27 +1155,40 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                         placeholder="Nội dung / Mục tiêu cuộc họp (tùy chọn)..."
                         className="w-full px-2.5 py-1.5 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#1B1B1C] text-[12px] text-[#1D202A] dark:text-slate-100 focus:border-[#1890FF] outline-none resize-none"
                       />
-                      <div className="flex items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setIsQuickCreateRoomOpen(false)}
-                          className="h-8 px-2.5 rounded-[7px] text-[12px] font-medium text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200 cursor-pointer"
-                        >
-                          Hủy
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleQuickCreateRoom}
-                          disabled={!quickRoomTitle.trim() || isCreatingQuickRoom}
-                          className="h-8 px-3 rounded-[7px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 text-white text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer transition"
-                        >
-                          {isCreatingQuickRoom ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Check className="w-3.5 h-3.5" />
-                          )}
-                          <span>Tạo &amp; chọn phòng</span>
-                        </button>
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <Lock className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                          <span className="text-[11.5px] font-medium text-[#1D202A] dark:text-slate-200 truncate">
+                            Phòng riêng tư (Private)
+                          </span>
+                          <SahoToggle
+                            size="sm"
+                            checked={quickRoomPrivate}
+                            onChange={setQuickRoomPrivate}
+                          />
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setIsQuickCreateRoomOpen(false)}
+                            className="h-8 px-2.5 rounded-[7px] text-[12px] font-medium text-[#838899] hover:text-[#1D202A] dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            Hủy
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleQuickCreateRoom}
+                            disabled={!quickRoomTitle.trim() || isCreatingQuickRoom}
+                            className="h-8 px-3 rounded-[7px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 text-white text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer transition"
+                          >
+                            {isCreatingQuickRoom ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Check className="w-3.5 h-3.5" />
+                            )}
+                            <span>Tạo &amp; chọn phòng</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -1137,6 +1225,148 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                 </div>
               )}
             </div>
+            {/* Row 6: Automation Options (Ghi meeting note & Tạo task họp cho thành viên sau meeting) */}
+            <div className="flex items-start gap-3">
+              <div className="w-6 h-8 flex items-center justify-center text-[#838899] shrink-0">
+                <FilePenLine className="w-4 h-4" />
+              </div>
+              <div className="flex-1 min-w-0 rounded-[10px] border border-[#E8E9EF] dark:border-[#323438] bg-[#FAFBFD] dark:bg-[#1B1B1C] divide-y divide-[#E8E9EF] dark:divide-[#323438]">
+                {/* Option 0: Private Meeting */}
+                <div className="px-3 py-2.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Lock className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                    <span className="text-[12.5px] font-medium text-[#1D202A] dark:text-slate-100 truncate">
+                      Cuộc họp riêng tư (Private)
+                    </span>
+                    <SahoTooltip
+                      content={
+                        <span className="block max-w-[280px] whitespace-normal leading-relaxed">
+                          Chỉ người tạo và những thành viên được mời trong danh sách mới có thể nhìn thấy lịch họp này và vào phòng trong khung giờ họp.
+                        </span>
+                      }
+                      placement="top"
+                    >
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        aria-label="Giải thích tính năng Cuộc họp riêng tư"
+                        className="w-4 h-4 rounded-full text-[#A2A6B4] hover:text-[#1890FF] flex items-center justify-center transition cursor-help shrink-0"
+                      >
+                        <HelpCircle className="w-3.5 h-3.5" />
+                      </button>
+                    </SahoTooltip>
+                  </div>
+                  {readOnly ? (
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 ${
+                        isPrivate
+                          ? 'bg-[rgba(245,158,11,0.14)] text-[#B45309] dark:text-amber-300'
+                          : 'bg-[#F3F4F7] dark:bg-[#292A2D] text-[#838899]'
+                      }`}
+                    >
+                      {isPrivate ? 'Riêng tư' : 'Công khai'}
+                    </span>
+                  ) : (
+                    <SahoToggle
+                      size="sm"
+                      checked={isPrivate}
+                      onChange={setIsPrivate}
+                    />
+                  )}
+                </div>
+
+                {/* Option 1: Auto AI Record Meeting Note */}
+                <div className="px-3 py-2.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[12.5px] font-medium text-[#1D202A] dark:text-slate-100 truncate">
+                      Ghi meeting note
+                    </span>
+                    <SahoTooltip
+                      content={
+                        <span className="block max-w-[270px] whitespace-normal leading-relaxed">
+                          Khi đến giờ bắt đầu cuộc họp, hệ thống tự động bật <strong>AI Record</strong> để ghi âm và tổng hợp biên bản họp cho đến khi cuộc họp kết thúc hoặc bạn chủ động tắt.
+                        </span>
+                      }
+                      placement="top"
+                    >
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        aria-label="Giải thích tính năng Ghi meeting note"
+                        className="w-4 h-4 rounded-full text-[#A2A6B4] hover:text-[#1890FF] flex items-center justify-center transition cursor-help shrink-0"
+                      >
+                        <HelpCircle className="w-3.5 h-3.5" />
+                      </button>
+                    </SahoTooltip>
+                  </div>
+                  {readOnly ? (
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${
+                        autoRecordMeetingNote
+                          ? 'bg-[rgba(10,177,133,0.14)] text-[#088E6A] dark:text-emerald-300'
+                          : 'bg-[#F3F4F7] dark:bg-[#292A2D] text-[#838899]'
+                      }`}
+                    >
+                      {autoRecordMeetingNote ? 'Đang bật' : 'Tắt'}
+                    </span>
+                  ) : (
+                    <SahoToggle
+                      size="sm"
+                      checked={autoRecordMeetingNote}
+                      onChange={setAutoRecordMeetingNote}
+                    />
+                  )}
+                </div>
+
+                {/* Option 2: Auto Create Meeting Tasks for Attendees */}
+                <div className="px-3 py-2.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[12.5px] font-medium text-[#1D202A] dark:text-slate-100 truncate">
+                      Tạo task họp cho thành viên sau meeting
+                    </span>
+                    <SahoTooltip
+                      content={
+                        <span className="block max-w-[290px] whitespace-normal leading-relaxed">
+                          Khi cuộc họp kết thúc, tự động tạo 1 task riêng cho từng thành viên đã tham gia với đúng effort theo thời gian họp thực tế của từng người (tính từ giờ bắt đầu cuộc họp) và tự kéo tiến độ lên <strong>100% Done</strong>.
+                        </span>
+                      }
+                      placement="top"
+                    >
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        aria-label="Giải thích tính năng Tạo task họp cho thành viên sau meeting"
+                        className="w-4 h-4 rounded-full text-[#A2A6B4] hover:text-[#1890FF] flex items-center justify-center transition cursor-help shrink-0"
+                      >
+                        <HelpCircle className="w-3.5 h-3.5" />
+                      </button>
+                    </SahoTooltip>
+                  </div>
+                  {readOnly ? (
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${
+                        autoCreateMeetingTasks
+                          ? 'bg-[rgba(24,144,255,0.14)] text-[#1890FF] dark:text-sky-300'
+                          : 'bg-[#F3F4F7] dark:bg-[#292A2D] text-[#838899]'
+                      }`}
+                    >
+                      {autoCreateMeetingTasks
+                        ? occurrenceState?.tasksCreatedAt && occurrenceState?.createdTaskCount
+                          ? `Đã tạo ${occurrenceState.createdTaskCount} task`
+                          : 'Đang bật'
+                        : 'Tắt'}
+                    </span>
+                  ) : (
+                    <SahoToggle
+                      size="sm"
+                      checked={autoCreateMeetingTasks}
+                      onChange={setAutoCreateMeetingTasks}
+                    />
+                  )}
+                </div>
+              </div>
+            </div>
+
             {/* Linked Meeting Note Card (when meeting is completed and has an attached AI Meeting Note) */}
             {readOnly && occurrenceState?.status === 'completed' && linkedSummary && (
               <div className="flex items-start gap-3">
@@ -1202,20 +1432,33 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
               >
                 Hủy
               </button>
-              <button
-                type="submit"
-                disabled={isSubmitting || !topic.trim() || !roomId}
-                className="flex-1 sm:flex-initial h-10 sm:h-9 px-5 rounded-[8px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 disabled:cursor-not-allowed text-white text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition cursor-pointer active:scale-[0.98]"
+              <SahoTooltip
+                disabled={!hasRoomConflict}
+                placement="top"
+                wrapperClassName={`flex-1 sm:flex-initial ${
+                  hasRoomConflict ? 'cursor-not-allowed' : ''
+                }`}
+                content={
+                  <span className="block max-w-[280px] whitespace-normal leading-relaxed">
+                    Phòng họp này đã có lịch họp trùng, vui lòng chọn phòng họp khác hoặc tạo phòng mới.
+                  </span>
+                }
               >
-                {isSubmitting ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Đang lưu...</span>
-                  </>
-                ) : (
-                  <span>{editingSchedule ? 'Lưu thay đổi' : 'Đặt lịch'}</span>
-                )}
-              </button>
+                <button
+                  type="submit"
+                  disabled={isSubmitting || !topic.trim() || !roomId || hasRoomConflict}
+                  className="w-full h-10 sm:h-9 px-5 rounded-[8px] bg-[#1890FF] hover:bg-[#40A9FF] disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none text-white text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition cursor-pointer active:scale-[0.98]"
+                >
+                  {isSubmitting ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Đang lưu...</span>
+                    </>
+                  ) : (
+                    <span>{editingSchedule ? 'Lưu thay đổi' : 'Đặt lịch'}</span>
+                  )}
+                </button>
+              </SahoTooltip>
             </div>
           )}
         </form>
@@ -1336,20 +1579,30 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                 {/* Other Booked Meetings on This Date */}
                 {dayExistingSchedules.map((sc) => {
                   const { topPx, heightPx } = getBlockTopAndHeight(sc.startTime, sc.endTime);
+                  const canSeeDetails = canUserSeeMeetingSchedule(sc, currentUser?.account);
+                  const displayTitle = canSeeDetails ? sc.topic : 'Lịch họp riêng tư';
+                  const displayRoom = canSeeDetails ? sc.roomTitle : sc.roomTitle;
                   return (
                     <div
                       key={sc.id}
                       style={{ top: topPx + 1, height: Math.max(22, heightPx - 2) }}
-                      title={`${sc.startTime}–${sc.endTime} · ${sc.topic} (${sc.roomTitle})`}
-                      className="absolute left-1 right-1 z-10 rounded-[6px] border-l-[3px] border-[#1890FF] bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/55 px-2 py-1 overflow-hidden pointer-events-none"
+                      title={`${sc.startTime}–${sc.endTime} · ${displayTitle} (${displayRoom})`}
+                      className={`absolute left-1 right-1 z-10 rounded-[6px] border-l-[3px] px-2 py-1 overflow-hidden pointer-events-none ${
+                        !canSeeDetails
+                          ? 'border-[#D97706] bg-[rgba(245,158,11,0.12)] dark:bg-amber-950/45'
+                          : 'border-[#1890FF] bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/55'
+                      }`}
                     >
                       <div className="flex items-center gap-1 text-[10.5px] font-bold text-[#1D202A] dark:text-slate-100 leading-tight truncate">
+                        {sc.isPrivate && (
+                          <Lock className="w-2.5 h-2.5 text-[#D97706] shrink-0" />
+                        )}
                         <span className="font-mono text-[#1890FF] shrink-0">{sc.startTime}</span>
-                        <span className="truncate">{sc.topic}</span>
+                        <span className="truncate">{displayTitle}</span>
                       </div>
                       {heightPx >= 38 && (
                         <div className="text-[10px] text-[#838899] truncate mt-0.5">
-                          {sc.roomTitle}
+                          {displayRoom}
                         </div>
                       )}
                     </div>
