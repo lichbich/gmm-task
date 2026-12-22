@@ -19,6 +19,7 @@ import {
 } from '../lib/custom-effects/CodeComponentId_01bf77d94add74e8222115e4eed761cb294d1f8e_624';
 import { SahoCheckbox } from './common/SahoControls';
 import { GMMLogo } from './common/GMMLogo';
+import { SnowfallOverlay, useSeasonalEvent } from './events/SeasonalEventProvider';
 import { lockBodyScroll, unlockBodyScroll } from '../hooks/useModalAnimation';
 
 const REMEMBER_ACCOUNT_KEY = 'saho_remember_account';
@@ -318,6 +319,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     >
       {/* Ambient Saho Fluid Backdrop (Memoized to keep 60fps shader uninterrupted) */}
       <LoginAmbientBackdrop />
+      <SeasonalLoginOverlay />
 
       {/* Centered Single-Viewport Layout (Zero Internal Card Scroll) */}
       <div className="min-h-full w-full flex items-center justify-center p-4 sm:p-6 relative z-10">
@@ -333,6 +335,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             <div className="flex items-center justify-center shrink-0">
               <GMMLogo size={54} />
             </div>
+
+            <SeasonalLoginGreeting />
 
             <div className="space-y-1.5">
               <h1 className="text-[18px] leading-[26px] font-bold text-[#1D202A] dark:text-slate-100 tracking-tight">
@@ -553,5 +557,32 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         </div>
       </div>
     </div>
+  );
+};
+
+const SeasonalLoginOverlay: React.FC = () => {
+  const { showEffects, activeEvent } = useSeasonalEvent();
+  if (!showEffects || !activeEvent?.effects.loginTheme) return null;
+
+  return (
+    <>
+      <div
+        className="pointer-events-none fixed inset-0 z-[1] bg-gradient-to-b from-sky-900/20 via-transparent to-emerald-900/15 dark:from-sky-950/35 dark:to-emerald-950/20"
+        aria-hidden="true"
+      />
+      <SnowfallOverlay variant="login" />
+    </>
+  );
+};
+
+const SeasonalLoginGreeting: React.FC = () => {
+  const { showEffects, activeEvent } = useSeasonalEvent();
+  if (!showEffects || !activeEvent?.effects.loginTheme) return null;
+
+  return (
+    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFF1F0] dark:bg-red-950/40 border border-[#FFCCC7] dark:border-red-800/50 text-[#CF1322] dark:text-red-300 text-[12px] font-semibold shadow-xs">
+      <span aria-hidden="true">{activeEvent.badgeEmoji}</span>
+      <span>{activeEvent.greeting}</span>
+    </span>
   );
 };

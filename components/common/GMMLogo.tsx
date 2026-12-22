@@ -1,4 +1,10 @@
-import React from 'react';
+'use client';
+
+import React, { useEffect, useState } from 'react';
+import { isChristmasSeason } from '../../lib/seasonalEvents';
+import { SantaHatSvg, useOptionalSeasonalEvent } from '../events/SeasonalEventProvider';
+
+export { isChristmasSeason };
 
 interface GMMLogoProps {
   className?: string;
@@ -6,6 +12,8 @@ interface GMMLogoProps {
   showText?: boolean;
   textClassName?: string;
   subtextClassName?: string;
+  /** Optional override to force/hide the seasonal Santa hat for previewing */
+  showSantaHat?: boolean;
 }
 
 export const GMMLogo: React.FC<GMMLogoProps> = ({
@@ -14,12 +22,27 @@ export const GMMLogo: React.FC<GMMLogoProps> = ({
   showText = false,
   textClassName = '',
   subtextClassName = '',
+  showSantaHat,
 }) => {
+  const seasonal = useOptionalSeasonalEvent();
+  const [fallbackHoliday, setFallbackHoliday] = useState(false);
+
+  useEffect(() => {
+    if (!seasonal) {
+      setFallbackHoliday(isChristmasSeason());
+    }
+  }, [seasonal]);
+
+  const activeHolidayHat = seasonal
+    ? seasonal.activeEvent?.logoAccessory === 'santa-hat'
+    : fallbackHoliday;
+  const renderSantaHat = showSantaHat ?? activeHolidayHat;
+
   return (
     <div className={`flex items-center gap-3 ${className}`}>
       {/* Icon Emblem Container */}
       <div
-        className="relative shrink-0 flex items-center justify-center transition-transform duration-300 hover:scale-105 active:scale-95 group"
+        className="relative shrink-0 flex items-center justify-center transition-transform duration-300 hover:scale-105 active:scale-95 group overflow-visible"
         style={{ width: size, height: size }}
       >
         <svg
@@ -28,7 +51,7 @@ export const GMMLogo: React.FC<GMMLogoProps> = ({
           viewBox="0 0 100 100"
           fill="none"
           xmlns="http://www.w3.org/2000/svg"
-          className="w-full h-full"
+          className="w-full h-full overflow-visible"
         >
           <defs>
             <linearGradient id="backCardGrad" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">
@@ -92,6 +115,15 @@ export const GMMLogo: React.FC<GMMLogoProps> = ({
             strokeLinejoin="round"
           />
         </svg>
+
+        {/* Layer 5: Seasonal Santa Hat (from central Seasonal Events config) */}
+        {renderSantaHat && (
+          <SantaHatSvg
+            className="absolute inset-0 w-full h-full"
+            filterId="logoSantaHatShadow"
+            gradId="logoSantaHatGrad"
+          />
+        )}
       </div>
 
       {showText && (

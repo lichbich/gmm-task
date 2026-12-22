@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono, Roboto } from "next/font/google";
 import "./globals.css";
+import { SeasonalEventProvider } from "../components/events/SeasonalEventProvider";
 import "driver.js/dist/driver.css";
 
 const roboto = Roboto({
@@ -119,7 +120,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: JSON.stringify(sahoBrandJsonLd) }}
         />
-        {children}
+        <SeasonalEventProvider>{children}</SeasonalEventProvider>
       </body>
     </html>
   );

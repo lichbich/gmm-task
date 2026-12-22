@@ -7,6 +7,7 @@ import { UserProfileModal } from './UserProfileModal';
 import { NotificationBell } from './NotificationBell';
 import { UserAvatar } from './common/UserAvatar';
 import { sahoToast } from './common/SahoToast';
+import { HeaderLightsGarland, useSeasonalEvent } from './events/SeasonalEventProvider';
 import type { MainSectionType, TaskTabType, UserSubTabType } from './Sidebar';
 import {
   Menu,
@@ -31,6 +32,7 @@ import {
   ChevronDown,
   Video,
   Search,
+  Snowflake,
 } from 'lucide-react';
 import { AppNotification } from '../types/notification';
 import {
@@ -234,6 +236,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   // Always reflect the active operational week (immediately advances after Chốt Tuần!)
   const currentWeek = selectedWeek;
+  const { activeEvent, fxEnabled, toggleFx } = useSeasonalEvent();
 
   // Count open tickets for current user's team / user (for mobile bottom bar badge)
   const openTicketsCount =
@@ -276,6 +279,7 @@ export const Header: React.FC<HeaderProps> = ({
     <>
       {/* Saho Page Header (Breadcrumb Left, Actions Right) */}
       <header className="sticky top-0 z-20 bg-[#F3F4F7]/90 dark:bg-[#1B1B1C]/92 backdrop-blur-md border-b border-[#E8E9EF] dark:border-[#2E3033]">
+        <HeaderLightsGarland />
         <div className="w-full px-3 sm:px-4 lg:px-5 h-[56px] flex items-center justify-between gap-3">
           {/* Left: Mobile Drawer Trigger + Saho Breadcrumb */}
           <div className="flex items-center gap-2.5 min-w-0">
@@ -622,10 +626,43 @@ export const Header: React.FC<HeaderProps> = ({
                 )}
               </div>
             )}
-            <span className="hidden md:inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 text-[12px] font-medium text-[#838899] dark:text-slate-300">
-              <span className="w-[6px] h-[6px] rounded-full bg-[#1890FF]" />
+            <span
+              title={activeEvent && fxEnabled ? activeEvent.greeting : undefined}
+              className="hidden md:inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 text-[12px] font-medium text-[#838899] dark:text-slate-300"
+            >
+              {activeEvent && fxEnabled ? (
+                <span className="text-[13px] leading-none" aria-hidden="true">
+                  {activeEvent.badgeEmoji}
+                </span>
+              ) : (
+                <span className="w-[6px] h-[6px] rounded-full bg-[#1890FF]" />
+              )}
               <span>Tuần {currentWeek}</span>
             </span>
+
+            {activeEvent && (
+              <button
+                type="button"
+                onClick={toggleFx}
+                title={
+                  fxEnabled
+                    ? `Tắt hiệu ứng ${activeEvent.name}`
+                    : `Bật hiệu ứng ${activeEvent.name}`
+                }
+                aria-label={
+                  fxEnabled
+                    ? `Tắt hiệu ứng ${activeEvent.name}`
+                    : `Bật hiệu ứng ${activeEvent.name}`
+                }
+                className={`w-8 h-8 rounded-[8px] border flex items-center justify-center transition cursor-pointer ${
+                  fxEnabled
+                    ? 'bg-sky-50 dark:bg-sky-950/50 border-sky-200 dark:border-sky-800 text-[#1890FF] dark:text-sky-300'
+                    : 'bg-white dark:bg-slate-900 border-[#E8E9EF] dark:border-slate-800 text-[#838899] hover:text-[#1890FF] hover:border-[#1890FF]'
+                }`}
+              >
+                <Snowflake className="w-4 h-4" />
+              </button>
+            )}
 
             <NotificationBell onSelectTask={onSelectTask} />
 

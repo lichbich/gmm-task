@@ -6,6 +6,7 @@ import { database, ref, onValue, set, remove } from '../lib/firebase';
 import { MEETINGS_ROOT_NODE } from '../context/MeetingContext';
 import { sahoToast } from './common/SahoToast';
 import { SahoTooltip } from './common/SahoTooltip';
+import { SeasonalWhiteboardCorner } from './events/SeasonalEventProvider';
 import type {
   MeetingWhiteboardItem,
   MeetingWhiteboardLiveCursor,
@@ -2750,6 +2751,7 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
 
       {/* INTERACTIVE CANVAS STAGE */}
       <div ref={containerRef} className="relative flex-1 min-h-0 w-full overflow-hidden">
+        <SeasonalWhiteboardCorner />
         <canvas
           ref={canvasRef}
           onPointerDown={(e) => {

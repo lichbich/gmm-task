@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { User, Milestone, Task, TaskStatus, TaskWeeklyHistoryEntry, WeeklyAwardSummary, WeeklyHistoryArchive, RoleItem, ProjectResource, TaskActivityLog, TicketActivityLog, UserRole, Specialization, isTaskUnworked, Ticket, TicketComment, TicketPriority, TicketStatus, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, isUserAdminOrPO, getMemberTaskEffort, isRoleMatched, getUserLevelRank, isUserDisabled, DeletedTaskRecord, TRASH_RETENTION_DAYS } from '../types/task';
 import { sahoToast } from '../components/common/SahoToast';
+import { triggerSeasonalBurst } from '../lib/seasonalEvents';
 import {
   getWeeklyHistoryKey,
   buildWeeklyHistoryEntryFromTask,
@@ -3591,6 +3592,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Synchronize parent tasks if a subtask was updated or linked/unlinked
     const parentsToSync = new Set<string>();
     const currentTaskBeforeUpdate = tasks.find((t) => t.id === id);
+
+    // Trigger festive completion burst when a task transitions to 100% / DONE
+    if (targetTaskUpdated && currentTaskBeforeUpdate) {
+      const wasDone =
+        (currentTaskBeforeUpdate.completionPercentage ?? 0) >= 100 ||
+        currentTaskBeforeUpdate.status === 'Done';
+      const isNowDone =
+        ((targetTaskUpdated as Task).completionPercentage ?? 0) >= 100 ||
+        (targetTaskUpdated as Task).status === 'Done';
+      if (!wasDone && isNowDone) {
+        triggerSeasonalBurst();
+      }
+    }
     if (currentTaskBeforeUpdate?.subtaskParentId) {
       parentsToSync.add(currentTaskBeforeUpdate.subtaskParentId);
     }

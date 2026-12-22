@@ -13,6 +13,7 @@ import { User, getTodayDateOnlyString } from '../../types/task';
 import { DecryptedImage } from './DecryptedImage';
 import { useOptionalApp } from '../../context/AppContext';
 import { getMemberUniqueTraits, computeMemberEmotion } from '../../lib/avatarHelper';
+import { SantaHatSvg, useOptionalSeasonalEvent } from '../events/SeasonalEventProvider';
 
 export interface UserAvatarProps {
   user?: Partial<User> | null;
@@ -37,6 +38,8 @@ export interface UserAvatarProps {
   gaze?: Gaze | 'pointer';
   frame?: Frame;
   scale?: string; // Zoom scale (defaults to scale-135)
+  /** Hiển thị mũ lễ hội (vd: mũ Noel) nếu đang trong mùa sự kiện */
+  showSeasonalHat?: boolean;
 }
 
 const EMOTION_ANIMATION_CLASSES: Record<Expression, string> = {
@@ -136,9 +139,14 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   gaze = 'pointer',
   frame = 'none',
   scale = 'scale-120',
+  showSeasonalHat = false,
 }) => {
   const [isHovered, setIsHovered] = React.useState(false);
   const app = useOptionalApp();
+  const seasonal = useOptionalSeasonalEvent();
+  const renderSeasonalHat =
+    showSeasonalHat &&
+    Boolean(seasonal?.showEffects && seasonal.activeEvent?.effects.avatarAccessory === 'santa-hat');
 
   const effectiveAccount = user?.account || account || 'NV';
   const effectiveName = user?.name || name || effectiveAccount;
@@ -261,6 +269,14 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
           />
         )}
       </div>
+
+      {renderSeasonalHat && (
+        <SantaHatSvg
+          className="absolute inset-0 w-full h-full z-10"
+          filterId="avatarHatShadow"
+          gradId="avatarHatGrad"
+        />
+      )}
 
       {showStatus && (
         <span

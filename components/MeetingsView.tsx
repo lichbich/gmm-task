@@ -327,6 +327,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     isScreenSharing,
     isCameraOn,
     isHandRaised,
+    audioPlaybackBlocked,
+    unlockAudioPlayback,
     localScreenStream,
     localCameraStream,
     remoteMediaMap,
@@ -2034,6 +2036,23 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Autoplay / AudioContext recovery banner when browser blocks meeting audio (e.g. deep-link auto-join) */}
+        {audioPlaybackBlocked && (
+          <div className="px-3.5 py-2 rounded-[10px] bg-[#FFF7E6] dark:bg-amber-950/40 border border-[#FFD591] dark:border-amber-700/50 flex items-center justify-between gap-2.5 flex-wrap shrink-0">
+            <div className="flex items-center gap-2 text-[12.5px] font-medium text-[#AD4E00] dark:text-amber-200 min-w-0">
+              <Volume2 className="w-4 h-4 shrink-0 text-[#FA8C16]" />
+              <span>Trình duyệt đang tạm chặn âm thanh phòng họp — bấm để kích hoạt loa &amp; micro</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void unlockAudioPlayback()}
+              className="h-7 px-3 rounded-[7px] bg-[#FA8C16] hover:bg-[#FFA940] text-white text-[12px] font-semibold transition cursor-pointer shrink-0 active:scale-95"
+            >
+              Bật âm thanh ngay
+            </button>
+          </div>
+        )}
 
         {/* Tier-2 Soft Suggestion Banner after stopping AI Record during an active scheduled meeting */}
         {endScheduleSuggestion && (

@@ -1138,6 +1138,7 @@ export const AwardLeaderboard: React.FC<AwardLeaderboardProps> = ({
                             role={leader.role}
                             size="md"
                             shape="circle"
+                            showSeasonalHat
                           />
                         </div>
                         {isTopOne && (

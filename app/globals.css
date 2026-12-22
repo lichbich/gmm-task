@@ -1651,8 +1651,67 @@ input[type="password"]::-ms-clear {
   .saho-flame-wave-mid,
   .saho-flame-wave-front,
   .saho-fire-ember,
-  .saho-flame-icon-dance {
+  .saho-flame-icon-dance,
+  .saho-snowflake,
+  .saho-garland-bulb,
+  .saho-burst-particle {
     animation: none !important;
     transition: none !important;
   }
+}
+
+/* ==========================================================================
+   SEASONAL EVENTS ANIMATIONS (Snowfall, Garland Lights, Completion Burst)
+   ========================================================================== */
+@keyframes saho-snow-fall {
+  0% {
+    transform: translate3d(0, -28px, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(var(--saho-drift, 18px), 52vh, 0) rotate(160deg);
+  }
+  100% {
+    transform: translate3d(calc(var(--saho-drift, 18px) * -0.4), calc(100vh + 32px), 0) rotate(320deg);
+  }
+}
+
+.saho-snowflake {
+  will-change: transform;
+  animation-name: saho-snow-fall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+@keyframes saho-light-twinkle {
+  0%, 100% {
+    opacity: 1;
+    filter: brightness(1.15);
+  }
+  50% {
+    opacity: 0.42;
+    filter: brightness(0.85);
+  }
+}
+
+.saho-garland-bulb {
+  animation: saho-light-twinkle 2.2s ease-in-out infinite;
+}
+
+@keyframes saho-burst-fly {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(0.7) rotate(0deg);
+  }
+  70% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--saho-tx, 0px), var(--saho-ty, 0px), 0) scale(0.95) rotate(var(--saho-rot, 180deg));
+  }
+}
+
+.saho-burst-particle {
+  will-change: transform, opacity;
+  animation: saho-burst-fly 1.15s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }

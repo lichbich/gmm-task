@@ -24,6 +24,7 @@ import {
 import { useApp } from './AppContext';
 import { isUserAdminOrPO, type Task } from '../types/task';
 import { sendPushNotification } from '../lib/notificationService';
+import { getActiveSeasonalEvent, readSeasonalFxEnabled } from '../lib/seasonalEvents';
 import { sahoToast } from '../components/common/SahoToast';
 import {
   extractSpeechAudioChunksFromFile,
@@ -138,6 +139,8 @@ interface MeetingContextValue {
   isCameraOn: boolean;
   isHandRaised: boolean;
   hasMicPermission: boolean;
+  audioPlaybackBlocked: boolean;
+  unlockAudioPlayback: () => Promise<void>;
   localScreenStream: MediaStream | null;
   localCameraStream: MediaStream | null;
   remoteMediaMap: Record<string, RemoteMediaBundle>;
@@ -482,10 +485,26 @@ function getRnnoiseWasmBinary(): Promise<ArrayBuffer> {
 let cachedQuackAudio: HTMLAudioElement | null = null;
 let cachedQuackBuffer: AudioBuffer | null = null;
 let quackBufferLoadingPromise: Promise<AudioBuffer | null> | null = null;
+let cachedSleighBellsAudio: HTMLAudioElement | null = null;
+let cachedSleighBellsBuffer: AudioBuffer | null = null;
+let sleighBellsLoadingPromise: Promise<AudioBuffer | null> | null = null;
 let lastQuackPlayedAt = 0;
 let lastJoinSoundAt = 0;
 let lastLeaveSoundAt = 0;
 let sharedUiSoundCtx: AudioContext | null = null;
+let uiSoundSinkId = '';
+
+function applyAudioSinkIdAsync(
+  el: HTMLAudioElement | null | undefined,
+  sinkId: string
+): Promise<void> {
+  if (!el) return Promise.resolve();
+  const anyEl = el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+  if (typeof anyEl.setSinkId !== 'function') return Promise.resolve();
+  return anyEl.setSinkId(sinkId || '').catch((err) => {
+    console.warn('[Meeting/Audio] setSinkId failed for HTMLAudioElement:', sinkId || 'default', err);
+  });
+}
 
 function getUiSoundContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -495,13 +514,107 @@ function getUiSoundContext(): AudioContext | null {
       if (!AudioCtx) return null;
       sharedUiSoundCtx = new AudioCtx();
     }
-    if (sharedUiSoundCtx.state === 'suspended') {
-      sharedUiSoundCtx.resume().catch(() => {});
-    }
     return sharedUiSoundCtx;
   } catch {
     return null;
   }
+}
+
+function setUiSoundSinkId(sinkId: string) {
+  uiSoundSinkId = sinkId || '';
+  if (sharedUiSoundCtx && sharedUiSoundCtx.state !== 'closed') {
+    const anyCtx = sharedUiSoundCtx as AudioContext & { setSinkId?: (id: string) => Promise<void> };
+    if (typeof anyCtx.setSinkId === 'function') {
+      anyCtx.setSinkId(uiSoundSinkId).catch((err) => {
+        console.warn('[Meeting/Audio] setSinkId failed for UI AudioContext:', uiSoundSinkId || 'default', err);
+      });
+    }
+  }
+  if (cachedQuackAudio) {
+    applyAudioSinkId(cachedQuackAudio, uiSoundSinkId);
+  }
+  if (cachedSleighBellsAudio) {
+    applyAudioSinkId(cachedSleighBellsAudio, uiSoundSinkId);
+  }
+}
+
+function resetUiSoundContext() {
+  if (sharedUiSoundCtx) {
+    const oldCtx = sharedUiSoundCtx;
+    sharedUiSoundCtx = null;
+    try {
+      oldCtx.close().catch(() => {});
+    } catch {}
+  }
+  cachedQuackBuffer = null;
+  quackBufferLoadingPromise = null;
+  cachedSleighBellsBuffer = null;
+  sleighBellsLoadingPromise = null;
+}
+
+function preloadSleighBellsBuffer(): Promise<AudioBuffer | null> {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  if (cachedSleighBellsBuffer) return Promise.resolve(cachedSleighBellsBuffer);
+  if (sleighBellsLoadingPromise) return sleighBellsLoadingPromise;
+
+  sleighBellsLoadingPromise = (async () => {
+    try {
+      const ctx = getUiSoundContext();
+      if (!ctx) return null;
+      const res = await fetch('/sounds/sleigh-bells.mp3?v=2');
+      if (!res.ok) return null;
+      const rawBuf = await res.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
+      cachedSleighBellsBuffer = decoded;
+      return decoded;
+    } catch {
+      sleighBellsLoadingPromise = null;
+      return null;
+    }
+  })();
+
+  return sleighBellsLoadingPromise;
+}
+
+async function playSleighBellsViaHtmlAudio() {
+  try {
+    if (!cachedSleighBellsAudio) {
+      cachedSleighBellsAudio = new Audio('/sounds/sleigh-bells.mp3?v=2');
+      cachedSleighBellsAudio.preload = 'auto';
+    }
+    cachedSleighBellsAudio.pause();
+    cachedSleighBellsAudio.currentTime = 0;
+    cachedSleighBellsAudio.volume = 0.62;
+    await applyAudioSinkIdAsync(cachedSleighBellsAudio, uiSoundSinkId);
+    await cachedSleighBellsAudio.play();
+  } catch (err) {
+    console.warn('[Meeting/Audio] HTMLAudio sleigh-bells playback failed:', err);
+  }
+}
+
+async function ensureUiSoundContextReady(): Promise<AudioContext | null> {
+  const ctx = getUiSoundContext();
+  if (!ctx) return null;
+  const anyCtx = ctx as AudioContext & {
+    sinkId?: string | { type?: string };
+    setSinkId?: (id: string) => Promise<void>;
+  };
+  if (typeof anyCtx.setSinkId === 'function') {
+    const currentSink = typeof anyCtx.sinkId === 'string' ? anyCtx.sinkId : '';
+    if (currentSink !== uiSoundSinkId) {
+      try {
+        await anyCtx.setSinkId(uiSoundSinkId);
+      } catch (err) {
+        console.warn('[Meeting/Audio] UI AudioContext setSinkId error:', uiSoundSinkId || 'default', err);
+      }
+    }
+  }
+  if (ctx.state === 'suspended') {
+    try {
+      await ctx.resume();
+    } catch {}
+  }
+  return ctx.state === 'running' ? ctx : null;
 }
 
 /**
@@ -513,51 +626,93 @@ function playMeetingJoinSound() {
   if (nowMs - lastJoinSoundAt < 350) return;
   lastJoinSoundAt = nowMs;
 
-  const ctx = getUiSoundContext();
-  if (!ctx) return;
+  void (async () => {
+    const activeEvent = getActiveSeasonalEvent();
+    const useSleighBells =
+      activeEvent?.effects.meetingJoinSound === 'christmas-bell' && readSeasonalFxEnabled();
 
-  try {
-    const t0 = ctx.currentTime + 0.01;
-    const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(2400, t0);
-    lp.connect(ctx.destination);
+    if (useSleighBells) {
+      const hasCtxSetSink =
+        typeof window !== 'undefined' &&
+        typeof (window.AudioContext?.prototype as any)?.setSinkId === 'function';
 
-    const schedulePop = (start: number, fStart: number, fEnd: number, dur: number, peak: number) => {
-      const osc = ctx.createOscillator();
-      const harm = ctx.createOscillator();
-      const gain = ctx.createGain();
-      const harmGain = ctx.createGain();
+      if (uiSoundSinkId && !hasCtxSetSink) {
+        await playSleighBellsViaHtmlAudio();
+        return;
+      }
 
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(fStart, start);
-      osc.frequency.exponentialRampToValueAtTime(fEnd, start + 0.048);
+      const ctx = await ensureUiSoundContextReady();
+      if (!ctx) {
+        await playSleighBellsViaHtmlAudio();
+        return;
+      }
 
-      harm.type = 'triangle';
-      harm.frequency.setValueAtTime(fStart * 2, start);
-      harm.frequency.exponentialRampToValueAtTime(fEnd * 2, start + 0.048);
+      const buf = cachedSleighBellsBuffer || (await preloadSleighBellsBuffer());
+      if (buf && ctx.state === 'running') {
+        try {
+          const src = ctx.createBufferSource();
+          const gain = ctx.createGain();
+          src.buffer = buf;
+          gain.gain.value = 0.62;
+          src.connect(gain);
+          gain.connect(ctx.destination);
+          src.start(0);
+          return;
+        } catch (err) {
+          console.warn('[Meeting/Audio] WebAudio sleigh-bells failed, falling back:', err);
+        }
+      }
 
-      gain.gain.setValueAtTime(0.0001, start);
-      gain.gain.linearRampToValueAtTime(peak, start + 0.008);
-      gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+      await playSleighBellsViaHtmlAudio();
+      return;
+    }
 
-      harmGain.gain.setValueAtTime(0.18, start);
+    const ctx = await ensureUiSoundContextReady();
+    if (!ctx) return;
 
-      osc.connect(gain);
-      harm.connect(harmGain);
-      harmGain.connect(gain);
-      gain.connect(lp);
+    try {
+      const t0 = ctx.currentTime + 0.015;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(2400, t0);
+      lp.connect(ctx.destination);
 
-      osc.start(start);
-      harm.start(start);
-      osc.stop(start + dur + 0.02);
-      harm.stop(start + dur + 0.02);
-    };
+      const schedulePop = (start: number, fStart: number, fEnd: number, dur: number, peak: number) => {
+        const osc = ctx.createOscillator();
+        const harm = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const harmGain = ctx.createGain();
 
-    // Crisp ascending "ba-dum!" (G4->B4 then D5->G5)
-    schedulePop(t0, 392, 493.88, 0.13, 0.22);
-    schedulePop(t0 + 0.082, 587.33, 783.99, 0.2, 0.25);
-  } catch {}
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(fStart, start);
+        osc.frequency.exponentialRampToValueAtTime(fEnd, start + 0.048);
+
+        harm.type = 'triangle';
+        harm.frequency.setValueAtTime(fStart * 2, start);
+        harm.frequency.exponentialRampToValueAtTime(fEnd * 2, start + 0.048);
+
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(peak, start + 0.008);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+
+        harmGain.gain.setValueAtTime(0.18, start);
+
+        osc.connect(gain);
+        harm.connect(harmGain);
+        harmGain.connect(gain);
+        gain.connect(lp);
+
+        osc.start(start);
+        harm.start(start);
+        osc.stop(start + dur + 0.02);
+        harm.stop(start + dur + 0.02);
+      };
+
+      // Crisp ascending "ba-dum!" (G4->B4 then D5->G5)
+      schedulePop(t0, 392, 493.88, 0.13, 0.22);
+      schedulePop(t0 + 0.082, 587.33, 783.99, 0.2, 0.25);
+    } catch {}
+  })();
 }
 
 /**
@@ -569,37 +724,39 @@ function playMeetingLeaveSound() {
   if (nowMs - lastLeaveSoundAt < 350) return;
   lastLeaveSoundAt = nowMs;
 
-  const ctx = getUiSoundContext();
-  if (!ctx) return;
+  void (async () => {
+    const ctx = await ensureUiSoundContextReady();
+    if (!ctx) return;
 
-  try {
-    const t0 = ctx.currentTime + 0.01;
-    const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(2000, t0);
-    lp.connect(ctx.destination);
+    try {
+      const t0 = ctx.currentTime + 0.015;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(2000, t0);
+      lp.connect(ctx.destination);
 
-    const schedulePop = (start: number, fStart: number, fEnd: number, dur: number, peak: number) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(fStart, start);
-      osc.frequency.exponentialRampToValueAtTime(fEnd, start + 0.055);
+      const schedulePop = (start: number, fStart: number, fEnd: number, dur: number, peak: number) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(fStart, start);
+        osc.frequency.exponentialRampToValueAtTime(fEnd, start + 0.055);
 
-      gain.gain.setValueAtTime(0.0001, start);
-      gain.gain.linearRampToValueAtTime(peak, start + 0.008);
-      gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(peak, start + 0.008);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
 
-      osc.connect(gain);
-      gain.connect(lp);
-      osc.start(start);
-      osc.stop(start + dur + 0.02);
-    };
+        osc.connect(gain);
+        gain.connect(lp);
+        osc.start(start);
+        osc.stop(start + dur + 0.02);
+      };
 
-    // Soft descending "dum-ba" (E5->C5 then B4->G4)
-    schedulePop(t0, 659.25, 523.25, 0.12, 0.16);
-    schedulePop(t0 + 0.085, 493.88, 392, 0.18, 0.14);
-  } catch {}
+      // Soft descending "dum-ba" (E5->C5 then B4->G4)
+      schedulePop(t0, 659.25, 523.25, 0.12, 0.16);
+      schedulePop(t0 + 0.085, 493.88, 392, 0.18, 0.14);
+    } catch {}
+  })();
 }
 
 /**
@@ -661,8 +818,25 @@ function preloadQuackBuffer(): Promise<AudioBuffer | null> {
   return quackBufferLoadingPromise;
 }
 
+async function playQuackViaHtmlAudio() {
+  try {
+    if (!cachedQuackAudio) {
+      cachedQuackAudio = new Audio('/sounds/quack.mp3');
+      cachedQuackAudio.preload = 'auto';
+    }
+    cachedQuackAudio.pause();
+    cachedQuackAudio.currentTime = 0;
+    cachedQuackAudio.volume = 0.72;
+    await applyAudioSinkIdAsync(cachedQuackAudio, uiSoundSinkId);
+    await cachedQuackAudio.play();
+  } catch (err) {
+    console.warn('[Meeting/Audio] HTMLAudio quack playback failed:', err);
+  }
+}
+
 /**
- * Plays a single crisp, INSTANT (<5ms) duck quack ("Quạc!") directly from the pre-trimmed Web Audio buffer.
+ * Plays a single crisp, INSTANT (<5ms) duck quack ("Quạc!") directly from the pre-trimmed Web Audio buffer,
+ * or via sink-bound HTMLAudioElement when a custom speaker is chosen on browsers without AudioContext.setSinkId.
  */
 function playHandRaiseChime() {
   if (typeof window === 'undefined') return;
@@ -670,46 +844,40 @@ function playHandRaiseChime() {
   if (nowMs - lastQuackPlayedAt < 300) return;
   lastQuackPlayedAt = nowMs;
 
-  const ctx = getUiSoundContext();
-  if (ctx && cachedQuackBuffer) {
-    try {
-      const src = ctx.createBufferSource();
-      const gain = ctx.createGain();
-      src.buffer = cachedQuackBuffer;
-      gain.gain.value = 0.78;
-      src.connect(gain);
-      gain.connect(ctx.destination);
-      src.start(0);
-      return;
-    } catch {}
-  }
+  void (async () => {
+    const hasCtxSetSink =
+      typeof window !== 'undefined' &&
+      typeof (window.AudioContext?.prototype as any)?.setSinkId === 'function';
 
-  // Trigger preload for next time & play immediately once decoded (or HTMLAudio fallback)
-  preloadQuackBuffer().then((buf) => {
-    const liveCtx = getUiSoundContext();
-    if (liveCtx && buf) {
+    if (uiSoundSinkId && !hasCtxSetSink) {
+      await playQuackViaHtmlAudio();
+      return;
+    }
+
+    const ctx = await ensureUiSoundContextReady();
+    if (!ctx) {
+      await playQuackViaHtmlAudio();
+      return;
+    }
+
+    const buf = cachedQuackBuffer || (await preloadQuackBuffer());
+    if (buf && ctx.state === 'running') {
       try {
-        const src = liveCtx.createBufferSource();
-        const gain = liveCtx.createGain();
+        const src = ctx.createBufferSource();
+        const gain = ctx.createGain();
         src.buffer = buf;
         gain.gain.value = 0.78;
         src.connect(gain);
-        gain.connect(liveCtx.destination);
+        gain.connect(ctx.destination);
         src.start(0);
         return;
-      } catch {}
-    }
-    try {
-      if (!cachedQuackAudio) {
-        cachedQuackAudio = new Audio('/sounds/quack.mp3');
-        cachedQuackAudio.preload = 'auto';
+      } catch (err) {
+        console.warn('[Meeting/Audio] WebAudio quack playback failed, falling back:', err);
       }
-      cachedQuackAudio.pause();
-      cachedQuackAudio.currentTime = 0;
-      cachedQuackAudio.volume = 0.72;
-      cachedQuackAudio.play().catch(() => {});
-    } catch {}
-  });
+    }
+
+    await playQuackViaHtmlAudio();
+  })();
 }
 
 function sanitizeSdpExtmaps(sdp: string, idToUriMap: Map<number, string>): string {
@@ -807,16 +975,14 @@ function saveLocalMeetingRoomsCache(roomsMap: Record<string, MeetingRoomRecord>)
 }
 
 function applyAudioSinkId(el: HTMLAudioElement | null | undefined, sinkId: string) {
-  if (!el) return;
-  const anyEl = el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
-  if (typeof anyEl.setSinkId !== 'function') return;
-  anyEl.setSinkId(sinkId || '').catch(() => {});
+  void applyAudioSinkIdAsync(el, sinkId);
 }
 
-// Generate a pleasant 2-note chime WAV Blob in memory so speaker tests route strictly through `setSinkId`
+// Generate a pleasant 3-note chime WAV Blob in memory (48kHz, 1.05s with a short warm-up lead-in)
+// so Windows WASAPI / Spatial Sound & Bluetooth HFP devices never swallow the test chime.
 function createSpeakerTestChimeUrl(): string {
-  const sampleRate = 24000;
-  const durationSec = 0.42;
+  const sampleRate = 48000;
+  const durationSec = 1.05;
   const numSamples = Math.floor(sampleRate * durationSec);
   const buffer = new ArrayBuffer(44 + numSamples * 2);
   const view = new DataView(buffer);
@@ -838,14 +1004,28 @@ function createSpeakerTestChimeUrl(): string {
   writeStr(36, 'data');
   view.setUint32(40, numSamples * 2, true);
 
+  const notes = [
+    { start: 0.12, freq: 659.25, decay: 11 }, // E5
+    { start: 0.4, freq: 830.61, decay: 10 }, // G#5
+    { start: 0.68, freq: 987.77, decay: 9 }, // B5
+  ];
+
   for (let i = 0; i < numSamples; i++) {
     const t = i / sampleRate;
-    const isSecondNote = t >= 0.16;
-    const localT = isSecondNote ? t - 0.16 : t;
-    const freq = isSecondNote ? 880 : 659.25; // E5 -> A5
-    const attack = Math.min(1, localT / 0.015);
-    const decay = Math.exp(-localT * (isSecondNote ? 10 : 14));
-    const sample = Math.sin(2 * Math.PI * freq * localT) * attack * decay * 0.32;
+    let sample = 0;
+    if (t < 0.12) {
+      // Very soft lead-in to wake up Bluetooth HFP/A2DP audio pipeline before note 1
+      sample = Math.sin(2 * Math.PI * 440 * t) * 0.0005;
+    } else {
+      for (const n of notes) {
+        if (t >= n.start) {
+          const localT = t - n.start;
+          const attack = Math.min(1, localT / 0.015);
+          const env = attack * Math.exp(-localT * n.decay);
+          sample += Math.sin(2 * Math.PI * n.freq * localT) * env * 0.34;
+        }
+      }
+    }
     view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, sample)) * 32767, true);
   }
 
@@ -909,10 +1089,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [isCameraOn, setIsCameraOn] = useState<boolean>(false);
   const [isHandRaised, setIsHandRaised] = useState<boolean>(false);
   const [hasMicPermission, setHasMicPermission] = useState<boolean>(true);
+  const [audioPlaybackBlocked, setAudioPlaybackBlocked] = useState<boolean>(false);
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   const [localCameraStream, setLocalCameraStream] = useState<MediaStream | null>(null);
   const [remoteMediaMap, setRemoteMediaMap] = useState<Record<string, RemoteMediaBundle>>({});
   const [subRetryNonce, setSubRetryNonce] = useState<number>(0);
+  const [pubRetryNonce, setPubRetryNonce] = useState<number>(0);
   const [speakingPeerIds, setSpeakingPeerIds] = useState<Set<string>>(new Set());
 
   // Device selection states
@@ -937,6 +1119,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   });
   const selectedAudioOutputDeviceIdRef = useRef<string>(selectedAudioOutputDeviceId);
   selectedAudioOutputDeviceIdRef.current = selectedAudioOutputDeviceId;
+  const selectedAudioDeviceIdRef = useRef<string>(selectedAudioDeviceId);
+  selectedAudioDeviceIdRef.current = selectedAudioDeviceId;
+  const isSpeakerMutedRef = useRef<boolean>(isSpeakerMuted);
+  isSpeakerMutedRef.current = isSpeakerMuted;
+  const audioPlaybackBlockedRef = useRef<boolean>(audioPlaybackBlocked);
+  audioPlaybackBlockedRef.current = audioPlaybackBlocked;
   const canSelectAudioOutput =
     typeof window !== 'undefined' &&
     typeof HTMLMediaElement !== 'undefined' &&
@@ -1028,6 +1216,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const soloCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const subBatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const subRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pubRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const speakerTestAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const speakerTestObjectUrlRef = useRef<string | null>(null);
+  const refreshMediaDevicesRef = useRef<() => Promise<void>>(async () => {});
+  const buildProcessedMicStreamRef = useRef<
+    ((rawStream: MediaStream, muted: boolean) => MediaStream) | null
+  >(null);
   const trackRetryCountRef = useRef<Map<string, number>>(new Map());
   const latestRemoteTracksRef = useRef<
     Array<{
@@ -2173,6 +2368,23 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const mixer = ensureAudioMixer();
     if (!mixer) return null;
     const ctx = mixer.ctx;
+    if (ctx.sampleRate !== 48000) {
+      console.warn(
+        '[Meeting/RNNoise] AudioContext sampleRate is not 48kHz, skipping RNNoise:',
+        ctx.sampleRate
+      );
+      rawMicStreamRef.current?.getAudioTracks().forEach((t) => {
+        try {
+          t.applyConstraints({
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          }).catch(() => {});
+        } catch {}
+      });
+      setIsAiNoiseSuppressionReady(false);
+      return null;
+    }
     if (!ctx.audioWorklet) {
       console.warn('[Meeting/RNNoise] AudioWorklet not supported in this browser.');
       return null;
@@ -2204,6 +2416,18 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         maxChannels: 1,
         wasmBinary: wasmBinary.slice(0),
       });
+      (node as unknown as AudioWorkletNode).onprocessorerror = (ev: Event) => {
+        console.warn('[Meeting/RNNoise] AudioWorklet processor error, bypassing RNNoise:', ev);
+        if (rnnoiseNodeRef.current === node) {
+          rnnoiseNodeRef.current = null;
+        }
+        try {
+          node.disconnect();
+          node.destroy();
+        } catch {}
+        setIsAiNoiseSuppressionReady(false);
+        wireMicNoiseFilterGraph(false);
+      };
       rnnoiseNodeRef.current = node;
       setIsAiNoiseSuppressionReady(true);
       return node;
@@ -2212,7 +2436,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setIsAiNoiseSuppressionReady(false);
       return null;
     }
-  }, [ensureAudioMixer]);
+  }, [ensureAudioMixer, wireMicNoiseFilterGraph]);
 
   // Toggle RNNoise AI noise suppression live without dropping call or renegotiating WebRTC
   const setAiNoiseSuppression = useCallback(
@@ -2263,11 +2487,15 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
     micTestChunksRef.current = [];
     if (micTestAudioElRef.current) {
-      try {
-        micTestAudioElRef.current.pause();
-        micTestAudioElRef.current.src = '';
-      } catch {}
+      const el = micTestAudioElRef.current;
       micTestAudioElRef.current = null;
+      try {
+        el.onended = null;
+        el.onerror = null;
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch {}
     }
     if (micTestObjectUrlRef.current) {
       try {
@@ -2302,11 +2530,53 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     (rawStream: MediaStream, muted: boolean): MediaStream => {
       rawStream.getAudioTracks().forEach((t) => {
         t.enabled = !muted || isTestingMicRef.current;
+        t.onended = () => {
+          if (rawMicStreamRef.current !== rawStream || !activeRoomIdRef.current) return;
+          console.warn(
+            '[Meeting] Active microphone track ended unexpectedly, attempting recovery...'
+          );
+          void (async () => {
+            try {
+              const recoveredRaw = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                  echoCancellation: true,
+                  noiseSuppression: !isAiNoiseSuppressionRef.current,
+                  autoGainControl: true,
+                },
+                video: false,
+              });
+              if (!activeRoomIdRef.current) {
+                recoveredRaw.getTracks().forEach((rt) => rt.stop());
+                return;
+              }
+              const rebuild = buildProcessedMicStreamRef.current;
+              const processed = rebuild
+                ? rebuild(recoveredRaw, isMutedRef.current)
+                : recoveredRaw;
+              localAudioStreamRef.current = processed;
+              const newTrack = processed.getAudioTracks()[0];
+              const micTx = localTransceiversRef.current['mic-audio'];
+              if (newTrack && micTx?.sender) {
+                await micTx.sender.replaceTrack(newTrack).catch(() => {});
+              }
+              const pId = myPeerIdRef.current;
+              if (pId) {
+                registerAudioStreamForMixerAndMeter(pId, processed);
+              }
+              await refreshMediaDevicesRef.current();
+            } catch (recoverErr) {
+              console.warn('[Meeting] Microphone auto-recovery failed:', recoverErr);
+            }
+          })();
+        };
       });
       const prevRaw = rawMicStreamRef.current;
       rawMicStreamRef.current = rawStream;
       if (prevRaw && prevRaw !== rawStream) {
-        prevRaw.getTracks().forEach((t) => t.stop());
+        prevRaw.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
       }
 
       const mixer = ensureAudioMixer();
@@ -2418,8 +2688,15 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return rawStream;
       }
     },
-    [ensureAudioMixer, stopMicTest, wireMicNoiseFilterGraph, ensureRnnoiseNode]
+    [
+      ensureAudioMixer,
+      stopMicTest,
+      wireMicNoiseFilterGraph,
+      ensureRnnoiseNode,
+      registerAudioStreamForMixerAndMeter,
+    ]
   );
+  buildProcessedMicStreamRef.current = buildProcessedMicStream;
 
   // Enumerate connected microphones, speakers & cameras (deduplicated & excluding empty unpermitted stubs)
   const refreshMediaDevices = useCallback(async () => {
@@ -2474,6 +2751,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     } catch {}
   }, []);
 
+  refreshMediaDevicesRef.current = refreshMediaDevices;
+
   // 5-second Record -> Playback Mic Test (like Google Meet / Zoom / Teams):
   // Speakers stay completely silent while recording so browser AEC NEVER cancels your own voice,
   // then plays back the exact post-RNNoise + post-Volume voice that other participants hear!
@@ -2513,15 +2792,20 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       await mixer.ctx.resume().catch(() => {});
     }
 
-    // If user joined listen-only without mic stream yet, request mic now so they can test it
-    if (!rawMicStreamRef.current) {
+    // If user joined listen-only OR hardware mic track ended, request a fresh mic stream now
+    const hasLiveRawMic = Boolean(
+      rawMicStreamRef.current &&
+        rawMicStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')
+    );
+    if (!hasLiveRawMic) {
       try {
+        const curDeviceId = selectedAudioDeviceIdRef.current;
         const raw = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: !isAiNoiseSuppressionRef.current,
             autoGainControl: true,
-            ...(selectedAudioDeviceId ? { deviceId: { ideal: selectedAudioDeviceId } } : {}),
+            ...(curDeviceId ? { deviceId: { ideal: curDeviceId } } : {}),
           },
           video: false,
         });
@@ -2535,6 +2819,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         refreshMediaDevices();
       } catch (err) {
         console.warn('[Meeting] Mic test permission denied:', err);
+        sahoToast.error(
+          'Không truy cập được micro',
+          'Hãy kiểm tra quyền micro hoặc thiết bị đầu vào đang kết nối.'
+        );
         return;
       }
     }
@@ -2547,8 +2835,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }
 
-    const recordDest = micTestDestRef.current;
-    if (!recordDest) return;
+    // Fall back to raw mic stream if AudioContext is still not running (prevents recording pure silence)
+    const recordStream =
+      mixer.ctx.state === 'running' && micTestDestRef.current
+        ? micTestDestRef.current.stream
+        : rawMicStreamRef.current;
+    if (!recordStream) return;
 
     // Enable raw mic capture privately while keeping SFU broadcast strictly synced to `isMuted`
     rawMicStreamRef.current?.getAudioTracks().forEach((t) => {
@@ -2567,8 +2859,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           : '';
 
       const recorder = mimeType
-        ? new MediaRecorder(recordDest.stream, { mimeType, audioBitsPerSecond: 96_000 })
-        : new MediaRecorder(recordDest.stream);
+        ? new MediaRecorder(recordStream, { mimeType, audioBitsPerSecond: 96_000 })
+        : new MediaRecorder(recordStream);
 
       micTestChunksRef.current = [];
       micTestRecorderRef.current = recorder;
@@ -2620,7 +2912,6 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         const audioEl = new Audio(url);
         audioEl.volume = 1;
-        applyAudioSinkId(audioEl, selectedAudioOutputDeviceIdRef.current);
         micTestAudioElRef.current = audioEl;
         micTestStateRef.current = 'playing';
         setMicTestState('playing');
@@ -2629,12 +2920,28 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           stopMicTest();
         };
         audioEl.onerror = () => {
+          if (micTestAudioElRef.current !== audioEl) return;
+          console.warn('[Meeting] Mic test audio element error');
+          sahoToast.error(
+            'Không phát lại được bản thu test mic',
+            'Hãy kiểm tra lại thiết bị loa đang chọn hoặc cài đặt âm thanh hệ thống.'
+          );
           stopMicTest();
         };
-        audioEl.play().catch((playErr) => {
-          console.warn('[Meeting] Mic test playback failed:', playErr);
-          stopMicTest();
-        });
+        void (async () => {
+          await applyAudioSinkIdAsync(audioEl, selectedAudioOutputDeviceIdRef.current);
+          if (micTestAudioElRef.current !== audioEl) return;
+          try {
+            await audioEl.play();
+          } catch (playErr) {
+            console.warn('[Meeting] Mic test playback failed:', playErr);
+            sahoToast.error(
+              'Không phát lại được bản thu test mic',
+              'Trình duyệt hoặc thiết bị âm thanh đang chặn phát lại.'
+            );
+            stopMicTest();
+          }
+        })();
       };
 
       recorder.start(150);
@@ -2669,9 +2976,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   ]);
 
   useEffect(() => {
+    setUiSoundSinkId(selectedAudioOutputDeviceId);
+  }, [selectedAudioOutputDeviceId]);
+
+  useEffect(() => {
     refreshMediaDevices();
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.addEventListener) return;
     const onDeviceChange = () => {
+      resetUiSoundContext();
       refreshMediaDevices();
     };
     navigator.mediaDevices.addEventListener('devicechange', onDeviceChange);
@@ -2834,6 +3146,59 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [currentUser]
   );
 
+  const unlockAudioPlayback = useCallback(async () => {
+    if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+      await audioContextRef.current.resume().catch(() => {});
+    }
+    if (sharedUiSoundCtx && sharedUiSoundCtx.state === 'suspended') {
+      await sharedUiSoundCtx.resume().catch(() => {});
+    }
+    let stillBlocked = false;
+    const entries = Array.from(audioElementsRef.current.values());
+    for (const el of entries) {
+      if (el.srcObject && el.paused) {
+        await applyAudioSinkIdAsync(el, selectedAudioOutputDeviceIdRef.current);
+        try {
+          await el.play();
+        } catch (err) {
+          console.warn('[Meeting/Audio] Unlock remote audio play failed:', err);
+          if (el.paused) {
+            stillBlocked = true;
+          }
+        }
+      }
+    }
+    if (!stillBlocked) {
+      setAudioPlaybackBlocked(false);
+    }
+  }, []);
+
+  // Automatically unlock autoplay-blocked remote audio & suspended AudioContext on any user gesture inside a call
+  useEffect(() => {
+    if (!activeRoomId || typeof window === 'undefined') return;
+    const handleUserGesture = () => {
+      const hasPausedRemote = Array.from(audioElementsRef.current.values()).some(
+        (el) => Boolean(el.srcObject && el.paused)
+      );
+      const isMainCtxSuspended = audioContextRef.current?.state === 'suspended';
+      const isUiCtxSuspended = sharedUiSoundCtx?.state === 'suspended';
+      if (
+        audioPlaybackBlockedRef.current ||
+        hasPausedRemote ||
+        isMainCtxSuspended ||
+        isUiCtxSuspended
+      ) {
+        void unlockAudioPlayback();
+      }
+    };
+    window.addEventListener('pointerdown', handleUserGesture, { capture: true, passive: true });
+    window.addEventListener('keydown', handleUserGesture, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', handleUserGesture, { capture: true });
+      window.removeEventListener('keydown', handleUserGesture, { capture: true });
+    };
+  }, [activeRoomId, unlockAudioPlayback]);
+
   const attachRemoteAudioElement = useCallback(
     (elementKey: string, stream: MediaStream) => {
       if (typeof document === 'undefined') return;
@@ -2853,10 +3218,23 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       audioEl.muted = isSpeakerMuted || peerMuted;
       audioEl.volume = Math.max(0, Math.min(1, vol));
       audioEl.srcObject = stream;
-      applyAudioSinkId(audioEl, selectedAudioOutputDeviceIdRef.current);
-      audioEl.play().catch(() => {
-        // Autoplay policy will resume on next interaction
-      });
+      const currentEl = audioEl;
+      void (async () => {
+        await applyAudioSinkIdAsync(currentEl, selectedAudioOutputDeviceIdRef.current);
+        if (currentEl.srcObject !== stream) return;
+        try {
+          await currentEl.play();
+          const anyStillPaused = Array.from(audioElementsRef.current.values()).some(
+            (el) => Boolean(el.srcObject && el.paused)
+          );
+          if (!anyStillPaused) {
+            setAudioPlaybackBlocked(false);
+          }
+        } catch (err) {
+          console.warn('[Meeting] Remote audio play blocked/failed:', err);
+          setAudioPlaybackBlocked(true);
+        }
+      })();
     },
     [isSpeakerMuted]
   );
@@ -2921,8 +3299,25 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setConnectionState('reconnecting');
         } else if (state === 'failed') {
           if (pubPcRef.current === pc) {
+            console.warn('[Meeting/SFU] Publish ICE failed — scheduling reconnect...');
+            try {
+              pc.oniceconnectionstatechange = null;
+              pc.close();
+            } catch {}
             pubPcRef.current = null;
             pubSessionIdRef.current = null;
+            localTracksMetaRef.current = {};
+            localTransceiversRef.current = {};
+            pubExtmapRef.current.clear();
+            isPublishingInitialRef.current = false;
+            setConnectionState('reconnecting');
+            if (pubRetryTimerRef.current) clearTimeout(pubRetryTimerRef.current);
+            pubRetryTimerRef.current = setTimeout(() => {
+              pubRetryTimerRef.current = null;
+              if (activeRoomIdRef.current && hasRemotePeersRef.current) {
+                setPubRetryNonce((n) => n + 1);
+              }
+            }, 1200);
           }
         }
       };
@@ -3037,8 +3432,24 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const state = subPc.iceConnectionState;
         if (state === 'failed') {
           if (subPcRef.current === subPc) {
+            console.warn('[Meeting/SFU] Subscribe ICE failed — scheduling reconnect...');
+            try {
+              subPc.ontrack = null;
+              subPc.oniceconnectionstatechange = null;
+              subPc.close();
+            } catch {}
             subPcRef.current = null;
             subSessionIdRef.current = null;
+            subscribedTrackKeysRef.current.clear();
+            midToRemoteMetaRef.current.clear();
+            subExtmapRef.current.clear();
+            if (subRetryTimerRef.current) clearTimeout(subRetryTimerRef.current);
+            subRetryTimerRef.current = setTimeout(() => {
+              subRetryTimerRef.current = null;
+              if (activeRoomIdRef.current) {
+                setSubRetryNonce((n) => n + 1);
+              }
+            }, 1200);
           }
         }
       };
@@ -3280,7 +3691,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // - 0 other peers -> stop SFU upload/download after 3s grace (0 bandwidth consumed!)
   // - >=1 other peer -> immediately publish active local streams (mic, screen, camera) & subscribe to theirs
   useEffect(() => {
-    if (!activeRoom || !myPeerId || connectionState !== 'connected') return;
+    if (
+      !activeRoom ||
+      !myPeerId ||
+      (connectionState !== 'connected' && connectionState !== 'reconnecting')
+    )
+      return;
 
     const participants = Object.values(activeRoom.participants || {});
     const myAccountLower = (currentUser?.account || '').trim().toLowerCase();
@@ -3400,6 +3816,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     activeRoom,
     myPeerId,
     connectionState,
+    pubRetryNonce,
     currentUser?.account,
     publishLocalTracks,
     suspendIdleSfuTransmission,
@@ -3409,7 +3826,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Batches ALL remote peers into ONE `init-and-add-tracks` + ONE `renegotiate` (debounced 220ms)
   // to minimize Vercel serverless invocations even in large team meetings.
   useEffect(() => {
-    if (!activeRoom || !myPeerId || connectionState !== 'connected') return;
+    if (
+      !activeRoom ||
+      !myPeerId ||
+      (connectionState !== 'connected' && connectionState !== 'reconnecting')
+    )
+      return;
 
     const participants = Object.values(activeRoom.participants || {});
     const activePeerIds = new Set(participants.map((p) => p.peerId));
@@ -3830,6 +4252,27 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     pendingSubItemsRef.current = [];
     trackRetryCountRef.current.clear();
     isPublishingInitialRef.current = false;
+    if (pubRetryTimerRef.current) {
+      clearTimeout(pubRetryTimerRef.current);
+      pubRetryTimerRef.current = null;
+    }
+    if (speakerTestAudioElRef.current) {
+      const el = speakerTestAudioElRef.current;
+      speakerTestAudioElRef.current = null;
+      try {
+        el.onended = null;
+        el.onerror = null;
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch {}
+    }
+    if (speakerTestObjectUrlRef.current) {
+      try {
+        URL.revokeObjectURL(speakerTestObjectUrlRef.current);
+      } catch {}
+      speakerTestObjectUrlRef.current = null;
+    }
 
     // Explicitly close published tracks on Cloudflare SFU immediately so zero server resources linger
     const closingPubSid = pubSessionIdRef.current;
@@ -4094,6 +4537,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setConnectionError(null);
     setCallStartedAt(null);
     setIsMuted(true);
+    setAudioPlaybackBlocked(false);
     setIsScreenSharing(false);
     setIsCameraOn(false);
     setIsHandRaised(false);
@@ -4104,7 +4548,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setHasCapturedAiAudio(false);
     setPeerVolumes({});
     setLocallyMutedPeers({});
-    if (rId && !isSpeakerMuted) {
+    if (rId && !isSpeakerMutedRef.current) {
       playMeetingLeaveSound();
     }
     prevHandRaisedPeersRef.current = new Set();
@@ -4175,6 +4619,27 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (soloCloseTimerRef.current) {
         clearTimeout(soloCloseTimerRef.current);
         soloCloseTimerRef.current = null;
+      }
+      if (pubRetryTimerRef.current) {
+        clearTimeout(pubRetryTimerRef.current);
+        pubRetryTimerRef.current = null;
+      }
+      if (speakerTestAudioElRef.current) {
+        const el = speakerTestAudioElRef.current;
+        speakerTestAudioElRef.current = null;
+        try {
+          el.onended = null;
+          el.onerror = null;
+          el.pause();
+          el.removeAttribute('src');
+          el.load();
+        } catch {}
+      }
+      if (speakerTestObjectUrlRef.current) {
+        try {
+          URL.revokeObjectURL(speakerTestObjectUrlRef.current);
+        } catch {}
+        speakerTestObjectUrlRef.current = null;
       }
       const closingPubSid = pubSessionIdRef.current;
       const closingMids = Object.values(localTransceiversRef.current)
@@ -4408,13 +4873,15 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
 
         // 2. Request Microphone (joins MUTED by default; camera OFF by default — user unmutes when ready)
+        setUiSoundSinkId(selectedAudioOutputDeviceIdRef.current);
         let micStream: MediaStream | null = null;
         try {
+          const curMicId = selectedAudioDeviceIdRef.current;
           const audioConstraints: MediaTrackConstraints = {
             echoCancellation: true,
             noiseSuppression: !isAiNoiseSuppressionRef.current,
             autoGainControl: true,
-            ...(selectedAudioDeviceId ? { deviceId: { ideal: selectedAudioDeviceId } } : {}),
+            ...(curMicId ? { deviceId: { ideal: curMicId } } : {}),
           };
           const rawMicStream = await navigator.mediaDevices.getUserMedia({
             audio: audioConstraints,
@@ -4476,7 +4943,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setConnectionState('connected');
         isJoiningRef.current = false;
         preloadQuackBuffer();
-        if (!isSpeakerMuted) {
+        if (!isSpeakerMutedRef.current) {
           playMeetingJoinSound();
         }
 
@@ -4578,16 +5045,25 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     };
 
-    // If joined listen-only, try requesting mic now
-    if (!localAudioStreamRef.current) {
+    // If joined listen-only OR raw mic track died (e.g. headset disconnected), request a fresh mic stream now
+    const hasLiveRawMic = Boolean(
+      localAudioStreamRef.current &&
+        rawMicStreamRef.current &&
+        rawMicStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')
+    );
+    if (!hasLiveRawMic) {
       try {
         ensureNonZeroMicVolume();
+        if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+          await audioContextRef.current.resume().catch(() => {});
+        }
+        const curMicId = selectedAudioDeviceIdRef.current;
         const rawStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: !isAiNoiseSuppressionRef.current,
             autoGainControl: true,
-            ...(selectedAudioDeviceId ? { deviceId: { ideal: selectedAudioDeviceId } } : {}),
+            ...(curMicId ? { deviceId: { ideal: curMicId } } : {}),
           },
           video: false,
         });
@@ -4598,15 +5074,25 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         registerAudioStreamForMixerAndMeter(pId, micStream);
         const track = micStream.getAudioTracks()[0];
         if (track) {
-          await publishLocalTracks([
-            { track, trackName: 'mic-audio', kind: 'audio', maxBitrate: 48_000 },
-          ]);
+          const existingMicTx = localTransceiversRef.current['mic-audio'];
+          if (existingMicTx?.sender) {
+            await existingMicTx.sender.replaceTrack(track);
+          } else {
+            await publishLocalTracks([
+              { track, trackName: 'mic-audio', kind: 'audio', maxBitrate: 48_000 },
+            ]);
+          }
         }
+        refreshMediaDevices();
         update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`), {
           isMuted: false,
         }).catch(() => {});
       } catch (err) {
         console.warn('[Meeting] Microphone permission denied or unavailable:', err);
+        sahoToast.error(
+          'Không bật được micro',
+          'Hãy kiểm tra quyền micro hoặc thiết bị đầu vào đang kết nối.'
+        );
       }
       return;
     }
@@ -4614,13 +5100,16 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const nextMuted = !isMuted;
     if (!nextMuted) {
       ensureNonZeroMicVolume();
+      if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+        await audioContextRef.current.resume().catch(() => {});
+      }
     }
     if (rawMicStreamRef.current) {
       rawMicStreamRef.current.getAudioTracks().forEach((t) => {
         t.enabled = !nextMuted || isTestingMicRef.current;
       });
     }
-    localAudioStreamRef.current.getAudioTracks().forEach((t) => {
+    localAudioStreamRef.current?.getAudioTracks().forEach((t) => {
       t.enabled = !nextMuted;
     });
     if (nextMuted && !isTestingMicRef.current) {
@@ -4630,7 +5119,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`), {
       isMuted: nextMuted,
     }).catch(() => {});
-  }, [isMuted, publishLocalTracks, registerAudioStreamForMixerAndMeter, setMicVolume]);
+  }, [
+    isMuted,
+    buildProcessedMicStream,
+    publishLocalTracks,
+    registerAudioStreamForMixerAndMeter,
+    refreshMediaDevices,
+    setMicVolume,
+  ]);
 
   const toggleSpeakerMute = useCallback(() => {
     setIsSpeakerMuted((prev) => !prev);
@@ -5149,7 +5645,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       localStorage.setItem(LOCAL_STORAGE_AUDIO_OUTPUT_DEVICE, deviceId);
     } catch {}
 
-    // Route all live remote voice & remote screen-audio elements immediately to the chosen speaker
+    // Route all live remote voice, remote screen-audio, mic test & UI sound contexts immediately to the chosen speaker
+    setUiSoundSinkId(deviceId);
     audioElementsRef.current.forEach((audioEl) => {
       applyAudioSinkId(audioEl, deviceId);
     });
@@ -5160,31 +5657,71 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       | (AudioContext & { setSinkId?: (id: string) => Promise<void> })
       | null;
     if (anyCtx && typeof anyCtx.setSinkId === 'function') {
-      anyCtx.setSinkId(deviceId || '').catch(() => {});
+      anyCtx.setSinkId(deviceId || '').catch((err) => {
+        console.warn('[Meeting/Audio] setSinkId failed for main AudioContext:', deviceId || 'default', err);
+      });
     }
   }, []);
 
   const testSpeakerOutput = useCallback(async () => {
     if (typeof window === 'undefined') return;
+    if (speakerTestAudioElRef.current) {
+      const el = speakerTestAudioElRef.current;
+      speakerTestAudioElRef.current = null;
+      try {
+        el.onended = null;
+        el.onerror = null;
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch {}
+    }
+    if (speakerTestObjectUrlRef.current) {
+      try {
+        URL.revokeObjectURL(speakerTestObjectUrlRef.current);
+      } catch {}
+      speakerTestObjectUrlRef.current = null;
+    }
     try {
       const url = createSpeakerTestChimeUrl();
       const testEl = new Audio(url);
-      testEl.volume = 0.85;
-      const anyEl = testEl as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
-      if (typeof anyEl.setSinkId === 'function') {
-        try {
-          await anyEl.setSinkId(selectedAudioOutputDeviceIdRef.current || '');
-        } catch {}
-      }
+      testEl.volume = 0.9;
+      speakerTestAudioElRef.current = testEl;
+      speakerTestObjectUrlRef.current = url;
       const cleanup = () => {
+        if (speakerTestAudioElRef.current === testEl) {
+          speakerTestAudioElRef.current = null;
+        }
+        if (speakerTestObjectUrlRef.current === url) {
+          speakerTestObjectUrlRef.current = null;
+        }
         try {
           URL.revokeObjectURL(url);
         } catch {}
       };
       testEl.onended = cleanup;
-      testEl.onerror = cleanup;
+      testEl.onerror = () => {
+        if (speakerTestAudioElRef.current !== testEl) return;
+        console.warn('[Meeting] Speaker test audio element error');
+        cleanup();
+        sahoToast.error(
+          'Không phát được âm thanh kiểm tra',
+          'Hãy kiểm tra lại thiết bị loa đang chọn hoặc cài đặt âm thanh hệ thống.'
+        );
+      };
+      await applyAudioSinkIdAsync(testEl, selectedAudioOutputDeviceIdRef.current);
+      if (speakerTestAudioElRef.current !== testEl) {
+        cleanup();
+        return;
+      }
       await testEl.play();
-    } catch {}
+    } catch (err) {
+      console.warn('[Meeting] Speaker test failed:', err);
+      sahoToast.error(
+        'Không phát được âm thanh kiểm tra',
+        'Hãy kiểm tra lại thiết bị loa đang chọn hoặc cài đặt âm thanh hệ thống.'
+      );
+    }
   }, []);
 
   const toggleHandRaise = useCallback(() => {
@@ -6867,6 +7404,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         isCameraOn,
         isHandRaised,
         hasMicPermission,
+        audioPlaybackBlocked,
+        unlockAudioPlayback,
         localScreenStream,
         localCameraStream,
         remoteMediaMap,
