@@ -80,12 +80,12 @@ export const SEASONAL_EVENTS: SeasonalEventConfig[] = [
     id: 'noel',
     name: 'Noel',
     enabled: true,
-    // Hoạt động từ 01/12 đến hết 25/12 hàng năm; ngày 26/12 tự động trở về bình thường
+    // Hoạt động từ 01/12 đến hết 28/12 hàng năm; ngày 29/12 tự động trở về bình thường
     dateRange: {
       startMonth: 12,
       startDay: 1,
       endMonth: 12,
-      endDay: 25,
+      endDay: 28,
     },
     greeting: 'Merry Christmas!',
     badgeEmoji: '🎄',
