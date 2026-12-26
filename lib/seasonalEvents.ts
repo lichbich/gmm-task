@@ -15,7 +15,7 @@
  *     primary: '#E52D35',
  *     secondary: '#FFD666',
  *     accent: '#FFA940',
- *     lights: ['#FF4D4F', '#FFD666', '#FFA940', '#FF7A45'],
+ *     lights: ['#FF4D4F', '#0c0c0aff', '#FFA940', '#FF7A45'],
  *   },
  *   effects: {
  *     ambientOverlay: 'petals',
@@ -149,7 +149,7 @@ export function writeSeasonalFxEnabled(enabled: boolean): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(SEASONAL_FX_STORAGE_KEY, String(enabled));
-  } catch {}
+  } catch { }
 }
 
 /**
