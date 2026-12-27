@@ -19,7 +19,7 @@ import {
 } from '../lib/custom-effects/CodeComponentId_01bf77d94add74e8222115e4eed761cb294d1f8e_624';
 import { SahoCheckbox } from './common/SahoControls';
 import { GMMLogo } from './common/GMMLogo';
-import { SnowfallOverlay, useSeasonalEvent } from './events/SeasonalEventProvider';
+import { SeasonalAmbientOverlay, useSeasonalEvent } from './events/SeasonalEventProvider';
 import { lockBodyScroll, unlockBodyScroll } from '../hooks/useModalAnimation';
 
 const REMEMBER_ACCOUNT_KEY = 'saho_remember_account';
@@ -564,13 +564,19 @@ const SeasonalLoginOverlay: React.FC = () => {
   const { showEffects, activeEvent } = useSeasonalEvent();
   if (!showEffects || !activeEvent?.effects.loginTheme) return null;
 
+  const isNewYear = activeEvent.id === 'new-year';
+
   return (
     <>
       <div
-        className="pointer-events-none fixed inset-0 z-[1] bg-gradient-to-b from-sky-900/20 via-transparent to-emerald-900/15 dark:from-sky-950/35 dark:to-emerald-950/20"
+        className={`pointer-events-none fixed inset-0 z-[1] bg-gradient-to-b ${
+          isNewYear
+            ? 'from-amber-900/15 via-transparent to-red-900/12 dark:from-amber-950/30 dark:to-red-950/20'
+            : 'from-sky-900/20 via-transparent to-emerald-900/15 dark:from-sky-950/35 dark:to-emerald-950/20'
+        }`}
         aria-hidden="true"
       />
-      <SnowfallOverlay variant="login" />
+      <SeasonalAmbientOverlay variant="login" />
     </>
   );
 };
@@ -579,9 +585,42 @@ const SeasonalLoginGreeting: React.FC = () => {
   const { showEffects, activeEvent } = useSeasonalEvent();
   if (!showEffects || !activeEvent?.effects.loginTheme) return null;
 
+  const isNewYear = activeEvent.id === 'new-year';
+
+  if (isNewYear) {
+    return (
+      <div className="inline-flex items-center justify-center gap-1.5">
+        <svg
+          width="11"
+          height="11"
+          viewBox="0 0 24 24"
+          fill="currentColor"
+          className="saho-ny-star-twinkle text-[#F59E0B] dark:text-[#FFD666] shrink-0"
+          aria-hidden="true"
+        >
+          <path d="M12 1 L14.8 9.2 L23 12 L14.8 14.8 L12 23 L9.2 14.8 L1 12 L9.2 9.2 Z" />
+        </svg>
+        <span className="saho-ny-subtitle-shimmer text-[13.5px] font-extrabold tracking-tight">
+          {activeEvent.logoSubtitle || activeEvent.greeting}
+        </span>
+        <svg
+          width="10"
+          height="10"
+          viewBox="0 0 24 24"
+          fill="currentColor"
+          className="saho-ny-star-twinkle text-[#EF4444] dark:text-[#FF9C6E] shrink-0"
+          style={{ animationDelay: '0.9s' }}
+          aria-hidden="true"
+        >
+          <path d="M12 1 L14.8 9.2 L23 12 L14.8 14.8 L12 23 L9.2 14.8 L1 12 L9.2 9.2 Z" />
+        </svg>
+      </div>
+    );
+  }
+
   return (
-    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFF1F0] dark:bg-red-950/40 border border-[#FFCCC7] dark:border-red-800/50 text-[#CF1322] dark:text-red-300 text-[12px] font-semibold shadow-xs">
-      <span aria-hidden="true">{activeEvent.badgeEmoji}</span>
+    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[12px] font-semibold shadow-xs bg-[#FFF1F0] dark:bg-red-950/40 border-[#FFCCC7] dark:border-red-800/50 text-[#CF1322] dark:text-red-300">
+      <span aria-hidden="true">{activeEvent.loginEmoji || activeEvent.badgeEmoji}</span>
       <span>{activeEvent.greeting}</span>
     </span>
   );

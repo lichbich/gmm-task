@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { User, Milestone, Task, TaskStatus, TaskWeeklyHistoryEntry, WeeklyAwardSummary, WeeklyHistoryArchive, RoleItem, ProjectResource, TaskActivityLog, TicketActivityLog, UserRole, Specialization, isTaskUnworked, Ticket, TicketComment, TicketPriority, TicketStatus, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, isUserAdminOrPO, getMemberTaskEffort, isRoleMatched, getUserLevelRank, isUserDisabled, DeletedTaskRecord, TRASH_RETENTION_DAYS } from '../types/task';
+import { User, Milestone, Task, TaskStatus, TaskWeeklyHistoryEntry, WeeklyAwardSummary, WeeklyHistoryArchive, RoleItem, ProjectResource, TaskActivityLog, TicketActivityLog, UserRole, Specialization, isTaskUnworked, Ticket, TicketComment, TicketPriority, TicketStatus, getUserRoleInSpec, buildNormalizedSpecRoles, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, isUserAdminOrPO, getMemberTaskEffort, isRoleMatched, getUserLevelRank, isUserDisabled, DeletedTaskRecord, TRASH_RETENTION_DAYS } from '../types/task';
 import { sahoToast } from '../components/common/SahoToast';
 import { triggerSeasonalBurst } from '../lib/seasonalEvents';
 import {
@@ -2357,6 +2357,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const updated = users.map((u) => {
       if (u.id !== id) return u;
       const merged: User = { ...u, ...userData };
+
+      // Guarantee newly added teams ALWAYS default to 'Member' unless explicitly assigned by Admin
+      if (Array.isArray(userData.specializations)) {
+        const normalized = buildNormalizedSpecRoles(
+          u,
+          userData.specializations,
+          userData.specializationRoles
+        );
+        merged.specializationRoles = normalized.specializationRoles;
+        if (userData.role === 'Admin' || u.role === 'Admin') {
+          merged.role = userData.role ?? u.role;
+        } else {
+          merged.role = normalized.role;
+        }
+      }
+
       if (userData.disabled === false || userData.status === 'active') {
         delete merged.disabledAt;
       } else if (
@@ -6090,12 +6106,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return userSpecs.some((s) => isRoleMatched(s, newTicket.toRole, roles));
       })
       .map((u) => {
+        const hasExplicitMap =
+          Boolean(u.specializationRoles) &&
+          Object.keys(u.specializationRoles || {}).length > 0;
         const specRoleEntry = u.specializationRoles
           ? Object.entries(u.specializationRoles).find(([k]) =>
               isRoleMatched(k, newTicket.toRole, roles)
             )
           : undefined;
-        const roleInTarget = (specRoleEntry?.[1] || u.role || 'Member') as UserRole;
+        const roleInTarget = (
+          specRoleEntry?.[1] ||
+          (u.role === 'Admin' ? 'Admin' : hasExplicitMap ? 'Member' : u.role || 'Member')
+        ) as UserRole;
         return {
           user: u,
           rank: getUserLevelRank(roleInTarget),

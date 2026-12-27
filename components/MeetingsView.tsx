@@ -26,6 +26,7 @@ import {
   isUserAdminOrPO,
   isUserDisabled,
   isRoleMatched,
+  getUserRoleInSpec,
   Specialization,
   User,
   getUserRoleColorClass,
@@ -375,7 +376,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     togglePinRoom,
     reorderRooms,
     joinRoom,
-    leaveRoom,
+    requestLeaveRoom,
+    activeBookedWaitingSchedule,
     toggleMute,
     toggleSpeakerMute,
     toggleScreenShare,
@@ -402,11 +404,18 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     reopenSchedule,
   } = useMeeting();
 
-  // Only the user who created the booked meeting OR Admin can manually end a scheduled meeting
+  // Only the user who created the booked meeting, Admin, or Role Leader (for Sunday role weekly meeting) can manually end a scheduled meeting
   const canEndSchedule = useCallback(
     (sc: MeetingScheduleRecord | null | undefined): boolean => {
       if (!currentUser || !sc) return false;
       if (currentUser.role === 'Admin') return true;
+      if (
+        sc.isSystemWeeklyRoleMeeting &&
+        sc.roleCode &&
+        getUserRoleInSpec(currentUser, sc.roleCode) === 'Leader'
+      ) {
+        return true;
+      }
       const myAcc = (currentUser.account || '').trim().toLowerCase();
       if (!myAcc) return false;
       return (sc.createdByAccount || '').trim().toLowerCase() === myAcc;
@@ -426,6 +435,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   const [isBookModalOpen, setIsBookModalOpen] = useState(false);
   const [editingSchedule, setEditingSchedule] = useState<MeetingScheduleRecord | null>(null);
   const [isBookModalReadOnly, setIsBookModalReadOnly] = useState(false);
+  const [showAllWeeklyRoleSchedules, setShowAllWeeklyRoleSchedules] = useState(false);
+  const [weeklyRoleFilter, setWeeklyRoleFilter] = useState<string>('ALL');
   const [detailRoom, setDetailRoom] = useState<MeetingRoomRecord | null>(null);
   const [viewingSummary, setViewingSummary] = useState<MeetingSummaryRecord | null>(null);
   const [editingRoom, setEditingRoom] = useState<MeetingRoomRecord | null>(null);
@@ -1987,18 +1998,42 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               </SahoTooltip>
             )}
 
-            {activeRoomSchedule && (
-              <div
-                className="hidden md:inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[6px] bg-[rgba(10,177,133,0.10)] border border-[#0AB185]/30 text-[#088E6A] dark:text-emerald-300 text-[11.5px] font-semibold max-w-[260px]"
-                title={`Đang họp theo lịch: ${activeRoomSchedule.schedule.topic} (${activeRoomSchedule.schedule.startTime} – ${activeRoomSchedule.schedule.endTime})`}
-              >
-                <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185] animate-pulse shrink-0" />
-                <span className="truncate">{activeRoomSchedule.schedule.topic}</span>
-                <span className="font-mono text-[10.5px] opacity-80 shrink-0 tabular-nums">
-                  {activeRoomSchedule.schedule.startTime}–{activeRoomSchedule.schedule.endTime}
-                </span>
-              </div>
-            )}
+            {(activeRoomSchedule || activeBookedWaitingSchedule) && (() => {
+              const displaySched = activeRoomSchedule || activeBookedWaitingSchedule!;
+              const myAccLower = (currentUser?.account || '').trim().toLowerCase();
+              const mySafeKey = myAccLower.replace(/[.#$/\[\]]/g, '_');
+              const hasOtherPersonInRoom = participantsList.some(
+                (p) =>
+                  p.peerId !== myPeerId &&
+                  (!myAccLower || p.account.trim().toLowerCase() !== myAccLower)
+              );
+              const attendedMap =
+                displaySched.schedule.completedOccurrences?.[displaySched.dateKey]?.attended || {};
+              const hasOtherAttended = Object.keys(attendedMap).some(
+                (key) => key && key !== mySafeKey
+              );
+              const showWaiting15mTag =
+                Boolean(activeBookedWaitingSchedule) &&
+                !hasOtherPersonInRoom &&
+                !hasOtherAttended;
+              return (
+                <div
+                  className="hidden md:inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[6px] bg-[rgba(10,177,133,0.10)] border border-[#0AB185]/30 text-[#088E6A] dark:text-emerald-300 text-[11.5px] font-semibold max-w-[320px]"
+                  title={`Lịch họp: ${displaySched.schedule.topic} (${displaySched.schedule.startTime} – ${displaySched.schedule.endTime})`}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185] animate-pulse shrink-0" />
+                  <span className="truncate">{displaySched.schedule.topic}</span>
+                  <span className="font-mono text-[10.5px] opacity-80 shrink-0 tabular-nums">
+                    {displaySched.schedule.startTime}–{displaySched.schedule.endTime}
+                  </span>
+                  {showWaiting15mTag && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#0AB185]/15 text-[10px] font-bold shrink-0">
+                      Chờ 15p
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Right Status: Recording indicator or Live Call Clock */}
@@ -2670,7 +2705,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                               if (document.fullscreenElement) {
                                 document.exitFullscreen?.().catch(() => {});
                               }
-                              leaveRoom();
+                              requestLeaveRoom();
                             }}
                             aria-label="Rời phòng họp"
                             className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#FF4D4F] hover:bg-[#ff7875] text-white flex items-center justify-center shadow-[0_4px_12px_rgba(255,77,79,0.35)] transition cursor-pointer active:scale-95"
@@ -3206,7 +3241,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               <SahoTooltip content="Rời phòng họp" placement="top">
                 <button
                   type="button"
-                  onClick={() => leaveRoom()}
+                  onClick={() => requestLeaveRoom()}
                   aria-label="Rời phòng họp"
                   className="w-12 h-12 mx-1 rounded-full bg-[#FF4D4F] hover:bg-[#ff7875] text-white flex items-center justify-center shadow-[0_4px_14px_rgba(255,77,79,0.35)] transition cursor-pointer active:scale-95"
                 >
@@ -4124,7 +4159,31 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
   const selectedDaySchedules = visibleSchedules
     .filter((sc) => doesScheduleOccurOnDate(sc, selectedDate))
     .sort((a, b) => a.startTime.localeCompare(b.startTime));
-  const isSelectedSunday = selectedDate.getDay() === 0;
+  const isAdminUser = currentUser?.role === 'Admin';
+  const myAccLowerForSched = (currentUser?.account || '').trim().toLowerCase();
+  const regularDaySchedules = selectedDaySchedules.filter((sc) => !sc.isSystemWeeklyRoleMeeting);
+  const weeklyRoleDaySchedules = selectedDaySchedules.filter((sc) => Boolean(sc.isSystemWeeklyRoleMeeting));
+  const myWeeklyRoleDaySchedules = weeklyRoleDaySchedules.filter((sc) => {
+    const matchesRole = Boolean(
+      sc.roleCode &&
+        (currentUser?.specializations || []).some((sp) => isRoleMatched(sp, sc.roleCode!, roles))
+    );
+    const isInvited = (sc.invitedAccounts || []).some(
+      (a) => a && a.trim().toLowerCase() === myAccLowerForSched
+    );
+    return matchesRole || isInvited;
+  });
+  const otherWeeklyRoleDaySchedules = weeklyRoleDaySchedules.filter(
+    (sc) => !myWeeklyRoleDaySchedules.some((m) => m.id === sc.id)
+  );
+  const displayedWeeklyRoleDaySchedules = isAdminUser
+    ? weeklyRoleFilter === 'ALL'
+      ? weeklyRoleDaySchedules
+      : weeklyRoleDaySchedules.filter((sc) => sc.roleCode === weeklyRoleFilter)
+    : showAllWeeklyRoleSchedules
+      ? [...myWeeklyRoleDaySchedules, ...otherWeeklyRoleDaySchedules]
+      : myWeeklyRoleDaySchedules;
+  const displayedDaySchedules = [...regularDaySchedules, ...displayedWeeklyRoleDaySchedules];
 
   const renderSectionDivider = (label: string) => (
     <div className="flex items-center gap-3 pt-1">
@@ -4149,6 +4208,24 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     const isOwner = isRoomCreator(room);
     const roomAccess = canUserAccessMeetingRoom(room, currentUser?.account, schedules, nowClockMs);
     const isLockedByPrivateMeeting = !roomAccess.allowed && Boolean(roomAccess.lockedByPrivateSchedule);
+    const todayDateKeyForRoom = getDateKey(new Date(nowClockMs));
+    const isWaitingForBookedMeeting = !isLive && schedules.some((sc) => {
+      if (sc.roomId !== room.id) return false;
+      const occ = sc.completedOccurrences?.[todayDateKeyForRoom];
+      if (occ?.status !== 'in-progress' || !occ.keepWaiting) return false;
+      const [eh, em] = (sc.endTime || '23:59').split(':').map(Number);
+      const nowD = new Date(nowClockMs);
+      const endMs = new Date(
+        nowD.getFullYear(),
+        nowD.getMonth(),
+        nowD.getDate(),
+        Number.isFinite(eh) ? eh : 23,
+        Number.isFinite(em) ? em : 59,
+        0,
+        0
+      ).getTime();
+      return nowClockMs <= endMs + 4 * 60 * 60_000;
+    });
     const canPin = canEditMeetingRooms;
     const canEdit = canEditMeetingRooms || isOwner;
     const canDelete = canDeleteMeetingRooms || isOwner;
@@ -4289,6 +4366,8 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
             ? 'opacity-45 scale-[0.99] border-[#1890FF] border-dashed'
             : isLive
             ? 'border-[#0AB185]/65 ring-1 ring-[#0AB185]/15'
+            : isWaitingForBookedMeeting
+            ? 'border-[#0AB185]/50 ring-1 ring-[#0AB185]/10'
             : isPinnedStyle
             ? 'border-[#1890FF]/40 hover:border-[#1890FF]'
             : 'border-[#E8E9EF] dark:border-slate-800 hover:border-[#40A9FF]'
@@ -4347,6 +4426,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                 <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[rgba(10,177,133,0.14)] text-[#088E6A] dark:text-emerald-300 text-[11px] font-semibold shrink-0 transition-all duration-200">
                   <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185] animate-pulse" />
                   <span>Đang mở</span>
+                </span>
+              ) : isWaitingForBookedMeeting ? (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[rgba(10,177,133,0.12)] text-[#088E6A] dark:text-emerald-300 text-[11px] font-semibold shrink-0 transition-all duration-200">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185] animate-pulse" />
+                  <span>Đang chờ họp</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#F3F4F7] dark:bg-slate-800 text-[#838899] text-[11px] font-medium shrink-0 transition-all duration-200">
@@ -4727,9 +4811,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                       }`}
                   >
                     <span className="leading-none tabular-nums">{cell.date.getDate()}</span>
-                    {(hasSummary || hasBookedSchedule || (isSunday && cell.inCurrentMonth)) && (
+                    {(hasSummary || hasBookedSchedule) && (
                       <span className="flex items-center gap-0.5 mt-1">
-                        {((isSunday && cell.inCurrentMonth) || hasBookedSchedule) && (
+                        {hasBookedSchedule && (
                           <span
                             className={`w-1 h-1 rounded-full ${isSelected ? 'bg-white' : 'bg-[#0AB185]'
                               }`}
@@ -4781,32 +4865,56 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               </button>
             </div>
 
-            {isSelectedSunday && (
-              <div className="p-2.5 rounded-[10px] bg-[rgba(10,177,133,0.08)] dark:bg-emerald-950/30 border border-[#0AB185]/25 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[12px] font-semibold text-[#088E6A] dark:text-emerald-300">
-                    Họp tuần định kỳ (Chủ Nhật)
-                  </div>
-                  <div className="text-[11px] text-[#838899]">
-                    Tổng kết tuần &amp; đồng bộ kế hoạch các team
-                  </div>
-                </div>
-                <span className="w-2 h-2 rounded-full bg-[#0AB185] shrink-0" />
+            {/* Compact Role filter strip for Admin when viewing Sunday weekly role meetings */}
+            {isAdminUser && weeklyRoleDaySchedules.length > 1 && (
+              <div className="flex items-center gap-1 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setWeeklyRoleFilter('ALL')}
+                  className={`h-6 px-2 rounded-full text-[10.5px] font-semibold border transition cursor-pointer ${
+                    weeklyRoleFilter === 'ALL'
+                      ? 'bg-[#0AB185] border-[#0AB185] text-white'
+                      : 'bg-white dark:bg-slate-900 border-[#E8E9EF] dark:border-slate-700 text-[#5B6070] dark:text-slate-300 hover:border-[#0AB185]'
+                  }`}
+                >
+                  Tất cả ({weeklyRoleDaySchedules.length})
+                </button>
+                {weeklyRoleDaySchedules.map((sc) => {
+                  const code = sc.roleCode || sc.topic;
+                  const active = weeklyRoleFilter === code;
+                  return (
+                    <button
+                      key={sc.id}
+                      type="button"
+                      onClick={() => setWeeklyRoleFilter(active ? 'ALL' : code)}
+                      className={`h-6 px-2 rounded-full text-[10.5px] font-semibold border transition cursor-pointer ${
+                        active
+                          ? 'bg-[#1890FF] border-[#1890FF] text-white'
+                          : 'bg-white dark:bg-slate-900 border-[#E8E9EF] dark:border-slate-700 text-[#5B6070] dark:text-slate-300 hover:border-[#1890FF]'
+                      }`}
+                    >
+                      {code}
+                    </button>
+                  );
+                })}
               </div>
             )}
 
             {/* Booked Meetings for Selected Date */}
-            {selectedDaySchedules.length > 0 && (
+            {displayedDaySchedules.length > 0 && (
               <div className="space-y-2">
-                {selectedDaySchedules.map((sc) => {
+                {displayedDaySchedules.map((sc) => {
                   const targetRoom = rooms.find((r) => r.id === sc.roomId);
-                  const canManageSchedule = Boolean(
-                    isUserAdminOrPM(currentUser) ||
-                    currentUser?.role === 'Leader' ||
-                    (currentUser?.account &&
-                      sc.createdByAccount &&
-                      sc.createdByAccount.toLowerCase() === currentUser.account.toLowerCase())
-                  );
+                  // System weekly Sunday role meetings can ONLY be edited/deleted by Admin
+                  const canManageSchedule = sc.isSystemWeeklyRoleMeeting
+                    ? currentUser?.role === 'Admin'
+                    : Boolean(
+                        isUserAdminOrPM(currentUser) ||
+                          currentUser?.role === 'Leader' ||
+                          (currentUser?.account &&
+                            sc.createdByAccount &&
+                            sc.createdByAccount.toLowerCase() === currentUser.account.toLowerCase())
+                      );
                   const occurrenceState = sc.completedOccurrences?.[selectedDateKey] || null;
                   const targetRoomLiveCount = Object.keys(targetRoom?.participants || {}).length;
                   const todayDateKeyNow = getDateKey(new Date(nowClockMs));
@@ -4823,6 +4931,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                   const hasAnyAttendee = Boolean(
                     occurrenceState?.attended && Object.keys(occurrenceState.attended).length > 0
                   );
+                  const isKeepWaitingExpired =
+                    occurrenceState?.status === 'in-progress' &&
+                    Boolean(occurrenceState?.keepWaiting) &&
+                    targetRoomLiveCount === 0 &&
+                    (selectedDateKey < todayDateKeyNow || nowClockMs > schedEndMs + 4 * 60 * 60_000);
                   const isExpiredWithoutJoin =
                     occurrenceState?.status !== 'completed' &&
                     occurrenceState?.status !== 'in-progress' &&
@@ -4830,7 +4943,14 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                     nowClockMs >= schedEndMs &&
                     (selectedDateKey < todayDateKeyNow || targetRoomLiveCount === 0);
                   const isCompleted =
-                    occurrenceState?.status === 'completed' || isExpiredWithoutJoin;
+                    occurrenceState?.status === 'completed' ||
+                    isExpiredWithoutJoin ||
+                    isKeepWaitingExpired;
+                  const isWaitingHold =
+                    !isCompleted &&
+                    occurrenceState?.status === 'in-progress' &&
+                    Boolean(occurrenceState?.keepWaiting) &&
+                    targetRoomLiveCount === 0;
                   const canEndThisSchedule = canEndSchedule(sc);
                   const activeMatchForCard =
                     !isCompleted && selectedDateKey === todayDateKeyNow
@@ -4838,6 +4958,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                       : null;
                   const isLiveInProgress =
                     !isCompleted &&
+                    !isWaitingHold &&
                     (occurrenceState?.status === 'in-progress' ||
                       Boolean(activeMatchForCard && targetRoomLiveCount > 0));
                   const linkedSummary = findMatchingSummaryForSchedule(
@@ -4847,13 +4968,15 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                   );
                   const statusBadgeLabel = isCompleted
                     ? 'Đã kết thúc'
-                    : isLiveInProgress
-                      ? 'Đang diễn ra'
-                      : sc.recurrence === 'weekly'
-                        ? 'Hàng tuần'
-                        : sc.recurrence === 'monthly'
-                          ? 'Hàng tháng'
-                          : 'Đã lên lịch';
+                    : isWaitingHold
+                      ? 'Đang chờ họp'
+                      : isLiveInProgress
+                        ? 'Đang diễn ra'
+                        : sc.recurrence === 'weekly'
+                          ? 'Hàng tuần'
+                          : sc.recurrence === 'monthly'
+                            ? 'Hàng tháng'
+                            : 'Đã lên lịch';
                   const roomDisplayTitle = targetRoom?.title || sc.roomTitle || 'Vào phòng';
                   const extraCount = sc.invitedAccounts.length - 4;
 
@@ -4877,6 +5000,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                         <h4 className="text-[13.5px] font-bold text-[#1D202A] dark:text-slate-100 leading-snug line-clamp-1 flex items-center gap-1.5 min-w-0">
                           {sc.isPrivate && (
                             <Lock className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                          )}
+                          {sc.isSystemWeeklyRoleMeeting && sc.roleCode && (
+                            <span className="px-1.5 py-0.5 rounded bg-[rgba(24,144,255,0.12)] text-[#096DD9] dark:text-sky-300 text-[10px] font-bold shrink-0">
+                              {sc.roleCode}
+                            </span>
                           )}
                           <span className="truncate">{sc.topic}</span>
                         </h4>
@@ -5107,6 +5235,19 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               </div>
             )}
 
+            {/* Non-Admin toggle to expand/collapse other teams' public Sunday weekly meetings */}
+            {!isAdminUser && otherWeeklyRoleDaySchedules.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowAllWeeklyRoleSchedules((v) => !v)}
+                className="w-full py-1.5 px-2.5 rounded-[8px] border border-dashed border-[#D5DBE5] dark:border-slate-700 bg-[#F8FAFB] dark:bg-slate-900/60 hover:border-[#0AB185] text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 hover:text-[#088E6A] dark:hover:text-emerald-300 transition cursor-pointer"
+              >
+                {showAllWeeklyRoleSchedules
+                  ? 'Thu gọn lịch định kỳ các role khác'
+                  : `Xem thêm lịch định kỳ các role khác (+${otherWeeklyRoleDaySchedules.length})`}
+              </button>
+            )}
+
             {/* Drag & Drop or Click: Upload thông tin họp directly from Lobby */}
             <div className="space-y-1.5">
               <input
@@ -5217,7 +5358,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                   </div>
                 ))}
               </div>
-            ) : !isSelectedSunday && selectedDaySchedules.length === 0 ? (
+            ) : selectedDaySchedules.length === 0 ? (
               <div className="py-5 text-center rounded-[10px] bg-[#F8FAFB] dark:bg-slate-800/40 border border-dashed border-[#E8E9EF] dark:border-slate-700/70">
                 <p className="text-[12px] text-[#838899]">
                   Chưa có lịch họp nào trong ngày này

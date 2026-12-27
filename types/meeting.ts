@@ -224,6 +224,8 @@ export interface MeetingScheduleAttendee {
 
 export interface MeetingScheduleOccurrenceState {
   status: 'in-progress' | 'completed';
+  /** True khi người cuối rời phòng chọn chưa kết thúc cuộc họp — giữ lịch xanh & phòng ở trạng thái chờ, bỏ qua auto-complete 20s */
+  keepWaiting?: boolean;
   startedAt?: number;
   endedAt?: number;
   endedByAccount?: string;
@@ -253,6 +255,12 @@ export interface MeetingScheduleRecord {
   createdAt: number;
   updatedAt?: number;
   completedOccurrences?: Record<string, MeetingScheduleOccurrenceState>;
+  /** True nếu là lịch Họp định kỳ Chủ nhật hệ thống tạo theo từng Role — chỉ Admin được sửa/xóa */
+  isSystemWeeklyRoleMeeting?: boolean;
+  /** Mã Role/chuyên môn gắn với lịch họp định kỳ này (vd: "BA", "FE", "BE"...) */
+  roleCode?: string;
+  /** True sau khi Admin chỉnh sửa thủ công danh sách thành viên mời (không tự động ghi đè theo role) */
+  customInvitedAccounts?: boolean;
 }
 
 /**
@@ -429,7 +437,7 @@ export interface ActiveRoomScheduleMatch {
 /**
  * Returns the active (uncompleted) scheduled meeting for `roomId` at `nowMs`.
  * Strictly starts at the configured `startTime` (people joining earlier do NOT start the meeting early),
- * and stays valid up to 4 hours past `endTime` so overtime meetings are tracked naturally.
+ * and stays valid up to 4 hours past `endTime` (including across midnight, e.g. 22:00-23:00 running past 00:00).
  */
 export function getActiveScheduleForRoom(
   roomId: string,
@@ -438,35 +446,100 @@ export function getActiveScheduleForRoom(
 ): ActiveRoomScheduleMatch | null {
   if (!roomId || !schedules.length) return null;
   const nowDate = new Date(nowMs);
-  const dateKey = getMeetingDateKey(nowDate);
+  const yesterdayDate = new Date(nowMs - 24 * 60 * 60_000);
+  const candidateDates = [nowDate, yesterdayDate];
   const MAX_OVERTIME_MS = 4 * 60 * 60_000;
 
-  const matches = schedules
-    .map((sc) => {
-      if (sc.roomId !== roomId) return null;
-      if (!doesScheduleOccurOnDate(sc, nowDate)) return null;
+  const matches: ActiveRoomScheduleMatch[] = [];
+  for (const sc of schedules) {
+    if (sc.roomId !== roomId) continue;
+    for (let i = 0; i < candidateDates.length; i++) {
+      const candDate = candidateDates[i];
+      if (!doesScheduleOccurOnDate(sc, candDate)) continue;
+      const dateKey = getMeetingDateKey(candDate);
       const occ = sc.completedOccurrences?.[dateKey];
-      if (occ?.status === 'completed') return null;
+      if (occ?.status === 'completed') continue;
       const win = getScheduleWindowMs(dateKey, sc.startTime, sc.endTime);
-      if (!win) return null;
-      // Meeting officially starts strictly at scheduled startTime
-      if (nowMs < win.startMs) return null;
-      if (nowMs > win.endMs + MAX_OVERTIME_MS) return null;
-      return {
+      if (!win) continue;
+      if (nowMs < win.startMs) continue;
+      if (nowMs > win.endMs + MAX_OVERTIME_MS) continue;
+      // For yesterday's date (crossed midnight), only match if still within overtime window
+      // (either active in-progress or endTime was late night and nowMs is shortly past endTime)
+      if (i === 1 && occ?.status !== 'in-progress' && nowMs > win.endMs) continue;
+      matches.push({
         schedule: sc,
         dateKey,
         startMs: win.startMs,
         endMs: win.endMs,
-      };
-    })
-    .filter((item): item is ActiveRoomScheduleMatch => Boolean(item))
-    .sort((a, b) => {
-      // Prefer schedules currently within [startMs, endMs], then most recently started
-      const aInSlot = nowMs <= a.endMs ? 1 : 0;
-      const bInSlot = nowMs <= b.endMs ? 1 : 0;
-      if (aInSlot !== bInSlot) return bInSlot - aInSlot;
-      return b.startMs - a.startMs;
-    });
+      });
+    }
+  }
+
+  matches.sort((a, b) => {
+    const aInSlot = nowMs <= a.endMs ? 1 : 0;
+    const bInSlot = nowMs <= b.endMs ? 1 : 0;
+    if (aInSlot !== bInSlot) return bInSlot - aInSlot;
+    return b.startMs - a.startMs;
+  });
+
+  return matches[0] || null;
+}
+
+export const BOOKED_EARLY_WAIT_MINUTES = 3;
+
+/**
+ * Finds an uncompleted scheduled (booked) meeting for `roomId` where a participant entering
+ * within `earlyMinutes` (default 3 min) before `startTime` or during the meeting slot (including
+ * overtime across midnight for late meetings like 22:00-23:00) is eligible for the 15-minute solo waiting room.
+ */
+export function getBookedWaitingScheduleForRoom(
+  roomId: string,
+  schedules: MeetingScheduleRecord[],
+  nowMs: number = Date.now(),
+  earlyMinutes: number = BOOKED_EARLY_WAIT_MINUTES
+): ActiveRoomScheduleMatch | null {
+  if (!roomId || !schedules.length) return null;
+  const nowDate = new Date(nowMs);
+  const yesterdayDate = new Date(nowMs - 24 * 60 * 60_000);
+  const candidateDates = [nowDate, yesterdayDate];
+  const EARLY_MS = Math.max(0, earlyMinutes) * 60_000;
+  const MAX_OVERTIME_MS = 4 * 60 * 60_000;
+
+  const matches: ActiveRoomScheduleMatch[] = [];
+  for (const sc of schedules) {
+    if (sc.roomId !== roomId) continue;
+    for (let i = 0; i < candidateDates.length; i++) {
+      const candDate = candidateDates[i];
+      if (!doesScheduleOccurOnDate(sc, candDate)) continue;
+      const dateKey = getMeetingDateKey(candDate);
+      const occ = sc.completedOccurrences?.[dateKey];
+      if (occ?.status === 'completed') continue;
+      const win = getScheduleWindowMs(dateKey, sc.startTime, sc.endTime);
+      if (!win) continue;
+
+      const isInPreStartOrSlot = nowMs >= win.startMs - EARLY_MS && nowMs <= win.endMs;
+      const isActiveOvertime =
+        occ?.status === 'in-progress' &&
+        nowMs >= win.startMs - EARLY_MS &&
+        nowMs <= win.endMs + MAX_OVERTIME_MS;
+      if (!isInPreStartOrSlot && !isActiveOvertime) continue;
+      if (i === 1 && !isActiveOvertime) continue;
+
+      matches.push({
+        schedule: sc,
+        dateKey,
+        startMs: win.startMs,
+        endMs: win.endMs,
+      });
+    }
+  }
+
+  matches.sort((a, b) => {
+    const aStarted = nowMs >= a.startMs && nowMs <= a.endMs ? 1 : 0;
+    const bStarted = nowMs >= b.startMs && nowMs <= b.endMs ? 1 : 0;
+    if (aStarted !== bStarted) return bStarted - aStarted;
+    return a.startMs - b.startMs;
+  });
 
   return matches[0] || null;
 }

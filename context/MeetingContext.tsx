@@ -22,7 +22,13 @@ import {
   IS_TEST_DB,
 } from '../lib/firebase';
 import { useApp } from './AppContext';
-import { isUserAdminOrPO, type Task } from '../types/task';
+import {
+  isUserAdminOrPO,
+  isUserDisabled,
+  isRoleMatched,
+  getUserRoleInSpec,
+  type Task,
+} from '../types/task';
 import { sendPushNotification } from '../lib/notificationService';
 import { getActiveSeasonalEvent, readSeasonalFxEnabled } from '../lib/seasonalEvents';
 import { sahoToast } from '../components/common/SahoToast';
@@ -52,7 +58,10 @@ import {
   findMatchingSummaryForSchedule,
   findMatchingScheduleForSummary,
   getActiveScheduleForRoom,
+  getBookedWaitingScheduleForRoom,
   getActivePrivateScheduleForRoom,
+  ActiveRoomScheduleMatch,
+  BOOKED_EARLY_WAIT_MINUTES,
   canUserSeeMeetingSchedule,
   canUserAccessMeetingRoom,
   computeAttendeeDurationMs,
@@ -65,7 +74,26 @@ export const MEETINGS_ROOT_NODE = IS_TEST_DB ? 'saho-meetings-test' : 'saho-meet
 
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const STALE_PARTICIPANT_MS = 90_000;
-const SOLO_AUTO_CLOSE_MS = 2 * 60 * 1000; // 2 minutes alone -> auto-close room
+const SOLO_AUTO_CLOSE_MS = 2 * 60 * 1000; // 2 minutes alone (outside booked meeting window) -> auto-close room
+const BOOKED_SOLO_WAIT_MS = 15 * 60 * 1000; // 15 minutes alone inside booked meeting window (start - 3m .. end)
+const BOOKED_SOLO_PROMPT_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes AFK safeguard after wait prompt appears
+
+export interface LeaveRoomOptions {
+  /** 'auto' = default behavior; 'end' = mark booked meeting completed; 'keep-waiting' = leave room but keep booked meeting green & waiting */
+  scheduleDecision?: 'auto' | 'end' | 'keep-waiting';
+}
+
+export interface SoloWaitPromptState {
+  schedule: MeetingScheduleRecord;
+  dateKey: string;
+  waitedMinutes: number;
+}
+
+export interface LeaveScheduleConfirmState {
+  schedule: MeetingScheduleRecord;
+  dateKey: string;
+  fromSoloTimeout?: boolean;
+}
 
 export type LocalRecordingMode = 'peer-screen' | 'current-tab' | 'picker';
 
@@ -130,6 +158,14 @@ interface MeetingContextValue {
   connectionError: string | null;
   autoClosedNotice: string | null;
   dismissAutoClosedNotice: () => void;
+  activeBookedWaitingSchedule: ActiveRoomScheduleMatch | null;
+  soloWaitPrompt: SoloWaitPromptState | null;
+  continueSoloWaiting: () => void;
+  declineSoloWaiting: () => void;
+  leaveScheduleConfirm: LeaveScheduleConfirmState | null;
+  confirmLeaveAndEndMeeting: () => Promise<void>;
+  confirmLeaveAndKeepWaiting: () => Promise<void>;
+  cancelLeaveScheduleConfirm: () => void;
   callStartedAt: number | null;
 
   // Media controls
@@ -211,7 +247,8 @@ interface MeetingContextValue {
     options?: { pinUpdates?: Record<string, boolean> }
   ) => Promise<void>;
   joinRoom: (roomId: string, roomMeta?: Partial<MeetingRoomRecord>) => Promise<boolean>;
-  leaveRoom: () => Promise<void>;
+  leaveRoom: (options?: LeaveRoomOptions) => Promise<void>;
+  requestLeaveRoom: () => void;
   toggleMute: () => Promise<void>;
   toggleSpeakerMute: () => void;
   toggleScreenShare: (options?: ScreenShareOptions) => Promise<void>;
@@ -1065,7 +1102,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
   const [isRoomsLoaded, setIsRoomsLoaded] = useState<boolean>(false);
   const [summaries, setSummaries] = useState<MeetingSummaryRecord[]>([]);
-  const [schedules, setSchedules] = useState<MeetingScheduleRecord[]>([]);
+  const [dbSchedulesMap, setDbSchedulesMap] = useState<
+    Record<string, Partial<MeetingScheduleRecord>>
+  >({});
+  const [deletedSystemSchedulesMap, setDeletedSystemSchedulesMap] = useState<
+    Record<string, boolean>
+  >({});
   const [scheduleClockNow, setScheduleClockNow] = useState<number>(() => Date.now());
   const schedulesRef = useRef<MeetingScheduleRecord[]>([]);
   const summariesRef = useRef<MeetingSummaryRecord[]>([]);
@@ -1080,6 +1122,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   >('idle');
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [autoClosedNotice, setAutoClosedNotice] = useState<string | null>(null);
+  const [soloWaitPrompt, setSoloWaitPrompt] = useState<SoloWaitPromptState | null>(null);
+  const [leaveScheduleConfirm, setLeaveScheduleConfirm] = useState<LeaveScheduleConfirmState | null>(null);
+  const [soloWaitCycle, setSoloWaitCycle] = useState<number>(0);
   const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
   const dismissAutoClosedNotice = useCallback(() => setAutoClosedNotice(null), []);
 
@@ -1214,6 +1259,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const isPublishingInitialRef = useRef<boolean>(false);
   const idleSuspendTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const soloCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const soloWaitPromptTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const soloTimerModeRef = useRef<'booked' | 'normal' | null>(null);
+  const soloTimerBookedKeyRef = useRef<string>('');
+  const soloTimerCycleRef = useRef<number>(-1);
   const subBatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const subRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pubRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1242,7 +1291,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       key: string;
     }>
   >([]);
-  const leaveRoomRef = useRef<(() => Promise<void>) | null>(null);
+  const leaveRoomRef = useRef<((options?: LeaveRoomOptions) => Promise<void>) | null>(null);
   const rawMicStreamRef = useRef<MediaStream | null>(null);
   const rawMicSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const micHighPassRef = useRef<BiquadFilterNode | null>(null);
@@ -1352,7 +1401,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIsRoomsLoaded(false);
       }
       setSummaries([]);
-      setSchedules([]);
+      setDbSchedulesMap({});
+      setDeletedSystemSchedulesMap({});
       return;
     }
 
@@ -1464,49 +1514,68 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const schedulesRef = ref(database, `${MEETINGS_ROOT_NODE}/schedules`);
     const unsubSchedules = onValue(schedulesRef, (snap) => {
       if (!snap.exists()) {
-        setSchedules([]);
+        setDbSchedulesMap({});
         return;
       }
       const rawMap = snap.val() as Record<string, Partial<MeetingScheduleRecord>>;
-      const list: MeetingScheduleRecord[] = Object.entries(rawMap || {})
-        .filter(([, item]) => Boolean(item && typeof item === 'object' && item.topic && item.date))
-        .map(([key, item]) => ({
-          ...(item as MeetingScheduleRecord),
+      const normalizedMap: Record<string, Partial<MeetingScheduleRecord>> = {};
+      Object.entries(rawMap || {}).forEach(([key, item]) => {
+        if (!item || typeof item !== 'object') return;
+        const hasInvitedField = item.invitedAccounts !== undefined;
+        const normalizedInvited = Array.isArray(item.invitedAccounts)
+          ? item.invitedAccounts.filter((a): a is string => typeof a === 'string' && Boolean(a))
+          : item.invitedAccounts && typeof item.invitedAccounts === 'object'
+          ? (Object.values(item.invitedAccounts).filter(
+              (a): a is string => typeof a === 'string' && Boolean(a)
+            ) as string[])
+          : [];
+        normalizedMap[key] = {
+          ...item,
           id: item.id || key,
-          topic: String(item.topic || '').trim(),
-          date: String(item.date || ''),
-          startTime: String(item.startTime || '09:00'),
-          endTime: String(item.endTime || '10:00'),
+          topic: typeof item.topic === 'string' ? item.topic.trim() : undefined,
+          date: typeof item.date === 'string' ? item.date : undefined,
+          startTime: typeof item.startTime === 'string' ? item.startTime : undefined,
+          endTime: typeof item.endTime === 'string' ? item.endTime : undefined,
           recurrence:
-            item.recurrence === 'weekly' || item.recurrence === 'monthly'
+            item.recurrence === 'weekly' ||
+            item.recurrence === 'monthly' ||
+            item.recurrence === 'one-time'
               ? item.recurrence
-              : 'one-time',
-          roomId: String(item.roomId || ''),
-          roomTitle: String(item.roomTitle || ''),
-          description: typeof item.description === 'string' ? item.description : '',
-          invitedAccounts: Array.isArray(item.invitedAccounts)
-            ? item.invitedAccounts.filter((a): a is string => typeof a === 'string' && Boolean(a))
-            : item.invitedAccounts && typeof item.invitedAccounts === 'object'
-            ? (Object.values(item.invitedAccounts).filter(
-                (a): a is string => typeof a === 'string' && Boolean(a)
-              ) as string[])
-            : [],
-          createdByAccount: String(item.createdByAccount || ''),
-          createdByName: String(item.createdByName || ''),
-          createdAt: Number(item.createdAt || 0),
-          isPrivate: Boolean(item.isPrivate),
-          autoRecordMeetingNote: Boolean(item.autoRecordMeetingNote),
-          autoCreateMeetingTasks: Boolean(item.autoCreateMeetingTasks),
+              : undefined,
+          roomId: typeof item.roomId === 'string' ? item.roomId : undefined,
+          roomTitle: typeof item.roomTitle === 'string' ? item.roomTitle : undefined,
+          description: typeof item.description === 'string' ? item.description : undefined,
+          ...(hasInvitedField ? { invitedAccounts: normalizedInvited } : {}),
+          createdByAccount:
+            typeof item.createdByAccount === 'string' ? item.createdByAccount : undefined,
+          createdByName: typeof item.createdByName === 'string' ? item.createdByName : undefined,
+          createdAt: item.createdAt !== undefined ? Number(item.createdAt || 0) : undefined,
+          updatedAt: item.updatedAt !== undefined ? Number(item.updatedAt || 0) : undefined,
+          isPrivate: item.isPrivate !== undefined ? Boolean(item.isPrivate) : undefined,
+          autoRecordMeetingNote:
+            item.autoRecordMeetingNote !== undefined
+              ? Boolean(item.autoRecordMeetingNote)
+              : undefined,
+          autoCreateMeetingTasks:
+            item.autoCreateMeetingTasks !== undefined
+              ? Boolean(item.autoCreateMeetingTasks)
+              : undefined,
+          isSystemWeeklyRoleMeeting:
+            item.isSystemWeeklyRoleMeeting !== undefined
+              ? Boolean(item.isSystemWeeklyRoleMeeting)
+              : undefined,
+          roleCode: typeof item.roleCode === 'string' ? item.roleCode : undefined,
+          customInvitedAccounts:
+            item.customInvitedAccounts !== undefined
+              ? Boolean(item.customInvitedAccounts)
+              : undefined,
           completedOccurrences:
             item.completedOccurrences && typeof item.completedOccurrences === 'object'
               ? (item.completedOccurrences as Record<string, MeetingScheduleOccurrenceState>)
               : undefined,
-        }));
-      list.sort((a, b) => {
-        if (a.date !== b.date) return a.date.localeCompare(b.date);
-        return a.startTime.localeCompare(b.startTime);
+        };
       });
-      setSchedules(list);
+      setDbSchedulesMap(normalizedMap);
     });
 
     const deletedDefaultsRef = ref(database, `${MEETINGS_ROOT_NODE}/deletedDefaultRooms`);
@@ -1518,11 +1587,24 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       saveLocalDeletedDefaultRoomsCache(val);
     });
 
+    const deletedSystemSchedsRef = ref(
+      database,
+      `${MEETINGS_ROOT_NODE}/deletedSystemSchedules`
+    );
+    const unsubDeletedSystemScheds = onValue(deletedSystemSchedsRef, (snap) => {
+      const val =
+        snap.exists() && snap.val() && typeof snap.val() === 'object'
+          ? (snap.val() as Record<string, boolean>)
+          : {};
+      setDeletedSystemSchedulesMap(val);
+    });
+
     return () => {
       unsubRooms();
       unsubSummaries();
       unsubSchedules();
       unsubDeletedDefaults();
+      unsubDeletedSystemScheds();
     };
   }, [currentUser, canUseMeetings]);
 
@@ -1597,6 +1679,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     // 3. All user-created rooms stored in Firebase
     const myAccLower = (currentUser?.account || '').trim().toLowerCase();
+    const dbSchedulesList = Object.values(dbSchedulesMap);
     const customRooms = Object.values(dbRoomsMap)
       .filter((r) => {
         if (!r || !r.id || seenIds.has(r.id) || deletedDefaultRoomsMap[r.id]) return false;
@@ -1606,8 +1689,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const isAllowed = (r.allowedAccounts || []).some(
           (a) => typeof a === 'string' && a.trim().toLowerCase() === myAccLower
         );
-        const isInvitedToSchedule = schedules.some(
-          (sc) => sc.roomId === r.id && canUserSeeMeetingSchedule(sc, myAccLower) &&
+        const isInvitedToSchedule = dbSchedulesList.some(
+          (sc) =>
+            sc.roomId === r.id &&
+            canUserSeeMeetingSchedule(sc as MeetingScheduleRecord, myAccLower) &&
             ((sc.createdByAccount || '').trim().toLowerCase() === myAccLower ||
               (sc.invitedAccounts || []).some(
                 (a) => typeof a === 'string' && a.trim().toLowerCase() === myAccLower
@@ -1632,7 +1717,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const isAllowed = (r.allowedAccounts || []).some(
         (a) => typeof a === 'string' && a.trim().toLowerCase() === myAccLower
       );
-      const isInvitedToSchedule = schedules.some(
+      const isInvitedToSchedule = dbSchedulesList.some(
         (sc) =>
           sc.roomId === r.id &&
           ((sc.createdByAccount || '').trim().toLowerCase() === myAccLower ||
@@ -1663,7 +1748,126 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       return (fallbackIndexMap.get(a.id) ?? 0) - (fallbackIndexMap.get(b.id) ?? 0);
     });
-  }, [dbRoomsMap, deletedDefaultRoomsMap, roles, isRoomsLoaded, currentUser?.account, schedules]);
+  }, [dbRoomsMap, deletedDefaultRoomsMap, roles, isRoomsLoaded, currentUser?.account, dbSchedulesMap]);
+
+  // Unified meeting schedules:
+  // 1) Dynamic Sunday recurring Book Meetings per active Role room (zero hardcoded room names;
+  //    room title always resolves live from `rooms` so renames propagate automatically; Admin-only edit).
+  // 2) All user-booked schedules from Firebase (also resolving live room title).
+  const schedules = useMemo<MeetingScheduleRecord[]>(() => {
+    const roomsById = new Map<string, MeetingRoomRecord>();
+    rooms.forEach((r) => roomsById.set(r.id, r));
+
+    const activeUsers = users.filter((u) => !isUserDisabled(u) && Boolean(u.account));
+    const list: MeetingScheduleRecord[] = [];
+    const seenIds = new Set<string>();
+
+    // 1. Dynamic Sunday weekly role meetings (22:00-23:00 every Sunday, public, auto meeting note)
+    const seenRoleSlugs = new Set<string>();
+    rooms.forEach((room) => {
+      const roleCode = (room.roleCode || '').trim();
+      if (!roleCode) return;
+      const roleSlug = slugifyRoomId(roleCode);
+      if (!roleSlug || seenRoleSlugs.has(roleSlug)) return;
+      seenRoleSlugs.add(roleSlug);
+
+      const schedId = `sched-weekly-sunday-${roleSlug}`;
+      if (deletedSystemSchedulesMap[schedId]) return;
+      seenIds.add(schedId);
+
+      const existing = dbSchedulesMap[schedId];
+      const resolvedRoomId =
+        existing?.roomId && roomsById.has(existing.roomId) ? existing.roomId : room.id;
+      const resolvedRoomObj = roomsById.get(resolvedRoomId) || room;
+      const resolvedRoomTitle = resolvedRoomObj.title || existing?.roomTitle || roleCode;
+
+      const defaultRoleAccounts = activeUsers
+        .filter((u) =>
+          (u.specializations || []).some((sp) => isRoleMatched(sp, roleCode, roles))
+        )
+        .map((u) => u.account);
+
+      const effectiveInvitedAccounts = existing?.customInvitedAccounts
+        ? existing.invitedAccounts || []
+        : defaultRoleAccounts;
+
+      list.push({
+        id: schedId,
+        topic: existing?.topic?.trim() || `Họp định kỳ (Chủ nhật) · ${roleCode}`,
+        date: existing?.date || '2026-01-04', // Anchor Sunday -> repeats every Sunday
+        startTime: existing?.startTime || '22:00',
+        endTime: existing?.endTime || '23:00',
+        recurrence: existing?.recurrence || 'weekly',
+        roomId: resolvedRoomId,
+        roomTitle: resolvedRoomTitle,
+        description:
+          existing?.description !== undefined
+            ? existing.description
+            : `Họp tuần định kỳ & đồng bộ kế hoạch team ${roleCode} (22:00 – 23:00 Chủ nhật, thời lượng linh hoạt)`,
+        invitedAccounts: effectiveInvitedAccounts,
+        isPrivate: existing?.isPrivate !== undefined ? Boolean(existing.isPrivate) : false,
+        autoRecordMeetingNote:
+          existing?.autoRecordMeetingNote !== undefined
+            ? Boolean(existing.autoRecordMeetingNote)
+            : true,
+        autoCreateMeetingTasks:
+          existing?.autoCreateMeetingTasks !== undefined
+            ? Boolean(existing.autoCreateMeetingTasks)
+            : false,
+        createdByAccount: existing?.createdByAccount || 'system',
+        createdByName: existing?.createdByName || 'Hệ thống (Admin)',
+        createdAt: existing?.createdAt || 0,
+        updatedAt: existing?.updatedAt,
+        completedOccurrences: existing?.completedOccurrences,
+        isSystemWeeklyRoleMeeting: true,
+        roleCode,
+        customInvitedAccounts: Boolean(existing?.customInvitedAccounts),
+      });
+    });
+
+    // 2. All user-created schedules in Firebase
+    Object.entries(dbSchedulesMap).forEach(([key, item]) => {
+      if (seenIds.has(key) || deletedSystemSchedulesMap[key]) return;
+      if (!item || !item.topic || !item.date) return;
+      const resolvedRoomId = String(item.roomId || '');
+      const liveRoomTitle =
+        (resolvedRoomId && roomsById.get(resolvedRoomId)?.title) ||
+        String(item.roomTitle || '');
+      list.push({
+        id: item.id || key,
+        topic: String(item.topic || '').trim(),
+        date: String(item.date || ''),
+        startTime: String(item.startTime || '09:00'),
+        endTime: String(item.endTime || '10:00'),
+        recurrence:
+          item.recurrence === 'weekly' || item.recurrence === 'monthly'
+            ? item.recurrence
+            : 'one-time',
+        roomId: resolvedRoomId,
+        roomTitle: liveRoomTitle,
+        description: typeof item.description === 'string' ? item.description : '',
+        invitedAccounts: Array.isArray(item.invitedAccounts) ? item.invitedAccounts : [],
+        createdByAccount: String(item.createdByAccount || ''),
+        createdByName: String(item.createdByName || ''),
+        createdAt: Number(item.createdAt || 0),
+        updatedAt: item.updatedAt,
+        isPrivate: Boolean(item.isPrivate),
+        autoRecordMeetingNote: Boolean(item.autoRecordMeetingNote),
+        autoCreateMeetingTasks: Boolean(item.autoCreateMeetingTasks),
+        completedOccurrences: item.completedOccurrences,
+        isSystemWeeklyRoleMeeting: Boolean(item.isSystemWeeklyRoleMeeting),
+        roleCode: item.roleCode,
+        customInvitedAccounts: Boolean(item.customInvitedAccounts),
+      });
+    });
+
+    list.sort((a, b) => {
+      if (a.date !== b.date) return a.date.localeCompare(b.date);
+      if (a.startTime !== b.startTime) return a.startTime.localeCompare(b.startTime);
+      return a.topic.localeCompare(b.topic, 'vi');
+    });
+    return list;
+  }, [rooms, dbSchedulesMap, deletedSystemSchedulesMap, users, roles]);
 
   const activeRoom = useMemo(
     () => (activeRoomId ? rooms.find((r) => r.id === activeRoomId) || dbRoomsMap[activeRoomId] || null : null),
@@ -1885,9 +2089,15 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const now = Date.now();
     const updates: Record<string, any> = {};
 
+    const liveParticipantsCount = Object.keys(activeRoom.participants || {}).length;
+
     if (existingOcc?.status !== 'in-progress') {
       updates.status = 'in-progress';
       updates.startedAt = active.startMs;
+    }
+    // Once 2+ members actually meet together, clear the solo "keepWaiting" hold flag
+    if (liveParticipantsCount >= 2 && existingOcc?.keepWaiting) {
+      updates.keepWaiting = null;
     }
 
     const existingAttended = existingOcc?.attended || {};
@@ -1956,6 +2166,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     schedules.forEach((sc) => {
       const occ = sc.completedOccurrences?.[todayKey];
       if (occ?.status !== 'in-progress') return;
+      // User explicitly chose "chưa kết thúc — giữ phòng ở trạng thái chờ" -> do NOT auto-complete after 20s
+      if (occ.keepWaiting) return;
       const room = rooms.find((r) => r.id === sc.roomId);
       const participantCount = Object.keys(room?.participants || {}).length;
       const timerKey = `${sc.id}::${todayKey}`;
@@ -1967,7 +2179,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             emptyRoomAutoEndTimersRef.current.delete(timerKey);
             const latestSched = schedulesRef.current.find((s) => s.id === sc.id);
             const latestOcc = latestSched?.completedOccurrences?.[todayKey];
-            if (!latestSched || latestOcc?.status !== 'in-progress') return;
+            if (!latestSched || latestOcc?.status !== 'in-progress' || latestOcc.keepWaiting) return;
             const matchedSum = findMatchingSummaryForSchedule(
               latestSched,
               todayKey,
@@ -3716,27 +3928,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         }, 3000);
       }
-      // If alone in the room for 2 minutes with no 2nd member joining, auto-close room & notify user
-      if (!soloCloseTimerRef.current) {
-        soloCloseTimerRef.current = setTimeout(() => {
-          soloCloseTimerRef.current = null;
-          if (!hasRemotePeersRef.current && activeRoomIdRef.current) {
-            leaveRoomRef.current?.();
-            setAutoClosedNotice('Phòng họp đã đóng do không có thêm thành viên tham gia.');
-          }
-        }, SOLO_AUTO_CLOSE_MS);
-      }
       return;
     }
 
-    // At least 1 remote peer is in the room -> cancel idle shutdown & solo auto-close timer
+    // At least 1 remote peer is in the room -> cancel idle shutdown
     if (idleSuspendTimerRef.current) {
       clearTimeout(idleSuspendTimerRef.current);
       idleSuspendTimerRef.current = null;
-    }
-    if (soloCloseTimerRef.current) {
-      clearTimeout(soloCloseTimerRef.current);
-      soloCloseTimerRef.current = null;
     }
     hasRemotePeersRef.current = true;
 
@@ -3820,6 +4018,170 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     currentUser?.account,
     publishLocalTracks,
     suspendIdleSfuTransmission,
+  ]);
+
+  const activeBookedWaitingSchedule = useMemo(
+    () =>
+      activeRoom
+        ? getBookedWaitingScheduleForRoom(
+            activeRoom.id,
+            schedules,
+            scheduleClockNow,
+            BOOKED_EARLY_WAIT_MINUTES
+          )
+        : null,
+    [activeRoom, schedules, scheduleClockNow]
+  );
+
+  // Dedicated solo-waiting & auto-close timer:
+  // - Inside a booked meeting window ([startTime - 3m, endTime] or active overtime): allow waiting alone 15 minutes,
+  //   then prompt whether to keep waiting or leave (and whether to end the meeting or keep it green/waiting).
+  // - All other cases: auto-leave after 2 minutes alone with no 2nd participant joining.
+  useEffect(() => {
+    const clearSoloTimers = () => {
+      if (soloCloseTimerRef.current) {
+        clearTimeout(soloCloseTimerRef.current);
+        soloCloseTimerRef.current = null;
+      }
+      if (soloWaitPromptTimeoutRef.current) {
+        clearTimeout(soloWaitPromptTimeoutRef.current);
+        soloWaitPromptTimeoutRef.current = null;
+      }
+      soloTimerModeRef.current = null;
+      soloTimerBookedKeyRef.current = '';
+      soloTimerCycleRef.current = -1;
+    };
+
+    if (
+      !activeRoom ||
+      !myPeerId ||
+      (connectionState !== 'connected' && connectionState !== 'reconnecting')
+    ) {
+      clearSoloTimers();
+      return;
+    }
+
+    const participants = Object.values(activeRoom.participants || {});
+    const myAccountLower = (currentUser?.account || '').trim().toLowerCase();
+    const otherPeers = participants.filter(
+      (p) =>
+        p.peerId !== myPeerId &&
+        (!myAccountLower || p.account.trim().toLowerCase() !== myAccountLower)
+    );
+
+    if (otherPeers.length > 0) {
+      clearSoloTimers();
+      if (soloWaitPrompt) {
+        setSoloWaitPrompt(null);
+      }
+      if (leaveScheduleConfirm?.fromSoloTimeout) {
+        setLeaveScheduleConfirm(null);
+      }
+      return;
+    }
+
+    // Pause starting a fresh solo timer while the user is answering the waiting / leave modal
+    if (soloWaitPrompt || leaveScheduleConfirm) {
+      if (soloCloseTimerRef.current) {
+        clearTimeout(soloCloseTimerRef.current);
+        soloCloseTimerRef.current = null;
+      }
+      soloTimerModeRef.current = null;
+      return;
+    }
+
+    const mode: 'booked' | 'normal' = activeBookedWaitingSchedule ? 'booked' : 'normal';
+    const bookedKey = activeBookedWaitingSchedule
+      ? `${activeBookedWaitingSchedule.schedule.id}::${activeBookedWaitingSchedule.dateKey}`
+      : '';
+
+    if (
+      soloCloseTimerRef.current &&
+      soloTimerModeRef.current === mode &&
+      soloTimerBookedKeyRef.current === bookedKey &&
+      soloTimerCycleRef.current === soloWaitCycle
+    ) {
+      return;
+    }
+
+    if (soloCloseTimerRef.current) {
+      clearTimeout(soloCloseTimerRef.current);
+      soloCloseTimerRef.current = null;
+    }
+    soloTimerModeRef.current = mode;
+    soloTimerBookedKeyRef.current = bookedKey;
+    soloTimerCycleRef.current = soloWaitCycle;
+
+    if (mode === 'booked') {
+      soloCloseTimerRef.current = setTimeout(() => {
+        soloCloseTimerRef.current = null;
+        soloTimerModeRef.current = null;
+        if (hasRemotePeersRef.current || !activeRoomIdRef.current) return;
+
+        const latestBooked = getBookedWaitingScheduleForRoom(
+          activeRoomIdRef.current,
+          schedulesRef.current,
+          Date.now(),
+          BOOKED_EARLY_WAIT_MINUTES
+        );
+        if (latestBooked) {
+          if (typeof document !== 'undefined' && document.fullscreenElement) {
+            document.exitFullscreen?.().catch(() => {});
+          }
+          setSoloWaitPrompt({
+            schedule: latestBooked.schedule,
+            dateKey: latestBooked.dateKey,
+            waitedMinutes: Math.round(BOOKED_SOLO_WAIT_MS / 60_000),
+          });
+          if (soloWaitPromptTimeoutRef.current) {
+            clearTimeout(soloWaitPromptTimeoutRef.current);
+          }
+          soloWaitPromptTimeoutRef.current = setTimeout(() => {
+            soloWaitPromptTimeoutRef.current = null;
+            if (!hasRemotePeersRef.current && activeRoomIdRef.current) {
+              setSoloWaitPrompt(null);
+              leaveRoomRef.current?.({ scheduleDecision: 'keep-waiting' });
+              setAutoClosedNotice(
+                'Đã tự động rời phòng sau khi không có phản hồi. Lịch họp vẫn được giữ ở trạng thái chờ.'
+              );
+            }
+          }, BOOKED_SOLO_PROMPT_TIMEOUT_MS);
+        } else {
+          leaveRoomRef.current?.({ scheduleDecision: 'auto' });
+          setAutoClosedNotice('Phòng họp đã đóng do không có thêm thành viên tham gia.');
+        }
+      }, BOOKED_SOLO_WAIT_MS);
+    } else {
+      soloCloseTimerRef.current = setTimeout(() => {
+        soloCloseTimerRef.current = null;
+        soloTimerModeRef.current = null;
+        if (hasRemotePeersRef.current || !activeRoomIdRef.current) return;
+
+        // Re-check at exact expiry in case clock just entered the 3-minute pre-book window
+        const latestBooked = getBookedWaitingScheduleForRoom(
+          activeRoomIdRef.current,
+          schedulesRef.current,
+          Date.now(),
+          BOOKED_EARLY_WAIT_MINUTES
+        );
+        if (latestBooked) {
+          setScheduleClockNow(Date.now());
+          return;
+        }
+
+        leaveRoomRef.current?.({ scheduleDecision: 'auto' });
+        setAutoClosedNotice('Phòng họp đã đóng do không có thêm thành viên tham gia sau 2 phút.');
+      }, SOLO_AUTO_CLOSE_MS);
+    }
+  }, [
+    activeRoom,
+    myPeerId,
+    connectionState,
+    currentUser?.account,
+    activeBookedWaitingSchedule,
+    soloWaitCycle,
+    soloWaitPrompt,
+    leaveScheduleConfirm,
   ]);
 
   // Auto-subscribe to any new remote tracks published by other participants.
@@ -4217,9 +4579,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   // Leave current room cleanly and tear down WebRTC + timers
-  const leaveRoom = useCallback(async () => {
+  const leaveRoom = useCallback(async (options?: LeaveRoomOptions) => {
+    const scheduleDecision = options?.scheduleDecision ?? 'auto';
     stopLocalRecording();
     stopAiAudioCapture();
+
+    setSoloWaitPrompt(null);
+    setLeaveScheduleConfirm(null);
+    setSoloWaitCycle(0);
 
     if (heartbeatIntervalRef.current) {
       clearInterval(heartbeatIntervalRef.current);
@@ -4241,6 +4608,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       clearTimeout(soloCloseTimerRef.current);
       soloCloseTimerRef.current = null;
     }
+    if (soloWaitPromptTimeoutRef.current) {
+      clearTimeout(soloWaitPromptTimeoutRef.current);
+      soloWaitPromptTimeoutRef.current = null;
+    }
+    soloTimerModeRef.current = null;
+    soloTimerBookedKeyRef.current = '';
+    soloTimerCycleRef.current = -1;
     if (subBatchTimerRef.current) {
       clearTimeout(subBatchTimerRef.current);
       subBatchTimerRef.current = null;
@@ -4306,7 +4680,16 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (rId && pId) {
       const leaveNow = Date.now();
       const myPeerObj = activeParticipantsByPeerRef.current?.[pId];
-      const activeSched = getActiveScheduleForRoom(rId, schedulesRef.current, leaveNow);
+      const activeSched =
+        getActiveScheduleForRoom(rId, schedulesRef.current, leaveNow) ||
+        (scheduleDecision !== 'auto'
+          ? getBookedWaitingScheduleForRoom(
+              rId,
+              schedulesRef.current,
+              leaveNow,
+              BOOKED_EARLY_WAIT_MINUTES
+            )
+          : null);
       const toSafeKey = (acc: string) => acc.trim().toLowerCase().replace(/[.#$/\[\]]/g, '_');
 
       try {
@@ -4361,88 +4744,136 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         }
 
-        // Case 2: If the departing user is the LAST person in the room and a scheduled meeting
-        // had already reached its configured startTime (and isn't completed yet), auto-end it,
-        // persist exact attendee durations & auto-create meeting tasks if enabled!
+        // Case 2: Departing user is the LAST person in the room for a booked schedule
         if (remainingOtherPeersCount === 0) {
-          const matchedSum = findMatchingSummaryForSchedule(
-            activeSched.schedule,
-            activeSched.dateKey,
-            summariesRef.current
-          );
-          const { updates: attUpdates, finalMap } = buildFinalizedAttendeesUpdates(
-            existingAttended,
-            schedStartMs,
-            leaveNow
-          );
-          const completedUpdates: Record<string, any> = {
-            status: 'completed',
-            startedAt: schedStartMs,
-            endedAt: leaveNow,
-            endedByAccount: currentUser?.account || 'system',
-            endedByName: 'Tự động (mọi người đã rời phòng)',
-            ...attUpdates,
-            ...(matchedSum ? { summaryId: matchedSum.id } : {}),
-          };
-          // Ensure every participant observed in this session is also saved into `attended`
-          sessionParticipantsRef.current.forEach((formattedLabel, accLower) => {
-            const safeKey = toSafeKey(accLower);
-            if (!safeKey || finalMap[safeKey]) return;
-            const accMatch = /@([A-Za-z0-9._-]+)/.exec(formattedLabel);
-            const acc = accMatch?.[1] || accLower;
-            const name = formattedLabel.replace(/\s*\(@[^)]+\)\s*$/, '').trim() || acc;
-            const entry: MeetingScheduleAttendee = {
-              account: acc,
-              name,
-              joinedAt: schedStartMs,
-              lastSeenAt: leaveNow,
-              leftAt: leaveNow,
-              activeSessionStartAt: null,
-              totalActiveMs: Math.max(0, leaveNow - schedStartMs),
+          if (scheduleDecision === 'keep-waiting') {
+            // Keep schedule green & room in waiting state — do NOT mark completed and suppress 20s auto-close
+            const waitingUpdates: Record<string, any> = {
+              status: 'in-progress',
+              keepWaiting: true,
+              startedAt: schedStartMs,
             };
-            finalMap[safeKey] = entry;
-            completedUpdates[`attended/${safeKey}`] = entry;
-          });
-          if (currentUser?.account) {
-            const myKey = toSafeKey(currentUser.account);
-            if (myKey && !finalMap[myKey]) {
-              const clampedJoin = Math.max(schedStartMs, myPeerObj?.joinedAt || schedStartMs);
+            if (currentUser?.account && leaveNow >= schedStartMs) {
+              const myKey = toSafeKey(currentUser.account);
+              if (myKey) {
+                const prevMine = existingAttended[myKey];
+                const clampedJoin = Math.max(
+                  schedStartMs,
+                  prevMine?.joinedAt || myPeerObj?.joinedAt || schedStartMs
+                );
+                const segStart = Math.max(
+                  schedStartMs,
+                  prevMine?.activeSessionStartAt || clampedJoin
+                );
+                const nextTotal =
+                  (prevMine?.totalActiveMs || 0) + Math.max(0, leaveNow - segStart);
+                waitingUpdates[`attended/${myKey}`] = {
+                  account: currentUser.account,
+                  name: currentUser.name || currentUser.account,
+                  joinedAt: clampedJoin,
+                  lastSeenAt: leaveNow,
+                  leftAt: leaveNow,
+                  activeSessionStartAt: null,
+                  totalActiveMs: nextTotal,
+                };
+              }
+            }
+            update(
+              ref(
+                database,
+                `${MEETINGS_ROOT_NODE}/schedules/${activeSched.schedule.id}/completedOccurrences/${activeSched.dateKey}`
+              ),
+              waitingUpdates
+            ).catch(() => {});
+          } else if (
+            scheduleDecision === 'end' ||
+            (scheduleDecision === 'auto' && !existingOcc?.keepWaiting)
+          ) {
+            const matchedSum = findMatchingSummaryForSchedule(
+              activeSched.schedule,
+              activeSched.dateKey,
+              summariesRef.current
+            );
+            const { updates: attUpdates, finalMap } = buildFinalizedAttendeesUpdates(
+              existingAttended,
+              schedStartMs,
+              leaveNow
+            );
+            const completedUpdates: Record<string, any> = {
+              status: 'completed',
+              keepWaiting: null,
+              startedAt: schedStartMs,
+              endedAt: leaveNow,
+              endedByAccount: currentUser?.account || 'system',
+              endedByName:
+                scheduleDecision === 'end'
+                  ? currentUser?.name || currentUser?.account || 'Người dùng'
+                  : 'Tự động (mọi người đã rời phòng)',
+              ...attUpdates,
+              ...(matchedSum ? { summaryId: matchedSum.id } : {}),
+            };
+            // Ensure every participant observed in this session is also saved into `attended`
+            sessionParticipantsRef.current.forEach((formattedLabel, accLower) => {
+              const safeKey = toSafeKey(accLower);
+              if (!safeKey || finalMap[safeKey]) return;
+              const accMatch = /@([A-Za-z0-9._-]+)/.exec(formattedLabel);
+              const acc = accMatch?.[1] || accLower;
+              const name = formattedLabel.replace(/\s*\(@[^)]+\)\s*$/, '').trim() || acc;
               const entry: MeetingScheduleAttendee = {
-                account: currentUser.account,
-                name: currentUser.name || currentUser.account,
-                joinedAt: clampedJoin,
+                account: acc,
+                name,
+                joinedAt: schedStartMs,
                 lastSeenAt: leaveNow,
                 leftAt: leaveNow,
                 activeSessionStartAt: null,
-                totalActiveMs: Math.max(0, leaveNow - clampedJoin),
+                totalActiveMs: Math.max(0, leaveNow - schedStartMs),
               };
-              finalMap[myKey] = entry;
-              completedUpdates[`attended/${myKey}`] = entry;
+              finalMap[safeKey] = entry;
+              completedUpdates[`attended/${safeKey}`] = entry;
+            });
+            if (currentUser?.account) {
+              const myKey = toSafeKey(currentUser.account);
+              if (myKey && !finalMap[myKey]) {
+                const clampedJoin = Math.max(schedStartMs, myPeerObj?.joinedAt || schedStartMs);
+                const entry: MeetingScheduleAttendee = {
+                  account: currentUser.account,
+                  name: currentUser.name || currentUser.account,
+                  joinedAt: clampedJoin,
+                  lastSeenAt: leaveNow,
+                  leftAt: leaveNow,
+                  activeSessionStartAt: null,
+                  totalActiveMs: Math.max(0, leaveNow - clampedJoin),
+                };
+                finalMap[myKey] = entry;
+                completedUpdates[`attended/${myKey}`] = entry;
+              }
             }
-          }
-          update(
-            ref(
-              database,
-              `${MEETINGS_ROOT_NODE}/schedules/${activeSched.schedule.id}/completedOccurrences/${activeSched.dateKey}`
-            ),
-            completedUpdates
-          )
-            .then(() =>
-              createAutoMeetingTasksIfEnabled({
-                schedule: activeSched.schedule,
-                dateKey: activeSched.dateKey,
-                startedAt: schedStartMs,
-                endedAt: leaveNow,
-                attendedMap: finalMap,
-              })
+            update(
+              ref(
+                database,
+                `${MEETINGS_ROOT_NODE}/schedules/${activeSched.schedule.id}/completedOccurrences/${activeSched.dateKey}`
+              ),
+              completedUpdates
             )
-            .catch(() => {});
-          if (matchedSum) {
-            update(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${matchedSum.id}`), {
-              scheduleId: activeSched.schedule.id,
-              scheduleDate: activeSched.dateKey,
-              scheduleTopic: activeSched.schedule.topic,
-            }).catch(() => {});
+              .then(() => {
+                if (leaveNow >= schedStartMs) {
+                  return createAutoMeetingTasksIfEnabled({
+                    schedule: activeSched.schedule,
+                    dateKey: activeSched.dateKey,
+                    startedAt: schedStartMs,
+                    endedAt: leaveNow,
+                    attendedMap: finalMap,
+                  });
+                }
+              })
+              .catch(() => {});
+            if (matchedSum) {
+              update(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${matchedSum.id}`), {
+                scheduleId: activeSched.schedule.id,
+                scheduleDate: activeSched.dateKey,
+                scheduleTopic: activeSched.schedule.topic,
+              }).catch(() => {});
+            }
           }
         }
       }
@@ -4569,6 +5000,93 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     leaveRoomRef.current = leaveRoom;
   }, [leaveRoom]);
 
+  // UI entry point when user clicks the red "Rời phòng họp" button:
+  // If user is the last person in a room with an uncompleted booked meeting, ask whether to end it or keep it waiting.
+  const requestLeaveRoom = useCallback(() => {
+    const rId = activeRoomIdRef.current;
+    const pId = myPeerIdRef.current;
+    if (!rId) {
+      void leaveRoom();
+      return;
+    }
+
+    const myAccountLower = (currentUser?.account || '').trim().toLowerCase();
+    const otherPeersCount = Object.values(activeParticipantsByPeerRef.current || {}).filter(
+      (p) =>
+        p &&
+        p.peerId !== pId &&
+        (!myAccountLower || (p.account || '').trim().toLowerCase() !== myAccountLower)
+    ).length;
+
+    const bookedSched = getBookedWaitingScheduleForRoom(
+      rId,
+      schedulesRef.current,
+      Date.now(),
+      BOOKED_EARLY_WAIT_MINUTES
+    );
+
+    if (otherPeersCount === 0 && bookedSched) {
+      if (soloWaitPromptTimeoutRef.current) {
+        clearTimeout(soloWaitPromptTimeoutRef.current);
+        soloWaitPromptTimeoutRef.current = null;
+      }
+      setSoloWaitPrompt(null);
+      setLeaveScheduleConfirm({
+        schedule: bookedSched.schedule,
+        dateKey: bookedSched.dateKey,
+        fromSoloTimeout: false,
+      });
+      return;
+    }
+
+    void leaveRoom({ scheduleDecision: 'auto' });
+  }, [currentUser?.account, leaveRoom]);
+
+  const continueSoloWaiting = useCallback(() => {
+    if (soloWaitPromptTimeoutRef.current) {
+      clearTimeout(soloWaitPromptTimeoutRef.current);
+      soloWaitPromptTimeoutRef.current = null;
+    }
+    setSoloWaitPrompt(null);
+    setSoloWaitCycle((c) => c + 1);
+  }, []);
+
+  const declineSoloWaiting = useCallback(() => {
+    if (soloWaitPromptTimeoutRef.current) {
+      clearTimeout(soloWaitPromptTimeoutRef.current);
+      soloWaitPromptTimeoutRef.current = null;
+    }
+    const currentPrompt = soloWaitPrompt;
+    setSoloWaitPrompt(null);
+    if (currentPrompt) {
+      setLeaveScheduleConfirm({
+        schedule: currentPrompt.schedule,
+        dateKey: currentPrompt.dateKey,
+        fromSoloTimeout: true,
+      });
+    } else {
+      void leaveRoom({ scheduleDecision: 'keep-waiting' });
+    }
+  }, [soloWaitPrompt, leaveRoom]);
+
+  const confirmLeaveAndEndMeeting = useCallback(async () => {
+    setLeaveScheduleConfirm(null);
+    await leaveRoom({ scheduleDecision: 'end' });
+  }, [leaveRoom]);
+
+  const confirmLeaveAndKeepWaiting = useCallback(async () => {
+    setLeaveScheduleConfirm(null);
+    await leaveRoom({ scheduleDecision: 'keep-waiting' });
+  }, [leaveRoom]);
+
+  const cancelLeaveScheduleConfirm = useCallback(() => {
+    const wasFromTimeout = Boolean(leaveScheduleConfirm?.fromSoloTimeout);
+    setLeaveScheduleConfirm(null);
+    if (wasFromTimeout) {
+      setSoloWaitCycle((c) => c + 1);
+    }
+  }, [leaveScheduleConfirm]);
+
   // Clean up on tab close AND on React unmount / Next.js Fast Refresh so old PCs & Firebase presence never leak
   useEffect(() => {
     const teardownOnExit = () => {
@@ -4619,6 +5137,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (soloCloseTimerRef.current) {
         clearTimeout(soloCloseTimerRef.current);
         soloCloseTimerRef.current = null;
+      }
+      if (soloWaitPromptTimeoutRef.current) {
+        clearTimeout(soloWaitPromptTimeoutRef.current);
+        soloWaitPromptTimeoutRef.current = null;
       }
       if (pubRetryTimerRef.current) {
         clearTimeout(pubRetryTimerRef.current);
@@ -7196,28 +7718,73 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       updates: Partial<CreateMeetingScheduleInput>
     ): Promise<boolean> => {
       if (!currentUser || !canUseMeetings || !scheduleId) return false;
+      const existingTarget = schedulesRef.current.find((s) => s.id === scheduleId);
+      const isSystemWeekly = Boolean(
+        existingTarget?.isSystemWeeklyRoleMeeting ||
+          scheduleId.startsWith('sched-weekly-sunday-')
+      );
+      // System weekly Sunday role meetings can ONLY be modified by Admin
+      if (isSystemWeekly && currentUser.role !== 'Admin') {
+        sahoToast.error('Chỉ Admin mới có quyền chỉnh sửa lịch họp định kỳ Chủ nhật.');
+        return false;
+      }
+
       const payload: Record<string, any> = {
         updatedAt: Date.now(),
       };
-      if (updates.topic !== undefined) payload.topic = updates.topic.trim();
-      if (updates.date !== undefined) payload.date = updates.date;
-      if (updates.startTime !== undefined) payload.startTime = updates.startTime;
-      if (updates.endTime !== undefined) payload.endTime = updates.endTime;
-      if (updates.recurrence !== undefined) payload.recurrence = updates.recurrence;
-      if (updates.roomId !== undefined) payload.roomId = updates.roomId;
-      if (updates.roomTitle !== undefined) payload.roomTitle = updates.roomTitle;
-      if (updates.description !== undefined) payload.description = updates.description.trim();
-      if (updates.invitedAccounts !== undefined) {
-        payload.invitedAccounts = Array.from(new Set(updates.invitedAccounts.filter(Boolean)));
-      }
-      if (updates.isPrivate !== undefined) {
-        payload.isPrivate = Boolean(updates.isPrivate);
-      }
-      if (updates.autoRecordMeetingNote !== undefined) {
-        payload.autoRecordMeetingNote = Boolean(updates.autoRecordMeetingNote);
-      }
-      if (updates.autoCreateMeetingTasks !== undefined) {
-        payload.autoCreateMeetingTasks = Boolean(updates.autoCreateMeetingTasks);
+      if (isSystemWeekly && existingTarget) {
+        // Persist complete base record so overrides stay intact in Firebase
+        payload.id = scheduleId;
+        payload.isSystemWeeklyRoleMeeting = true;
+        payload.roleCode = existingTarget.roleCode || '';
+        payload.topic = (updates.topic ?? existingTarget.topic).trim();
+        payload.date = updates.date ?? existingTarget.date;
+        payload.startTime = updates.startTime ?? existingTarget.startTime;
+        payload.endTime = updates.endTime ?? existingTarget.endTime;
+        payload.recurrence = updates.recurrence ?? existingTarget.recurrence;
+        payload.roomId = updates.roomId ?? existingTarget.roomId;
+        payload.roomTitle = updates.roomTitle ?? existingTarget.roomTitle;
+        payload.description = (updates.description ?? existingTarget.description ?? '').trim();
+        payload.isPrivate =
+          updates.isPrivate !== undefined
+            ? Boolean(updates.isPrivate)
+            : Boolean(existingTarget.isPrivate);
+        payload.autoRecordMeetingNote =
+          updates.autoRecordMeetingNote !== undefined
+            ? Boolean(updates.autoRecordMeetingNote)
+            : Boolean(existingTarget.autoRecordMeetingNote);
+        payload.autoCreateMeetingTasks =
+          updates.autoCreateMeetingTasks !== undefined
+            ? Boolean(updates.autoCreateMeetingTasks)
+            : Boolean(existingTarget.autoCreateMeetingTasks);
+        payload.createdByAccount = existingTarget.createdByAccount || 'system';
+        payload.createdByName = existingTarget.createdByName || 'Hệ thống (Admin)';
+        payload.createdAt = existingTarget.createdAt || Date.now();
+        if (updates.invitedAccounts !== undefined) {
+          payload.invitedAccounts = Array.from(new Set(updates.invitedAccounts.filter(Boolean)));
+          payload.customInvitedAccounts = true;
+        }
+      } else {
+        if (updates.topic !== undefined) payload.topic = updates.topic.trim();
+        if (updates.date !== undefined) payload.date = updates.date;
+        if (updates.startTime !== undefined) payload.startTime = updates.startTime;
+        if (updates.endTime !== undefined) payload.endTime = updates.endTime;
+        if (updates.recurrence !== undefined) payload.recurrence = updates.recurrence;
+        if (updates.roomId !== undefined) payload.roomId = updates.roomId;
+        if (updates.roomTitle !== undefined) payload.roomTitle = updates.roomTitle;
+        if (updates.description !== undefined) payload.description = updates.description.trim();
+        if (updates.invitedAccounts !== undefined) {
+          payload.invitedAccounts = Array.from(new Set(updates.invitedAccounts.filter(Boolean)));
+        }
+        if (updates.isPrivate !== undefined) {
+          payload.isPrivate = Boolean(updates.isPrivate);
+        }
+        if (updates.autoRecordMeetingNote !== undefined) {
+          payload.autoRecordMeetingNote = Boolean(updates.autoRecordMeetingNote);
+        }
+        if (updates.autoCreateMeetingTasks !== undefined) {
+          payload.autoCreateMeetingTasks = Boolean(updates.autoCreateMeetingTasks);
+        }
       }
       await update(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`), payload);
       return true;
@@ -7225,10 +7792,28 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [currentUser, canUseMeetings]
   );
 
-  const deleteSchedule = useCallback(async (scheduleId: string) => {
-    if (!scheduleId) return;
-    await remove(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`));
-  }, []);
+  const deleteSchedule = useCallback(
+    async (scheduleId: string) => {
+      if (!scheduleId || !currentUser) return;
+      const existingTarget = schedulesRef.current.find((s) => s.id === scheduleId);
+      const isSystemWeekly = Boolean(
+        existingTarget?.isSystemWeeklyRoleMeeting ||
+          scheduleId.startsWith('sched-weekly-sunday-')
+      );
+      if (isSystemWeekly) {
+        if (currentUser.role !== 'Admin') {
+          sahoToast.error('Chỉ Admin mới có quyền xóa lịch họp định kỳ Chủ nhật.');
+          return;
+        }
+        await set(
+          ref(database, `${MEETINGS_ROOT_NODE}/deletedSystemSchedules/${scheduleId}`),
+          true
+        );
+      }
+      await remove(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`));
+    },
+    [currentUser]
+  );
 
   const completeSchedule = useCallback(
     async (scheduleId: string, dateKey: string, summaryId?: string): Promise<boolean> => {
@@ -7240,7 +7825,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           targetSchedule.createdByAccount.trim().toLowerCase() ===
             currentUser.account.trim().toLowerCase()
       );
-      if (currentUser.role !== 'Admin' && !isCreator) {
+      const isRoleLeaderForWeekly = Boolean(
+        targetSchedule?.isSystemWeeklyRoleMeeting &&
+          targetSchedule.roleCode &&
+          getUserRoleInSpec(currentUser, targetSchedule.roleCode) === 'Leader'
+      );
+      if (currentUser.role !== 'Admin' && !isCreator && !isRoleLeaderForWeekly) {
         return false;
       }
       const matchedSummary = summaryId
@@ -7274,6 +7864,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       const occUpdates: Record<string, any> = {
         status: 'completed',
+        keepWaiting: null,
         startedAt: startMs,
         endedAt: endMs,
         endedByAccount: currentUser.account,
@@ -7397,6 +7988,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         connectionError,
         autoClosedNotice,
         dismissAutoClosedNotice,
+        activeBookedWaitingSchedule,
+        soloWaitPrompt,
+        continueSoloWaiting,
+        declineSoloWaiting,
+        leaveScheduleConfirm,
+        confirmLeaveAndEndMeeting,
+        confirmLeaveAndKeepWaiting,
+        cancelLeaveScheduleConfirm,
         callStartedAt,
         isMuted,
         isSpeakerMuted,
@@ -7457,6 +8056,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         reorderRooms,
         joinRoom,
         leaveRoom,
+        requestLeaveRoom,
         toggleMute,
         toggleSpeakerMute,
         toggleScreenShare,

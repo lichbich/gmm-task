@@ -28,6 +28,7 @@ import {
 import { Modal } from './common/Modal';
 import { UserAvatar } from './common/UserAvatar';
 import { uploadImageToCatbox } from '../lib/imageUploadHelper';
+import { buildNormalizedSpecRoles } from '../types/task';
 
 interface UserProfileModalProps {
   isOpen: boolean;
@@ -262,6 +263,11 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
         .replace(/^@+/, '')
         .replace(/\s+/g, '');
 
+      const { specializationRoles: nextSpecRoles, role: nextRole } = buildNormalizedSpecRoles(
+        userRecord,
+        editSpecializations
+      );
+
       updateUser(userRecord.id, {
         name: editName.trim(),
         cccd: editCccd.trim(),
@@ -272,6 +278,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
         technologies: editTechnologies.trim(),
         birthDate: editBirthDate.trim(),
         specializations: editSpecializations,
+        specializationRoles: nextSpecRoles,
+        role: nextRole,
       });
 
       setIsSavingInfo(false);
@@ -837,37 +845,70 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                       <label className="text-[10px] font-bold text-slate-600 uppercase block">
                         Vị Trí Chuyên Môn Kiêm Nhiệm (Role):
                       </label>
-                      <div className="flex flex-wrap gap-1.5 pt-0.5">
-                        {roles.map((r) => {
-                          const isChecked = editSpecializations.includes(r.code);
-                          return (
-                            <button
-                              key={r.id}
-                              type="button"
-                              onClick={() => {
-                                if (isChecked) {
-                                  if (editSpecializations.length === 1) return;
-                                  setEditSpecializations(editSpecializations.filter((s) => s !== r.code));
-                                } else {
-                                  setEditSpecializations([...editSpecializations, r.code]);
-                                }
-                              }}
-                              className={`px-3 py-1.5 rounded-xl border text-xs font-semibold transition flex items-center gap-1.5 ${
-                                isChecked
-                                  ? 'bg-indigo-50 text-indigo-700 border-indigo-300 shadow-2xs font-bold'
-                                  : 'bg-slate-50 text-slate-500 border-slate-300 hover:bg-slate-100'
-                              }`}
-                            >
-                              {isChecked ? (
-                                <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600" />
-                              ) : (
-                                <div className="w-3.5 h-3.5 rounded border border-slate-300 bg-white" />
-                              )}
-                              <span>{r.code}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                      {(() => {
+                        const previewRoles = buildNormalizedSpecRoles(
+                          userRecord,
+                          editSpecializations
+                        ).specializationRoles;
+                        return (
+                          <>
+                            <div className="flex flex-wrap gap-1.5 pt-0.5">
+                              {roles.map((r) => {
+                                const isChecked = editSpecializations.includes(r.code);
+                                const effectiveTeamRole = isChecked
+                                  ? previewRoles[r.code] || 'Member'
+                                  : null;
+                                return (
+                                  <button
+                                    key={r.id}
+                                    type="button"
+                                    onClick={() => {
+                                      if (isChecked) {
+                                        if (editSpecializations.length === 1) return;
+                                        setEditSpecializations(
+                                          editSpecializations.filter((s) => s !== r.code)
+                                        );
+                                      } else {
+                                        setEditSpecializations([...editSpecializations, r.code]);
+                                      }
+                                    }}
+                                    className={`px-3 py-1.5 rounded-xl border text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer ${
+                                      isChecked
+                                        ? 'bg-indigo-50 text-indigo-700 border-indigo-300 shadow-2xs font-bold'
+                                        : 'bg-slate-50 text-slate-500 border-slate-300 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    {isChecked ? (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600" />
+                                    ) : (
+                                      <div className="w-3.5 h-3.5 rounded border border-slate-300 bg-white" />
+                                    )}
+                                    <span>{r.code}</span>
+                                    {effectiveTeamRole && userRecord.role !== 'Admin' && (
+                                      <span
+                                        className={`text-[10px] px-1.5 py-0.2 rounded-full font-semibold ${
+                                          effectiveTeamRole === 'Leader'
+                                            ? 'bg-amber-100 text-amber-800'
+                                            : effectiveTeamRole === 'Advisor'
+                                              ? 'bg-emerald-100 text-emerald-800'
+                                              : 'bg-slate-200/80 text-slate-600'
+                                        }`}
+                                      >
+                                        {effectiveTeamRole}
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            {userRecord.role !== 'Admin' && (
+                              <p className="text-[11px] text-slate-400 pt-0.5">
+                                Team mới chọn sẽ mặc định là <span className="font-semibold text-slate-600">Member</span>. Chỉ Admin mới có quyền cấp vai trò Leader/Advisor cho từng team.
+                              </p>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
 
                     <div className="sm:col-span-2">

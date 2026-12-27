@@ -82,6 +82,9 @@ export const TodayMeetingBanner: React.FC<TodayMeetingBannerProps> = ({
 
         const targetRoom = rooms.find((r) => r.id === sc.roomId);
         const roomParticipantsCount = Object.keys(targetRoom?.participants || {}).length;
+        const isKeepWaiting = Boolean(
+          occ?.status === 'in-progress' && occ?.keepWaiting && roomParticipantsCount === 0
+        );
         const isLive =
           occ?.status === 'in-progress' ||
           (nowMs >= startMs && nowMs <= endMs && roomParticipantsCount > 0) ||
@@ -94,6 +97,7 @@ export const TodayMeetingBanner: React.FC<TodayMeetingBannerProps> = ({
           startMs,
           endMs,
           isLive,
+          isKeepWaiting,
           isStartingSoon,
           minsUntilStart,
           roomTitle: targetRoom?.title || sc.roomTitle || 'Phòng họp',
@@ -185,7 +189,7 @@ export const TodayMeetingBanner: React.FC<TodayMeetingBannerProps> = ({
           <div className="min-w-0 flex-1 flex items-center gap-2 flex-wrap sm:flex-nowrap text-[12.5px] leading-snug">
             {primary.isLive ? (
               <span className="px-2 py-0.5 rounded-full bg-[#0AB185] text-white text-[10.5px] font-bold shrink-0">
-                Đang diễn ra
+                {primary.isKeepWaiting ? 'Đang chờ họp' : 'Đang diễn ra'}
               </span>
             ) : primary.isStartingSoon ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#1890FF] text-white text-[10.5px] font-bold shrink-0 tabular-nums">
@@ -196,9 +200,11 @@ export const TodayMeetingBanner: React.FC<TodayMeetingBannerProps> = ({
 
             <span className="text-[#1D202A] dark:text-slate-100 truncate">
               <span className="text-[#5B6070] dark:text-[#9AA0A6]">
-                {primary.isLive
-                  ? 'Cuộc họp đang diễn ra '
-                  : 'Bạn có cuộc họp vào lúc '}
+                {primary.isKeepWaiting
+                  ? 'Cuộc họp đang chờ người tham gia '
+                  : primary.isLive
+                    ? 'Cuộc họp đang diễn ra '
+                    : 'Bạn có cuộc họp vào lúc '}
               </span>
               <span className="font-mono font-bold text-[#1D202A] dark:text-white tabular-nums">
                 {primary.schedule.startTime} – {primary.schedule.endTime}

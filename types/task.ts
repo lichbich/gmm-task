@@ -110,15 +110,21 @@ export const isSpecializationMatchingRole = (spec?: string, roleCode?: string): 
 
 /**
  * Lấy vai trò của người dùng trong một nghiệp vụ chuyên môn cụ thể.
- * Ưu tiên specializationRoles[spec]. Nếu user thuộc chuyên môn đó thì lấy role của user.
- * Nếu user KHÔNG thuộc chuyên môn đó thì trả về 'Member' (không có quyền Leader/Advisor trong team khác).
+ * Ưu tiên specializationRoles[spec].
+ * Nếu user ĐÃ có bản đồ specializationRoles thì bất kỳ team nào chưa được gán rõ ràng đều mặc định là 'Member'
+ * (tránh việc Leader tự tích thêm team mới rồi vô tình thành Leader ở tất cả team đó).
+ * Chỉ tài khoản legacy chưa có specializationRoles mới fallback về user.role cho chuyên môn hiện có.
  */
 export const getUserRoleInSpec = (user?: User | null, spec?: string): UserRole => {
   if (!user) return 'Member';
   if (user.role === 'Admin') return 'Admin';
   if (!spec || spec === 'ALL') return user.role;
 
-  if (user.specializationRoles) {
+  const hasExplicitSpecRoles =
+    Boolean(user.specializationRoles) &&
+    Object.keys(user.specializationRoles || {}).length > 0;
+
+  if (hasExplicitSpecRoles && user.specializationRoles) {
     // 1. Exact key match
     if (user.specializationRoles[spec]) {
       return user.specializationRoles[spec];
@@ -129,9 +135,11 @@ export const getUserRoleInSpec = (user?: User | null, spec?: string): UserRole =
         return roleVal;
       }
     }
+    // Team is NOT explicitly granted Leader/Advisor in specializationRoles -> always Member
+    return 'Member';
   }
 
-  // 3. Check if user actually belongs to this specialization
+  // 3. Legacy fallback (only when user has no specializationRoles map stored yet)
   const hasSpec = (user.specializations || []).some((s) => isSpecializationMatchingRole(s, spec));
   if (hasSpec) {
     return user.role || 'Member';
@@ -139,6 +147,72 @@ export const getUserRoleInSpec = (user?: User | null, spec?: string): UserRole =
 
   // 4. User does NOT belong to this specialization -> they are a regular Member for this foreign team
   return 'Member';
+};
+
+/**
+ * Chuẩn hóa `specializationRoles` và `role` tổng khi cập nhật danh sách team (`specializations`):
+ * - Giữ nguyên vai trò hiện có cho các team cũ mà user đã có trước đó.
+ * - Mọi team MỚI được tích thêm luôn mặc định là `'Member'` (chỉ Admin mới được đổi sang Leader/Advisor).
+ * - Loại bỏ các team đã bỏ tích khỏi `specializationRoles` và tính lại `role` cao nhất.
+ */
+export const buildNormalizedSpecRoles = (
+  prevUser: User,
+  nextSpecs: Specialization[],
+  explicitSpecRoles?: Record<Specialization, UserRole>
+): { specializationRoles: Record<Specialization, UserRole>; role: UserRole } => {
+  const cleanSpecs = Array.from(new Set((nextSpecs || []).filter(Boolean)));
+  const result: Record<Specialization, UserRole> = {};
+
+  if (explicitSpecRoles) {
+    cleanSpecs.forEach((spec) => {
+      if (explicitSpecRoles[spec]) {
+        result[spec] = explicitSpecRoles[spec];
+        return;
+      }
+      const matched = Object.entries(explicitSpecRoles).find(
+        ([k, v]) => Boolean(v) && isSpecializationMatchingRole(k, spec)
+      );
+      result[spec] = matched ? matched[1] : 'Member';
+    });
+  } else {
+    const prevSpecs = prevUser.specializations || [];
+    const prevExplicitMap = prevUser.specializationRoles || {};
+    const hasPrevExplicitMap = Object.keys(prevExplicitMap).length > 0;
+
+    cleanSpecs.forEach((spec) => {
+      // 1. Preserve existing explicit role if this spec was already in prevUser.specializationRoles
+      if (hasPrevExplicitMap) {
+        if (prevExplicitMap[spec]) {
+          result[spec] = prevExplicitMap[spec];
+          return;
+        }
+        const matched = Object.entries(prevExplicitMap).find(
+          ([k, v]) => Boolean(v) && isSpecializationMatchingRole(k, spec)
+        );
+        if (matched) {
+          result[spec] = matched[1];
+          return;
+        }
+        // Newly added team -> ALWAYS Member
+        result[spec] = 'Member';
+        return;
+      }
+
+      // 2. Legacy user without specializationRoles map yet:
+      // preserve their prior role ONLY for teams they ALREADY belonged to; any NEW team defaults to Member
+      const belongedBefore = prevSpecs.some((s) => isSpecializationMatchingRole(s, spec));
+      if (belongedBefore) {
+        result[spec] = prevUser.role === 'Admin' ? 'Member' : prevUser.role || 'Member';
+      } else {
+        result[spec] = 'Member';
+      }
+    });
+  }
+
+  const nextRole: UserRole =
+    prevUser.role === 'Admin' ? 'Admin' : calculateHighestRole(result, 'Member');
+
+  return { specializationRoles: result, role: nextRole };
 };
 
 /**

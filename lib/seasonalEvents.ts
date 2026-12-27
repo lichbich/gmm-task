@@ -30,7 +30,7 @@
  */
 
 export type SeasonalAmbientOverlay = 'none' | 'snow' | 'petals' | 'sparkles';
-export type SeasonalLogoAccessory = 'none' | 'santa-hat';
+export type SeasonalLogoAccessory = 'none' | 'santa-hat' | 'fireworks';
 export type SeasonalAvatarAccessory = 'none' | 'santa-hat';
 export type SeasonalMeetingSound = 'default' | 'christmas-bell';
 export type SeasonalWhiteboardCorner = 'none' | 'pine-branch';
@@ -68,8 +68,13 @@ export interface SeasonalEventConfig {
   name: string;
   enabled: boolean;
   dateRange: SeasonalEventDateRange;
+  /** Hỗ trợ placeholder `{year}` để tự động hiển thị năm mới theo lịch thực tế */
   greeting: string;
+  /** Dòng chữ phụ trang trí ngay dưới tên "Saho Task" trên logo (hỗ trợ `{year}`) */
+  logoSubtitle?: string;
   badgeEmoji: string;
+  /** Emoji riêng cho badge lời chúc trên LoginModal (mặc định dùng badgeEmoji) */
+  loginEmoji?: string;
   logoAccessory: SeasonalLogoAccessory;
   colors: SeasonalEventColors;
   effects: SeasonalEventEffects;
@@ -80,7 +85,7 @@ export const SEASONAL_EVENTS: SeasonalEventConfig[] = [
     id: 'noel',
     name: 'Noel',
     enabled: true,
-    // Hoạt động từ 01/12 đến hết 28/12 hàng năm; ngày 29/12 tự động trở về bình thường
+    // Hoạt động từ 01/12 đến hết 28/12 hàng năm; ngày 29/12 tự động chuyển sang Tết Dương Lịch
     dateRange: {
       startMonth: 12,
       startDay: 1,
@@ -106,7 +111,59 @@ export const SEASONAL_EVENTS: SeasonalEventConfig[] = [
       whiteboardCorner: 'pine-branch',
     },
   },
+  {
+    id: 'new-year',
+    name: 'Tết Dương Lịch',
+    enabled: true,
+    // Hoạt động nhẹ nhàng từ 29/12 đến hết 02/01 hàng năm; ngày 03/01 tự động trở về bình thường
+    dateRange: {
+      startMonth: 12,
+      startDay: 29,
+      endMonth: 1,
+      endDay: 2,
+    },
+    greeting: 'Happy New Year {year}!',
+    logoSubtitle: 'Happy New Year {year}',
+    badgeEmoji: '🧧',
+    loginEmoji: '🎆',
+    logoAccessory: 'fireworks',
+    colors: {
+      primary: '#E52D35',
+      secondary: '#FFB800',
+      accent: '#FFD666',
+      lights: ['#FF4D4F', '#FFD666', '#FFA940', '#40A9FF'],
+    },
+    effects: {
+      ambientOverlay: 'none',
+      headerGarland: false,
+      completionBurst: false,
+      loginTheme: true,
+      avatarAccessory: 'none',
+      meetingJoinSound: 'default',
+      whiteboardCorner: 'none',
+    },
+  },
 ];
+
+export function getNewYearTargetYear(date: Date = new Date()): number {
+  return date.getMonth() === 11 ? date.getFullYear() + 1 : date.getFullYear();
+}
+
+export function resolveSeasonalEvent(
+  event: SeasonalEventConfig | null,
+  date: Date = new Date()
+): SeasonalEventConfig | null {
+  if (!event) return null;
+  const hasYearInGreeting = event.greeting.includes('{year}');
+  const hasYearInSubtitle = Boolean(event.logoSubtitle?.includes('{year}'));
+  if (!hasYearInGreeting && !hasYearInSubtitle) return event;
+  const targetYear = String(getNewYearTargetYear(date));
+  return {
+    ...event,
+    greeting: event.greeting.replace(/\{year\}/g, targetYear),
+    logoSubtitle: event.logoSubtitle?.replace(/\{year\}/g, targetYear),
+  };
+}
 
 function isDateInRange(date: Date, range: SeasonalEventDateRange): boolean {
   const value = (date.getMonth() + 1) * 100 + date.getDate(); // MMDD
@@ -119,8 +176,68 @@ function isDateInRange(date: Date, range: SeasonalEventDateRange): boolean {
   return value >= start || value <= end;
 }
 
-export function getActiveSeasonalEvent(date: Date = new Date()): SeasonalEventConfig | null {
-  return SEASONAL_EVENTS.find((ev) => ev.enabled && isDateInRange(date, ev.dateRange)) ?? null;
+/**
+ * Trả về sự kiện theo đúng lịch ngày thực tế (bỏ qua preview trên localhost).
+ */
+export function getScheduledSeasonalEvent(date: Date = new Date()): SeasonalEventConfig | null {
+  const found = SEASONAL_EVENTS.find((ev) => ev.enabled && isDateInRange(date, ev.dateRange)) ?? null;
+  return resolveSeasonalEvent(found, date);
+}
+
+/**
+ * Nguồn sự thật duy nhất (Single Source of Truth) cho sự kiện đang hoạt động
+ * trên cả giao diện (React) lẫn logic ngoài React (âm thanh phòng họp, thông báo...).
+ * - Trên production: luôn trả về đúng sự kiện theo lịch ngày (`getScheduledSeasonalEvent`).
+ * - Trên localhost: nếu đang bật preview thử sự kiện, trả về đúng sự kiện đang preview
+ *   để mọi thành phần (logo, header, âm thanh...) đều đóng gói & chuyển đồng bộ.
+ */
+export function getActiveSeasonalEvent(date?: Date): SeasonalEventConfig | null {
+  const effectiveDate = date ?? new Date();
+  if (!date && isLocalhostRuntime()) {
+    const previewId = readLocalSeasonalPreviewId();
+    if (previewId === 'none') return null;
+    if (previewId) {
+      return getSeasonalEventById(previewId, effectiveDate);
+    }
+  }
+  return getScheduledSeasonalEvent(effectiveDate);
+}
+
+export function getSeasonalEventById(
+  eventId: string,
+  date: Date = new Date()
+): SeasonalEventConfig | null {
+  const found = SEASONAL_EVENTS.find((ev) => ev.id === eventId) ?? null;
+  return resolveSeasonalEvent(found, date);
+}
+
+export function isLocalhostRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  return host === 'localhost' || host === '127.0.0.1';
+}
+
+export const SEASONAL_PREVIEW_SESSION_KEY = 'saho_seasonal_preview_event_v1';
+
+export function readLocalSeasonalPreviewId(): string | null {
+  if (!isLocalhostRuntime()) return null;
+  try {
+    const val = window.sessionStorage.getItem(SEASONAL_PREVIEW_SESSION_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeLocalSeasonalPreviewId(eventId: string | null): void {
+  if (!isLocalhostRuntime()) return;
+  try {
+    if (!eventId) {
+      window.sessionStorage.removeItem(SEASONAL_PREVIEW_SESSION_KEY);
+    } else {
+      window.sessionStorage.setItem(SEASONAL_PREVIEW_SESSION_KEY, eventId);
+    }
+  } catch { }
 }
 
 export function isSeasonalEventActive(eventId: string, date: Date = new Date()): boolean {

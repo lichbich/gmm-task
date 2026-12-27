@@ -238,9 +238,14 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     const initialSpecRoles: Record<Specialization, UserRole> = liveUser.specializationRoles
       ? { ...liveUser.specializationRoles }
       : {};
+    const hasExplicitInitialMap = Object.keys(initialSpecRoles).length > 0;
     initialSpecs.forEach((s) => {
       if (!initialSpecRoles[s]) {
-        initialSpecRoles[s] = initialRole === 'Admin' ? 'Member' : initialRole;
+        initialSpecRoles[s] = hasExplicitInitialMap
+          ? 'Member'
+          : initialRole === 'Admin'
+            ? 'Member'
+            : initialRole;
       }
     });
     setSpecRoles(initialSpecRoles);
@@ -341,13 +346,14 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     } else {
       const nextSpecs = [...selectedSpecs, specCode];
       setSelectedSpecs(nextSpecs);
-      const nextSpecRoles = {
+      // Newly added team ALWAYS defaults to Member (Admin can explicitly change it afterwards)
+      const nextSpecRoles: Record<Specialization, UserRole> = {
         ...specRoles,
-        [specCode]: userRole === 'Admin' ? 'Member' : userRole || 'Member',
+        [specCode]: 'Member',
       };
       setSpecRoles(nextSpecRoles);
       if (userRole !== 'Admin') {
-        setUserRole(calculateHighestRole(nextSpecRoles, userRole));
+        setUserRole(calculateHighestRole(nextSpecRoles, 'Member'));
       }
     }
   };

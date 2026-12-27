@@ -984,9 +984,14 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     const initialSpecRoles: Record<Specialization, UserRole> = user.specializationRoles
       ? { ...user.specializationRoles }
       : {};
+    const hasExplicitInitialMap = Object.keys(initialSpecRoles).length > 0;
     initialSpecs.forEach((s) => {
       if (!initialSpecRoles[s]) {
-        initialSpecRoles[s] = user.role === 'Admin' ? 'Member' : user.role || 'Member';
+        initialSpecRoles[s] = hasExplicitInitialMap
+          ? 'Member'
+          : user.role === 'Admin'
+            ? 'Member'
+            : user.role || 'Member';
       }
     });
     setSpecRoles(initialSpecRoles);
@@ -1019,13 +1024,14 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     } else {
       const nextSpecs = [...selectedSpecs, spec];
       setSelectedSpecs(nextSpecs);
-      const nextSpecRoles = {
+      // Newly added team ALWAYS defaults to Member (Admin can explicitly change it afterwards)
+      const nextSpecRoles: Record<Specialization, UserRole> = {
         ...specRoles,
-        [spec]: userRole === 'Admin' ? 'Member' : userRole || 'Member',
+        [spec]: 'Member',
       };
       setSpecRoles(nextSpecRoles);
       if (userRole !== 'Admin') {
-        setUserRole(calculateHighestRole(nextSpecRoles, userRole));
+        setUserRole(calculateHighestRole(nextSpecRoles, 'Member'));
       }
     }
   };

@@ -39,13 +39,20 @@ export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
     connectionState,
     autoClosedNotice,
     dismissAutoClosedNotice,
+    soloWaitPrompt,
+    continueSoloWaiting,
+    declineSoloWaiting,
+    leaveScheduleConfirm,
+    confirmLeaveAndEndMeeting,
+    confirmLeaveAndKeepWaiting,
+    cancelLeaveScheduleConfirm,
     callStartedAt,
     isMuted,
     isScreenSharing,
     isRecording,
     toggleMute,
     toggleScreenShare,
-    leaveRoom,
+    requestLeaveRoom,
   } = useMeeting();
 
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -69,7 +76,7 @@ export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
     onReturnToMeeting();
   };
 
-  if (!showBar && !autoClosedNotice) {
+  if (!showBar && !autoClosedNotice && !soloWaitPrompt && !leaveScheduleConfirm) {
     return null;
   }
 
@@ -95,6 +102,101 @@ export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
         <p className="text-[13px] text-[#1D202A] dark:text-slate-200 leading-relaxed">
           {autoClosedNotice}
         </p>
+      </Modal>
+
+      {/* 15-minute booked meeting solo waiting prompt */}
+      <Modal
+        isOpen={Boolean(soloWaitPrompt)}
+        onClose={continueSoloWaiting}
+        title="Phòng chờ meeting vẫn trống"
+        size="sm"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <button
+              type="button"
+              onClick={declineSoloWaiting}
+              className="saho-modal-btn-secondary"
+            >
+              Không, rời phòng
+            </button>
+            <button
+              type="button"
+              onClick={continueSoloWaiting}
+              className="saho-modal-btn-primary"
+            >
+              Có, ở lại chờ thêm
+            </button>
+          </div>
+        }
+      >
+        {soloWaitPrompt && (
+          <div className="space-y-2 text-[13px] text-[#1D202A] dark:text-slate-200 leading-relaxed">
+            <p>
+              Phòng chờ cuộc họp{' '}
+              <span className="font-semibold text-[#1890FF]">
+                &ldquo;{soloWaitPrompt.schedule.topic}&rdquo;
+              </span>{' '}
+              ({soloWaitPrompt.schedule.startTime} – {soloWaitPrompt.schedule.endTime}) hiện vẫn
+              trống sau <span className="font-semibold">{soloWaitPrompt.waitedMinutes} phút</span>.
+            </p>
+            <p className="text-[#5B6070] dark:text-slate-400">
+              Bạn có muốn ở lại phòng chờ thêm không?
+            </p>
+          </div>
+        )}
+      </Modal>
+
+      {/* Ask whether to end the booked meeting or keep it green & waiting when last person leaves */}
+      <Modal
+        isOpen={Boolean(leaveScheduleConfirm)}
+        onClose={cancelLeaveScheduleConfirm}
+        title="Bạn có muốn kết thúc cuộc họp không?"
+        size="md"
+        footer={
+          <div className="flex items-center justify-between gap-2 w-full flex-wrap">
+            <button
+              type="button"
+              onClick={cancelLeaveScheduleConfirm}
+              className="saho-modal-btn-secondary"
+            >
+              Ở lại phòng
+            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void confirmLeaveAndKeepWaiting()}
+                className="h-9 px-4 rounded-[8px] bg-[#0AB185] hover:bg-[#088E6A] text-white text-[13px] font-semibold transition cursor-pointer active:scale-95"
+              >
+                Giữ phòng
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmLeaveAndEndMeeting()}
+                className="h-9 px-4 rounded-[8px] bg-[#FF4D4F] hover:bg-[#ff7875] text-white text-[13px] font-semibold transition cursor-pointer active:scale-95"
+              >
+                Kết thúc
+              </button>
+            </div>
+          </div>
+        }
+      >
+        {leaveScheduleConfirm && (
+          <div className="space-y-2 text-[13px] text-[#1D202A] dark:text-slate-200 leading-relaxed">
+            <p>
+              Bạn đang rời khỏi cuộc họp{' '}
+              <span className="font-semibold text-[#1890FF]">
+                &ldquo;{leaveScheduleConfirm.schedule.topic}&rdquo;
+              </span>{' '}
+              ({leaveScheduleConfirm.schedule.startTime} – {leaveScheduleConfirm.schedule.endTime})
+              và hiện không còn thành viên nào khác trong phòng.
+            </p>
+            <p className="text-[12.5px] text-[#5B6070] dark:text-slate-400">
+              • Chọn <span className="font-semibold text-[#088E6A] dark:text-emerald-300">Giữ phòng</span> nếu bạn vẫn đợi người khác vào họp sau - lịch họp vẫn được giữ và phòng ở trạng thái chờ.
+              <br />
+              • Chọn <span className="font-semibold text-[#CF1322] dark:text-rose-300">Kết thúc</span> để đánh dấu cuộc họp đã hoàn tất.
+            </p>
+          </div>
+        )}
       </Modal>
 
       {showBar && activeRoom && (
@@ -185,7 +287,7 @@ export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
 
           <button
             type="button"
-            onClick={leaveRoom}
+            onClick={requestLeaveRoom}
             title="Rời phòng họp"
             className="w-8 h-8 rounded-full bg-[#FF4D4F] hover:bg-[#ff7875] text-white flex items-center justify-center shadow-xs transition cursor-pointer active:scale-95"
           >

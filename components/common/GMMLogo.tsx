@@ -2,7 +2,11 @@
 
 import React, { useEffect, useState } from 'react';
 import { isChristmasSeason } from '../../lib/seasonalEvents';
-import { SantaHatSvg, useOptionalSeasonalEvent } from '../events/SeasonalEventProvider';
+import {
+  LogoFireworksSvg,
+  SantaHatSvg,
+  useOptionalSeasonalEvent,
+} from '../events/SeasonalEventProvider';
 
 export { isChristmasSeason };
 
@@ -37,6 +41,14 @@ export const GMMLogo: React.FC<GMMLogoProps> = ({
     ? seasonal.activeEvent?.logoAccessory === 'santa-hat'
     : fallbackHoliday;
   const renderSantaHat = showSantaHat ?? activeHolidayHat;
+  const renderFireworks =
+    !renderSantaHat &&
+    size >= 28 &&
+    Boolean(seasonal?.showEffects && seasonal.activeEvent?.logoAccessory === 'fireworks');
+  const seasonalSubtitle =
+    seasonal?.showEffects && seasonal.activeEvent?.logoSubtitle
+      ? seasonal.activeEvent.logoSubtitle
+      : null;
 
   return (
     <div className={`flex items-center gap-3 ${className}`}>
@@ -116,13 +128,16 @@ export const GMMLogo: React.FC<GMMLogoProps> = ({
           />
         </svg>
 
-        {/* Layer 5: Seasonal Santa Hat (from central Seasonal Events config) */}
+        {/* Layer 5: Seasonal Logo Accessory (Santa Hat for Noel / Fireworks for New Year) */}
         {renderSantaHat && (
           <SantaHatSvg
             className="absolute inset-0 w-full h-full"
             filterId="logoSantaHatShadow"
             gradId="logoSantaHatGrad"
           />
+        )}
+        {renderFireworks && (
+          <LogoFireworksSvg className="absolute inset-0 w-full h-full" />
         )}
       </div>
 
@@ -133,9 +148,40 @@ export const GMMLogo: React.FC<GMMLogoProps> = ({
               Saho Task
             </h1>
           </div>
-          <p className={`text-[11px] text-[#838899] dark:text-slate-400 font-medium truncate ${subtextClassName}`}>
-            Task & Report System
-          </p>
+          {seasonalSubtitle ? (
+            <div className="flex items-center gap-1 mt-0.5 whitespace-nowrap">
+              <svg
+                width="9"
+                height="9"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                className="saho-ny-star-twinkle text-[#F59E0B] dark:text-[#FFD666] shrink-0"
+                aria-hidden="true"
+              >
+                <path d="M12 1 L14.8 9.2 L23 12 L14.8 14.8 L12 23 L9.2 14.8 L1 12 L9.2 9.2 Z" />
+              </svg>
+              <span
+                className={`saho-ny-subtitle-shimmer text-[10.5px] sm:text-[11px] font-extrabold tracking-tight ${subtextClassName}`}
+              >
+                {seasonalSubtitle}
+              </span>
+              <svg
+                width="8"
+                height="8"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                className="saho-ny-star-twinkle text-[#EF4444] dark:text-[#FF9C6E] shrink-0"
+                style={{ animationDelay: '0.9s' }}
+                aria-hidden="true"
+              >
+                <path d="M12 1 L14.8 9.2 L23 12 L14.8 14.8 L12 23 L9.2 14.8 L1 12 L9.2 9.2 Z" />
+              </svg>
+            </div>
+          ) : (
+            <p className={`text-[11px] text-[#838899] dark:text-slate-400 font-medium truncate ${subtextClassName}`}>
+              Task &amp; Report System
+            </p>
+          )}
         </div>
       )}
     </div>

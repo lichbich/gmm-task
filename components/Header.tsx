@@ -7,7 +7,11 @@ import { UserProfileModal } from './UserProfileModal';
 import { NotificationBell } from './NotificationBell';
 import { UserAvatar } from './common/UserAvatar';
 import { sahoToast } from './common/SahoToast';
-import { HeaderLightsGarland, useSeasonalEvent } from './events/SeasonalEventProvider';
+import {
+  HeaderLightsGarland,
+  PeachBlossomBranchIcon,
+  useSeasonalEvent,
+} from './events/SeasonalEventProvider';
 import type { MainSectionType, TaskTabType, UserSubTabType } from './Sidebar';
 import {
   Menu,
@@ -236,7 +240,14 @@ export const Header: React.FC<HeaderProps> = ({
 
   // Always reflect the active operational week (immediately advances after Chốt Tuần!)
   const currentWeek = selectedWeek;
-  const { activeEvent, fxEnabled, toggleFx } = useSeasonalEvent();
+  const {
+    activeEvent,
+    fxEnabled,
+    toggleFx,
+    isLocalhost,
+    previewEventId,
+    setPreviewEventId,
+  } = useSeasonalEvent();
 
   // Count open tickets for current user's team / user (for mobile bottom bar badge)
   const openTicketsCount =
@@ -656,11 +667,40 @@ export const Header: React.FC<HeaderProps> = ({
                 }
                 className={`w-8 h-8 rounded-[8px] border flex items-center justify-center transition cursor-pointer ${
                   fxEnabled
-                    ? 'bg-sky-50 dark:bg-sky-950/50 border-sky-200 dark:border-sky-800 text-[#1890FF] dark:text-sky-300'
+                    ? activeEvent.id === 'new-year'
+                      ? 'bg-rose-50 dark:bg-rose-950/45 border-rose-200 dark:border-rose-800/70 hover:border-rose-300'
+                      : 'bg-sky-50 dark:bg-sky-950/50 border-sky-200 dark:border-sky-800 text-[#1890FF] dark:text-sky-300'
                     : 'bg-white dark:bg-slate-900 border-[#E8E9EF] dark:border-slate-800 text-[#838899] hover:text-[#1890FF] hover:border-[#1890FF]'
                 }`}
               >
-                <Snowflake className="w-4 h-4" />
+                {activeEvent.id === 'new-year' ? (
+                  <PeachBlossomBranchIcon className="w-[18px] h-[18px]" active={fxEnabled} />
+                ) : (
+                  <Snowflake className="w-4 h-4" />
+                )}
+              </button>
+            )}
+
+            {/* Localhost-only preview switcher for testing upcoming Tết Dương Lịch without affecting production */}
+            {isLocalhost && (
+              <button
+                type="button"
+                onClick={() =>
+                  setPreviewEventId(previewEventId === 'new-year' ? null : 'new-year')
+                }
+                title={
+                  previewEventId === 'new-year'
+                    ? 'Đang xem thử Tết Dương Lịch (chỉ hiện trên localhost) — bấm để quay về sự kiện theo ngày'
+                    : 'Xem thử giao diện Tết Dương Lịch (chỉ hiện trên localhost)'
+                }
+                className={`hidden sm:inline-flex items-center gap-1 h-[30px] px-2 rounded-[8px] border text-[11px] font-semibold transition cursor-pointer ${
+                  previewEventId === 'new-year'
+                    ? 'bg-red-50 dark:bg-red-950/50 border-red-300 dark:border-red-800 text-red-600 dark:text-red-300'
+                    : 'bg-white dark:bg-slate-900 border-dashed border-[#CBD5E1] dark:border-slate-700 text-[#64748B] dark:text-slate-300 hover:border-amber-400 hover:text-amber-600'
+                }`}
+              >
+                <span aria-hidden="true">{previewEventId === 'new-year' ? '🎆' : '🧧'}</span>
+                <span>{previewEventId === 'new-year' ? 'Test: Tết DL ×' : 'Test Tết DL'}</span>
               </button>
             )}
 

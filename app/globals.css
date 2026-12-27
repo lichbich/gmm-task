@@ -1653,8 +1653,16 @@ input[type="password"]::-ms-clear {
   .saho-fire-ember,
   .saho-flame-icon-dance,
   .saho-snowflake,
+  .saho-sparkle-particle,
   .saho-garland-bulb,
-  .saho-burst-particle {
+  .saho-burst-particle,
+  .saho-fw-launch,
+  .saho-fw-flash,
+  .saho-fw-ring,
+  .saho-fw-spark,
+  .saho-fw-spark-inner,
+  .saho-ny-subtitle-shimmer,
+  .saho-ny-star-twinkle {
     animation: none !important;
     transition: none !important;
   }
@@ -1714,4 +1722,197 @@ input[type="password"]::-ms-clear {
 .saho-burst-particle {
   will-change: transform, opacity;
   animation: saho-burst-fly 1.15s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* New Year ambient sparkles (lightweight gentle drift) */
+@keyframes saho-sparkle-fall {
+  0% {
+    transform: translate3d(0, -24px, 0) scale(0.8) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(var(--saho-drift, 14px), 50vh, 0) scale(1.1) rotate(90deg);
+  }
+  100% {
+    transform: translate3d(calc(var(--saho-drift, 14px) * -0.35), calc(100vh + 28px), 0) scale(0.8) rotate(180deg);
+  }
+}
+
+.saho-sparkle-particle {
+  will-change: transform;
+  animation-name: saho-sparkle-fall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+/* New Year Logo Fireworks: 9s cycle per shell (6 staggered double-ring shells = ~1 shot every 1.5s, GPU-composited) */
+@keyframes saho-fw-launch {
+  0% {
+    opacity: 0;
+    transform: translate(var(--fw-sx, 50px), var(--fw-sy, 48px)) scale(0.55);
+  }
+  2% {
+    opacity: 1;
+  }
+  11% {
+    opacity: 1;
+    transform: translate(var(--fw-ex, 50px), var(--fw-ey, -12px)) scale(1.05);
+  }
+  13.5%, 100% {
+    opacity: 0;
+    transform: translate(var(--fw-ex, 50px), var(--fw-ey, -12px)) scale(0.4);
+  }
+}
+
+.saho-fw-launch {
+  opacity: 0;
+  animation: saho-fw-launch 9s cubic-bezier(0.2, 0.85, 0.4, 1) infinite;
+}
+
+@keyframes saho-fw-flash {
+  0%, 10% {
+    opacity: 0;
+    transform: scale(0.15);
+  }
+  12.5% {
+    opacity: 0.95;
+    transform: scale(1.3);
+  }
+  20%, 100% {
+    opacity: 0;
+    transform: scale(2.1);
+  }
+}
+
+.saho-fw-flash {
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: saho-fw-flash 9s ease-out infinite;
+}
+
+@keyframes saho-fw-ring {
+  0%, 10.5% {
+    opacity: 0;
+    transform: scale(0.2);
+  }
+  14% {
+    opacity: 0.75;
+    transform: scale(0.85);
+  }
+  25%, 100% {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+}
+
+.saho-fw-ring {
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: saho-fw-ring 9s ease-out infinite;
+}
+
+@keyframes saho-fw-spark {
+  0%, 10.5% {
+    opacity: 0;
+    transform: translate(0px, 0px) scale(0.3);
+  }
+  13% {
+    opacity: 1;
+    transform: translate(calc(var(--fw-tx, 0px) * 0.38), calc(var(--fw-ty, 0px) * 0.38)) scale(1.1);
+  }
+  26% {
+    opacity: 0.95;
+    transform: translate(var(--fw-tx, 0px), calc(var(--fw-ty, 0px) + 3px)) scale(0.95);
+  }
+  38%, 100% {
+    opacity: 0;
+    transform: translate(calc(var(--fw-tx, 0px) * 1.22), calc(var(--fw-ty, 0px) + 12px)) scale(0.2);
+  }
+}
+
+.saho-fw-spark {
+  opacity: 0;
+  animation: saho-fw-spark 9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes saho-fw-spark-inner {
+  0%, 11.5% {
+    opacity: 0;
+    transform: translate(0px, 0px) scale(0.35);
+  }
+  15% {
+    opacity: 1;
+    transform: translate(calc(var(--fw-tx, 0px) * 0.55), calc(var(--fw-ty, 0px) * 0.55)) scale(1.15);
+  }
+  25% {
+    opacity: 0.9;
+    transform: translate(var(--fw-tx, 0px), calc(var(--fw-ty, 0px) + 2px)) scale(0.85);
+  }
+  34%, 100% {
+    opacity: 0;
+    transform: translate(calc(var(--fw-tx, 0px) * 1.15), calc(var(--fw-ty, 0px) + 8px)) scale(0.2);
+  }
+}
+
+.saho-fw-spark-inner {
+  opacity: 0;
+  animation: saho-fw-spark-inner 9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+/* Festive sparkling shimmer subtitle under "Saho Task" (Happy New Year 2027) */
+@keyframes saho-ny-shimmer {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 220% 50%;
+  }
+}
+
+.saho-ny-subtitle-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    #C81E1E 0%,
+    #D97706 25%,
+    #F59E0B 45%,
+    #FFF3B0 50%,
+    #F59E0B 55%,
+    #D97706 75%,
+    #C81E1E 100%
+  );
+  background-size: 220% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: saho-ny-shimmer 3.2s linear infinite;
+}
+
+html.dark .saho-ny-subtitle-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    #FF7875 0%,
+    #FFB800 25%,
+    #FFE58F 45%,
+    #FFFFFF 50%,
+    #FFE58F 55%,
+    #FFB800 75%,
+    #FF7875 100%
+  );
+  filter: drop-shadow(0 0 6px rgba(255, 214, 102, 0.32));
+}
+
+@keyframes saho-ny-star-twinkle {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+  50% {
+    opacity: 0.38;
+    transform: scale(0.72) rotate(45deg);
+  }
+}
+
+.saho-ny-star-twinkle {
+  animation: saho-ny-star-twinkle 1.8s ease-in-out infinite;
 }

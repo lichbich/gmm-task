@@ -130,7 +130,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
   onClose,
   initialDateStr,
   editingSchedule,
-  readOnly = false,
+  readOnly: readOnlyProp = false,
   occurrenceState = null,
   linkedSummary = null,
   onOpenSummary,
@@ -142,6 +142,10 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
   onCreateRoom,
   onSave,
 }) => {
+  // System weekly Sunday role meetings are strictly read-only for non-Admin users
+  const readOnly =
+    readOnlyProp ||
+    Boolean(editingSchedule?.isSystemWeeklyRoleMeeting && currentUser?.role !== 'Admin');
   const [topic, setTopic] = useState('');
   const [date, setDate] = useState(initialDateStr);
   const [startTime, setStartTime] = useState('09:00');
@@ -354,9 +358,17 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
       .sort((a, b) => a.startTime.localeCompare(b.startTime));
   }, [schedules, selectedDateObj, editingSchedule]);
 
+  // For the narrow Day Timeline & slot suggestions, avoid stacking 10+ Sunday role meetings
+  // from OTHER rooms on top of each other at 22:00-23:00 (still show this room's weekly meeting)
+  const timelineDisplaySchedules = useMemo(() => {
+    return dayExistingSchedules.filter(
+      (sc) => !sc.isSystemWeeklyRoleMeeting || sc.roomId === roomId
+    );
+  }, [dayExistingSchedules, roomId]);
+
   // Smart Suggested Free Time Slots (30m & 60m slots that don't overlap existing meetings)
   const suggestedSlots = useMemo(() => {
-    const busy = dayExistingSchedules.map((sc) => ({
+    const busy = timelineDisplaySchedules.map((sc) => ({
       s: timeToMinutes(sc.startTime),
       e: timeToMinutes(sc.endTime),
     }));
@@ -398,7 +410,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
       candidates.push({ start: '09:00', end: '10:00' }, { start: '14:00', end: '15:00' });
     }
     return candidates;
-  }, [dayExistingSchedules, date]);
+  }, [timelineDisplaySchedules, date]);
 
   // Check overlap conflict in the same room
   const hasRoomConflict = useMemo(() => {
@@ -1412,7 +1424,15 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
 
           {/* Bottom Row: Subtle Creator info in Read-Only mode, OR Cancel / Submit in Edit/Create mode */}
           {readOnly ? (
-            editingSchedule?.createdByName && (
+            editingSchedule?.isSystemWeeklyRoleMeeting ? (
+              <div className="pl-9 pt-1 text-[11.5px] text-[#838899]">
+                Lịch họp định kỳ theo Role{' '}
+                {editingSchedule.roleCode && (
+                  <span className="font-semibold text-[#1890FF]">{editingSchedule.roleCode}</span>
+                )}{' '}
+                · <span className="font-medium">Chỉ Admin có quyền chỉnh sửa</span>
+              </div>
+            ) : editingSchedule?.createdByName ? (
               <div className="pl-9 pt-1 text-[11.5px] text-[#838899]">
                 Người đặt lịch:{' '}
                 <span className="font-semibold text-[#1D202A] dark:text-slate-200">
@@ -1422,7 +1442,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                   <span className="font-mono ml-1">(@{editingSchedule.createdByAccount})</span>
                 )}
               </div>
-            )
+            ) : null
           ) : (
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
@@ -1577,7 +1597,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                 )}
 
                 {/* Other Booked Meetings on This Date */}
-                {dayExistingSchedules.map((sc) => {
+                {timelineDisplaySchedules.map((sc) => {
                   const { topPx, heightPx } = getBlockTopAndHeight(sc.startTime, sc.endTime);
                   const canSeeDetails = canUserSeeMeetingSchedule(sc, currentUser?.account);
                   const displayTitle = canSeeDetails ? sc.topic : 'Lịch họp riêng tư';
