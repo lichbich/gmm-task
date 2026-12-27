@@ -8,7 +8,7 @@ import { NotificationBell } from './NotificationBell';
 import { UserAvatar } from './common/UserAvatar';
 import { sahoToast } from './common/SahoToast';
 import { HeaderLightsGarland, useSeasonalEvent } from './events/SeasonalEventProvider';
-import type { MainSectionType, TaskTabType, UserSubTabType } from './Sidebar';
+import type { MainSectionType, TaskTabType, UserSubTabType, LakehouseSubTabType } from './Sidebar';
 import {
   Menu,
   Home,
@@ -43,7 +43,7 @@ import {
   syncProdToTestDatabase,
 } from '../lib/firebase';
 
-export type { MainSectionType, TaskTabType, UserSubTabType };
+export type { MainSectionType, TaskTabType, UserSubTabType, LakehouseSubTabType };
 
 interface HeaderProps {
   activeMainSection: MainSectionType;
@@ -52,6 +52,8 @@ interface HeaderProps {
   setActiveTaskTab: (tab: string) => void;
   activeUserSubTab?: UserSubTabType;
   setActiveUserSubTab?: (tab: UserSubTabType) => void;
+  activeLakehouseSubTab?: LakehouseSubTabType;
+  setActiveLakehouseSubTab?: (tab: LakehouseSubTabType) => void;
   activeAwardsSubTab?: 'LEADERBOARD' | 'BONUS_MINUS';
   onChangeAwardsSubTab?: (sub: 'LEADERBOARD' | 'BONUS_MINUS') => void;
   onSelectTask?: (taskId: string, notification?: AppNotification) => void;
@@ -69,7 +71,13 @@ const SECTION_LABELS: Record<MainSectionType, string> = {
   tasks: 'Quản Lý Task',
   meetings: 'Phòng Họp',
   resources: 'Quản Lý Resource',
+  lakehouse: 'Dữ Liệu & Lakehouse',
   users: 'Hệ Thống',
+};
+
+const LAKEHOUSE_TAB_LABELS: Record<LakehouseSubTabType, string> = {
+  ANALYTICS: 'Phân Tích Lakehouse',
+  ARCHITECTURE: 'Kiến Trúc & Luồng Data',
 };
 
 const USER_TAB_LABELS: Record<UserSubTabType, string> = {
@@ -96,6 +104,8 @@ export const Header: React.FC<HeaderProps> = ({
   setActiveTaskTab,
   activeUserSubTab = 'USERS',
   setActiveUserSubTab,
+  activeLakehouseSubTab = 'ANALYTICS',
+  setActiveLakehouseSubTab,
   activeAwardsSubTab = 'LEADERBOARD',
   onChangeAwardsSubTab,
   onSelectTask,
@@ -271,6 +281,8 @@ export const Header: React.FC<HeaderProps> = ({
   const subTabLabel =
     activeMainSection === 'tasks'
       ? TASK_TAB_LABELS[activeTaskTab]
+      : activeMainSection === 'lakehouse'
+      ? LAKEHOUSE_TAB_LABELS[activeLakehouseSubTab]
       : activeMainSection === 'users'
       ? USER_TAB_LABELS[resolvedUserTab]
       : null;
@@ -746,6 +758,31 @@ export const Header: React.FC<HeaderProps> = ({
             <span>Hệ Thống</span>
           </button>
         </div>
+
+        {/* Mobile Lakehouse Sub-Tab Strip */}
+        {activeMainSection === 'lakehouse' && (
+          <div className="md:hidden border-t border-[#E8E9EF] dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+            {(
+              [
+                { id: 'ANALYTICS', label: 'Phân Tích' },
+                { id: 'ARCHITECTURE', label: 'Kiến Trúc & Luồng Data' },
+              ] as { id: LakehouseSubTabType; label: string }[]
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveLakehouseSubTab?.(tab.id)}
+                className={`px-2.5 py-1 rounded-[6px] text-[11px] font-medium whitespace-nowrap transition cursor-pointer ${
+                  activeLakehouseSubTab === tab.id
+                    ? 'bg-[#E6F7FF] text-[#1890FF] border border-[#91D5FF]'
+                    : 'text-[#838899] hover:text-[#1D202A]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Mobile System Sub-Tab Strip for Admin */}
         {activeMainSection === 'users' && isAdmin && (

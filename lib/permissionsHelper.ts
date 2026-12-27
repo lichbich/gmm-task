@@ -204,6 +204,26 @@ export const SYSTEM_FEATURES: SystemFeatureDefinition[] = [
     description: 'Toàn quyền điều chỉnh ma trận phân quyền hệ thống cho tất cả vai trò và thành viên.',
     defaultRoles: ['Admin'],
   },
+  {
+    id: 'feat-lakehouse-dashboard',
+    key: 'lakehouse_dashboard',
+    category: 'admin',
+    categoryName: 'Quản Trị Hệ Thống',
+    name: 'Dashboard Phân Tích Lakehouse',
+    description: 'Xem biểu đồ phân tích effort tuần, estimate vs actual theo team, luồng ticket, tải lượng họp từ BigQuery và đồng bộ dữ liệu.',
+    badge: 'BigQuery',
+    defaultRoles: ['Admin'],
+  },
+  {
+    id: 'feat-lakehouse-architecture',
+    key: 'lakehouse_architecture',
+    category: 'admin',
+    categoryName: 'Quản Trị Hệ Thống',
+    name: 'Kiến Trúc & Mô Phỏng Dữ Liệu',
+    description: 'Xem sơ đồ kiến trúc Database & Lakehouse và mô phỏng trực quan cách dữ liệu di chuyển trong hệ thống.',
+    badge: 'Live Flow',
+    defaultRoles: ['Admin'],
+  },
 ];
 
 export interface SystemPermissionsMatrix {

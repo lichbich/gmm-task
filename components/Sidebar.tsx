@@ -32,6 +32,8 @@ import {
   GripVertical,
   Lock,
   X,
+  BarChart3,
+  Network,
 } from 'lucide-react';
 
 const LOCAL_STORAGE_SIDEBAR_MEETINGS_EXPANDED = 'saho_sidebar_meetings_expanded_v1';
@@ -45,8 +47,9 @@ function formatMiniCallDuration(sec: number): string {
   return `${mins}:${pad(s)}`;
 }
 
-export type MainSectionType = 'tasks' | 'meetings' | 'resources' | 'users';
+export type MainSectionType = 'tasks' | 'meetings' | 'resources' | 'lakehouse' | 'users';
 export type UserSubTabType = 'USERS' | 'ROLES' | 'PERMISSIONS';
+export type LakehouseSubTabType = 'ANALYTICS' | 'ARCHITECTURE';
 export type TaskTabType =
   | 'schedule'
   | 'milestones'
@@ -64,6 +67,8 @@ interface SidebarProps {
   setActiveTaskTab: (tab: string) => void;
   activeUserSubTab?: UserSubTabType;
   setActiveUserSubTab?: (tab: UserSubTabType) => void;
+  activeLakehouseSubTab?: LakehouseSubTabType;
+  setActiveLakehouseSubTab?: (tab: LakehouseSubTabType) => void;
   collapsed: boolean;
   onToggleCollapsed: () => void;
   mobileOpen: boolean;
@@ -78,6 +83,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   setActiveTaskTab,
   activeUserSubTab = 'USERS',
   setActiveUserSubTab,
+  activeLakehouseSubTab = 'ANALYTICS',
+  setActiveLakehouseSubTab,
   collapsed,
   onToggleCollapsed,
   mobileOpen,
@@ -99,6 +106,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   } = useMeeting();
   const canUseAI = isUserAllowedAI(currentUser, 'assistant');
   const canUseMeetings = hasPermission('meeting_access', currentUser);
+  const canViewLakehouseDashboard = hasPermission('lakehouse_dashboard', currentUser);
+  const canViewLakehouseArchitecture = hasPermission('lakehouse_architecture', currentUser);
   const canEditMeetingRooms =
     isUserAdminOrPO(currentUser) || hasPermission('meeting_edit', currentUser);
 
@@ -308,6 +317,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setActiveUserSubTab?.(tabId);
     onCloseMobile();
   };
+
+  const handleSelectLakehouseTab = (tabId: LakehouseSubTabType) => {
+    setActiveMainSection('lakehouse');
+    setActiveLakehouseSubTab?.(tabId);
+    onCloseMobile();
+  };
+
+  const lakehouseSubTabs: {
+    id: LakehouseSubTabType;
+    label: string;
+    Icon: typeof BarChart3;
+  }[] = [
+    ...(canViewLakehouseDashboard
+      ? [
+          {
+            id: 'ANALYTICS' as LakehouseSubTabType,
+            label: 'Phân Tích Lakehouse',
+            Icon: BarChart3,
+          },
+        ]
+      : []),
+    ...(canViewLakehouseArchitecture
+      ? [
+          {
+            id: 'ARCHITECTURE' as LakehouseSubTabType,
+            label: 'Kiến Trúc & Luồng Data',
+            Icon: Network,
+          },
+        ]
+      : []),
+  ];
 
   const handleSelectMainSection = (section: MainSectionType) => {
     setActiveMainSection(section);
@@ -780,6 +820,58 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </div>
               </button>
             </div>
+
+            {/* GROUP 2.5: DỮ LIỆU & LAKEHOUSE (Admin / RBAC configurable) */}
+            {lakehouseSubTabs.length > 0 && (
+              <>
+                <div className="h-px bg-[#E8E9EF] dark:bg-slate-800/80 mx-1" />
+                <div className="space-y-1.5">
+                  {!isCompact && (
+                    <div className="px-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#A2A6B4] dark:text-slate-500">
+                        Dữ Liệu &amp; Lakehouse
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="space-y-1">
+                    {lakehouseSubTabs.map((item) => {
+                      const IconComp = item.Icon;
+                      const isActive =
+                        activeMainSection === 'lakehouse' && activeLakehouseSubTab === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          title={isCompact ? item.label : undefined}
+                          onClick={() => handleSelectLakehouseTab(item.id)}
+                          className={`w-full h-[36px] flex items-center ${
+                            isCompact ? 'justify-center px-2' : 'justify-between px-2.5'
+                          } rounded-[8px] text-[13.5px] transition-all duration-150 cursor-pointer group ${
+                            isActive
+                              ? 'saho-nav-active font-bold text-[#1890FF] dark:text-[#40A9FF]'
+                              : 'font-medium text-[#838899] dark:text-slate-400 hover:bg-[rgba(73,82,106,0.05)] dark:hover:bg-slate-800/70 hover:text-[#1D202A] dark:hover:text-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <IconComp
+                              className={`w-[18px] h-[18px] shrink-0 transition-colors ${
+                                isActive
+                                  ? 'text-[#1890FF] dark:text-[#40A9FF]'
+                                  : 'text-[#838899] dark:text-slate-400 group-hover:text-[#1D202A] dark:group-hover:text-slate-200'
+                              }`}
+                            />
+                            {!isCompact && (
+                              <span className="truncate leading-[20px]">{item.label}</span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            )}
 
             <div className="h-px bg-[#E8E9EF] dark:bg-slate-800/80 mx-1" />
 

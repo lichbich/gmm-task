@@ -4,8 +4,10 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { AppProvider, useApp } from '../context/AppContext';
 import { MeetingProvider } from '../context/MeetingContext';
 import { isUserAdminOrPO } from '../types/task';
-import { Header, MainSectionType, UserSubTabType } from './Header';
+import { Header, MainSectionType, UserSubTabType, LakehouseSubTabType } from './Header';
 import { Sidebar } from './Sidebar';
+import { LakehouseDashboardView } from './LakehouseDashboardView';
+import { LakehouseArchitectureView } from './LakehouseArchitectureView';
 import { SahoToaster } from './common/SahoToast';
 import { WorkScheduleTable } from './WorkScheduleTable';
 import { MilestonesView } from './MilestonesView';
@@ -49,7 +51,7 @@ import {
 } from '../lib/sahoUrl';
 
 const VALID_TASK_TABS = ['schedule', 'milestones', 'tickets', 'kanban', 'awards', 'history', 'trash', 'nextweek'];
-const VALID_MAIN_SECTIONS: MainSectionType[] = ['tasks', 'meetings', 'resources', 'users'];
+const VALID_MAIN_SECTIONS: MainSectionType[] = ['tasks', 'meetings', 'resources', 'lakehouse', 'users'];
 
 function getInitialMainSection(): MainSectionType {
   if (typeof window === 'undefined') return 'tasks';
@@ -98,6 +100,17 @@ function getInitialUserSubTab(): UserSubTabType {
   return 'USERS';
 }
 
+function getInitialLakehouseSubTab(): LakehouseSubTabType {
+  if (typeof window === 'undefined') return 'ANALYTICS';
+  try {
+    const parsed = parseSahoRoute(window.location.pathname, window.location.search);
+    if (parsed.lakehouseSubTab) return parsed.lakehouseSubTab;
+    const saved = sessionStorage.getItem('saho_active_lakehouse_tab') as LakehouseSubTabType;
+    if (saved === 'ANALYTICS' || saved === 'ARCHITECTURE') return saved;
+  } catch {}
+  return 'ANALYTICS';
+}
+
 function getInitialAwardsSubTab(): 'LEADERBOARD' | 'BONUS_MINUS' {
   if (typeof window === 'undefined') return 'LEADERBOARD';
   try {
@@ -110,11 +123,20 @@ function getInitialAwardsSubTab(): 'LEADERBOARD' | 'BONUS_MINUS' {
 function MainApp() {
   const { authSession, isAuthHandoffInProgress, tasks, weeklyArchives, hasPermission } = useApp();
   const canUseMeetingsForSession = hasPermission('meeting_access', authSession);
+  const canViewLakehouseDashboard = hasPermission('lakehouse_dashboard', authSession);
+  const canViewLakehouseArchitecture = hasPermission('lakehouse_architecture', authSession);
+  const canViewAnyLakehouse = canViewLakehouseDashboard || canViewLakehouseArchitecture;
   const canUseMeetingsRef = React.useRef(canUseMeetingsForSession);
   canUseMeetingsRef.current = canUseMeetingsForSession;
+  const canViewLakehouseDashboardRef = React.useRef(canViewLakehouseDashboard);
+  canViewLakehouseDashboardRef.current = canViewLakehouseDashboard;
+  const canViewLakehouseArchitectureRef = React.useRef(canViewLakehouseArchitecture);
+  canViewLakehouseArchitectureRef.current = canViewLakehouseArchitecture;
   const [activeMainSection, setActiveMainSection] = useState<MainSectionType>(getInitialMainSection);
   const [activeTaskTab, setActiveTaskTab] = useState<string>(getInitialTaskTab);
   const [activeUserSubTab, setActiveUserSubTab] = useState<UserSubTabType>(getInitialUserSubTab);
+  const [activeLakehouseSubTab, setActiveLakehouseSubTab] =
+    useState<LakehouseSubTabType>(getInitialLakehouseSubTab);
   const [activeAwardsSubTab, setActiveAwardsSubTab] = useState<'LEADERBOARD' | 'BONUS_MINUS'>(
     getInitialAwardsSubTab
   );
@@ -126,6 +148,12 @@ function MainApp() {
     return 'USERS';
   };
   const effectiveUserSubTab: UserSubTabType = resolveAllowedUserSubTab(activeUserSubTab);
+  const effectiveLakehouseSubTab: LakehouseSubTabType =
+    activeLakehouseSubTab === 'ARCHITECTURE' && canViewLakehouseArchitecture
+      ? 'ARCHITECTURE'
+      : canViewLakehouseDashboard
+      ? 'ANALYTICS'
+      : 'ARCHITECTURE';
   const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set([getInitialTaskTab()]));
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
@@ -449,7 +477,29 @@ function MainApp() {
     }
   };
 
+  const handleSetActiveLakehouseSubTab = (subTab: LakehouseSubTabType) => {
+    const resolved: LakehouseSubTabType =
+      subTab === 'ARCHITECTURE' && canViewLakehouseArchitecture
+        ? 'ARCHITECTURE'
+        : canViewLakehouseDashboard
+        ? 'ANALYTICS'
+        : 'ARCHITECTURE';
+    setSelectedTicketIdForView(null);
+    setActiveMainSection('lakehouse');
+    setActiveLakehouseSubTab(resolved);
+    if (typeof window !== 'undefined') {
+      try {
+        sessionStorage.setItem('saho_active_main_section', 'lakehouse');
+        sessionStorage.setItem('saho_active_lakehouse_tab', resolved);
+      } catch {}
+      pushPageUrl(getPagePath('lakehouse', activeTaskTab, resolved));
+    }
+  };
+
   const handleSetActiveMainSection = (section: MainSectionType) => {
+    if (section === 'lakehouse' && !canViewAnyLakehouse) {
+      return;
+    }
     if (section !== 'tasks') {
       setSelectedTicketIdForView(null);
     }
@@ -462,7 +512,11 @@ function MainApp() {
         getPagePath(
           section,
           activeTaskTab,
-          section === 'users' ? effectiveUserSubTab : undefined
+          section === 'users'
+            ? effectiveUserSubTab
+            : section === 'lakehouse'
+            ? effectiveLakehouseSubTab
+            : undefined
         )
       );
     }
@@ -533,6 +587,15 @@ function MainApp() {
         setInitialMeetingRoomId(null);
         targetPath = getPagePath('tasks', 'schedule');
       }
+      if (
+        initialParsed.section === 'lakehouse' &&
+        !canViewLakehouseDashboardRef.current &&
+        !canViewLakehouseArchitectureRef.current
+      ) {
+        setActiveMainSection('tasks');
+        setActiveTaskTab('schedule');
+        targetPath = getPagePath('tasks', 'schedule');
+      }
       if (targetPath !== window.location.pathname + window.location.search) {
         replacePageUrl(targetPath, getPageTitleForPath(targetPath));
       } else {
@@ -560,10 +623,25 @@ function MainApp() {
         return;
       }
 
+      if (
+        parsed.section === 'lakehouse' &&
+        !canViewLakehouseDashboardRef.current &&
+        !canViewLakehouseArchitectureRef.current
+      ) {
+        const fallback = getPagePath('tasks', 'schedule');
+        setActiveMainSection('tasks');
+        setActiveTaskTab('schedule');
+        replacePageUrl(fallback, getPageTitleForPath(fallback));
+        return;
+      }
+
       if (parsed.section && VALID_MAIN_SECTIONS.includes(parsed.section)) {
         setActiveMainSection(parsed.section);
         if (parsed.section === 'meetings') {
           setInitialMeetingRoomId(parsed.meetingRoomId || null);
+        }
+        if (parsed.section === 'lakehouse' && parsed.lakehouseSubTab) {
+          setActiveLakehouseSubTab(parsed.lakehouseSubTab);
         }
       }
       if (parsed.taskTab && VALID_TASK_TABS.includes(parsed.taskTab)) {
@@ -757,6 +835,8 @@ function MainApp() {
             setActiveTaskTab={handleSetActiveTaskTab}
             activeUserSubTab={effectiveUserSubTab}
             setActiveUserSubTab={handleSetActiveUserSubTab}
+            activeLakehouseSubTab={effectiveLakehouseSubTab}
+            setActiveLakehouseSubTab={handleSetActiveLakehouseSubTab}
             collapsed={sidebarCollapsed}
             onToggleCollapsed={handleToggleSidebarCollapsed}
             mobileOpen={mobileSidebarOpen}
@@ -778,6 +858,8 @@ function MainApp() {
               setActiveTaskTab={handleSetActiveTaskTab}
               activeUserSubTab={effectiveUserSubTab}
               setActiveUserSubTab={handleSetActiveUserSubTab}
+              activeLakehouseSubTab={effectiveLakehouseSubTab}
+              setActiveLakehouseSubTab={handleSetActiveLakehouseSubTab}
               activeAwardsSubTab={activeAwardsSubTab}
               onChangeAwardsSubTab={handleSetAwardsSubTab}
               onSelectTask={handleSelectTaskFromNotification}
@@ -895,6 +977,23 @@ function MainApp() {
               {activeMainSection === 'resources' && (
                 <div>
                   <ResourceManagerView />
+                </div>
+              )}
+
+              {/* MAIN SECTION 3.5: LAKEHOUSE ANALYTICS & ARCHITECTURE (Admin / RBAC configurable) */}
+              {activeMainSection === 'lakehouse' && canViewAnyLakehouse && (
+                <div>
+                  {effectiveLakehouseSubTab === 'ARCHITECTURE' && canViewLakehouseArchitecture ? (
+                    <LakehouseArchitectureView
+                      canViewDashboard={canViewLakehouseDashboard}
+                      onOpenDashboard={() => handleSetActiveLakehouseSubTab('ANALYTICS')}
+                    />
+                  ) : (
+                    <LakehouseDashboardView
+                      canViewArchitecture={canViewLakehouseArchitecture}
+                      onOpenArchitecture={() => handleSetActiveLakehouseSubTab('ARCHITECTURE')}
+                    />
+                  )}
                 </div>
               )}
 

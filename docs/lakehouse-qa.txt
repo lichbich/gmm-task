@@ -1,0 +1,293 @@
+================================================================================
+TỔNG HỢP HỎI & ĐÁP VỀ LAKEHOUSE (GOOGLE BIGQUERY) CHO HỆ THỐNG SAHO TASK
+Cập nhật: 27/12/2026
+Project GCP: docugen-676bf | Dataset: saho_lakehouse | Region: asia-southeast1
+================================================================================
+
+--------------------------------------------------------------------------------
+PHẦN 1: KHÁI NIỆM, CHI PHÍ & LỰA CHỌN NỀN TẢNG
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 1]
+Lakehouse là gì? Có gì vượt trội? Áp dụng cho Saho Task như thế nào và lợi ích gì?
+
+[TRẢ LỜI]
+- Data Lakehouse = Data Lake (lưu trữ rộng, giá rẻ, hỗ trợ cả dữ liệu bán/phi cấu trúc)
+  + Data Warehouse (truy vấn SQL tốc độ cao, có schema bảng rõ ràng, hỗ trợ ACID).
+- Điểm vượt trội so với chỉ dùng Firebase RTDB:
+  + Firebase RTDB sinh ra cho OLTP (đọc/ghi real-time cho giao diện UI). Không mạnh cho
+    truy vấn tổng hợp nhiều chiều, JOIN nhiều bảng hay phân tích lịch sử nhiều năm.
+  + Lakehouse (OLAP) lưu dữ liệu theo cột (columnar), hỗ trợ Standard SQL (JOIN, GROUP BY,
+    WINDOW), nén tốt và tách hoàn toàn tải thống kê khỏi database vận hành.
+- Cách áp dụng cho Saho Task:
+  + Giữ nguyên Firebase RTDB làm nguồn dữ liệu gốc 100% cho đường nóng (Kanban, Work
+    Schedule, phòng họp, whiteboard).
+  + Tách đường lạnh/phân tích sang BigQuery: đồng bộ định kỳ dữ liệu Task, Weekly Archives,
+    Tickets, Milestones, Users (đã lọc PII) và Biên bản họp để chạy Dashboard SQL / BI.
+
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 2]
+Đánh giá chi phí nếu áp dụng Lakehouse vào hệ thống hiện tại?
+
+[TRẢ LỜI]
+- Dung lượng dữ liệu phân tích thực tế của Saho Task (nhân sự vài chục đến vài trăm người):
+  + Hiện tại sau sync lần đầu: 1.201 dòng trên 6 bảng (~232 KB).
+  + Dự kiến 1-3 năm: dưới 2-5 GB.
+- Chi phí 3 phương án:
+  1) Google BigQuery (đang triển khai):
+     - Free tier vĩnh viễn: 10 GiB lưu trữ/tháng + 1 TiB dữ liệu quét SQL/tháng.
+     - Chi phí cloud thực tế ở quy mô Saho Task: $0/tháng.
+     - Vượt free tier: ~$0.02/GiB lưu trữ, ~$6.25/TiB truy vấn.
+  2) Cloudflare R2 + R2 Data Catalog (Iceberg) / DuckDB:
+     - Free tier: 10 GB storage, egress $0. Vượt free tier ~$0.0185/GB-tháng.
+     - Hạn chế trên Vercel Serverless: binary C++ của DuckDB nặng, dễ đụng giới hạn function.
+  3) Full Lakehouse (Databricks / Spark / Snowflake):
+     - $150 - $1.000+/tháng, thừa thãi cho quy mô hiện tại.
+- Chi phí ẩn cần tính:
+  + Công xây luồng ETL đồng bộ & cập nhật schema khi thêm trường mới bên Firebase.
+  + Công làm UI báo cáo mới và xử lý độ trễ dữ liệu giữa lần sync gần nhất vs real-time.
+
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 3]
+Nên chọn nền tảng Lakehouse miễn phí nào phù hợp nhất cho Saho Task?
+
+[TRẢ LỜI]
+- Chọn Google BigQuery vì:
+  1) Chung hệ sinh thái Google Cloud với Firebase (dùng chung project docugen-676bf và
+     Service Account firebase-adminsdk).
+  2) SDK @google-cloud/bigquery thuần HTTP/gRPC, chạy gọn trên Next.js / Vercel Serverless.
+  3) Free tier 10 GiB storage + 1 TiB query/tháng rất rộng cho quy mô nội bộ.
+  4) Kết nối trực tiếp được BigQuery Studio và Looker Studio để viết SQL hoặc vẽ báo cáo.
+
+--------------------------------------------------------------------------------
+PHẦN 2: CẤU HÌNH, BẢO MẬT & VẬN HÀNH BIGQUERY
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 4]
+Key Firebase cũ trên Vercel vẫn hoạt động bình thường thì có cần update lại không?
+
+[TRẢ LỜI]
+- Không bắt buộc, nếu key đó vẫn còn hiệu lực trên GCP.
+- Lý do: 2 quyền IAM (BigQuery Data Editor & BigQuery Job User) được gán theo địa chỉ email
+  của Service Account (firebase-adminsdk-fbsvc@docugen-676bf.iam.gserviceaccount.com), không
+  gán riêng cho từng file key.
+- Chỉ cần cập nhật key mới lên biến môi trường Vercel (FIREBASE_SERVICE_ACCOUNT hoặc
+  BIGQUERY_SERVICE_ACCOUNT) nếu key cũ đã bị xóa/thu hồi trên GCP (gây lỗi Invalid JWT).
+
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 5]
+BIGQUERY_SYNC_SECRET là cái gì và lấy ở đâu?
+
+[TRẢ LỜI]
+- Không phải key tải từ Google. Đây là chuỗi mật khẩu tự đặt bất kỳ do người quản trị tạo ra
+  (ví dụ sinh bằng PowerShell: [guid]::NewGuid().ToString("N")).
+- Mục đích: bảo vệ endpoint POST /api/lakehouse/sync khi gọi từ cron job bên ngoài (như
+  GitHub Actions hoặc curl) qua header "x-sync-secret" hoặc "Authorization: Bearer <secret>",
+  tránh người lạ spam sync.
+- Khi Admin bấm nút "Đồng bộ ngay" trên giao diện Dashboard, API kiểm tra quyền RBAC
+  (lakehouse_dashboard) của user đang đăng nhập nên chạy được ngay cả khi không truyền secret.
+
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 6]
+Data hiện tại có chạy song song giữa Firebase và BigQuery không? Đang ở chế độ BigQuery
+Sandbox (chưa gắn billing) thì có sợ mất dữ liệu không?
+
+[TRẢ LỜI]
+- Có, chạy song song hoàn toàn:
+  + Firebase RTDB là nguồn dữ liệu gốc 100% (Source of Truth).
+  + BigQuery chỉ là bản sao chỉ-đọc phục vụ phân tích. Mọi thao tác sync chỉ đọc REST GET từ
+    Firebase, không sửa/xóa dữ liệu gốc.
+- Về giới hạn BigQuery Sandbox:
+  + Bảng trên Sandbox tự động hết hạn sau 60 ngày kể từ lần cập nhật cuối.
+  + Mỗi lần chạy đồng bộ (WRITE_TRUNCATE), BigQuery tạo mới dữ liệu bảng và tự động reset
+    lại mốc 60 ngày.
+  + Kể cả nếu bảng bên BigQuery hết hạn 60 ngày thì dữ liệu gốc trên Firebase vẫn nguyên vẹn;
+    chỉ cần bấm "Đồng bộ ngay" là toàn bộ 6 bảng được dựng lại đầy đủ.
+
+--------------------------------------------------------------------------------
+PHẦN 3: KIẾN TRÚC CŨ VS MỚI & CÁC CÂU HỎI CHUYÊN SÂU
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 7]
+Kiến trúc dữ liệu trước khi có Lakehouse là gì? Ưu và nhược điểm khi áp dụng thêm Lakehouse?
+
+[TRẢ LỜI]
+- Kiến trúc cũ (Single-Store NoSQL + Client-side Aggregation):
+  + Toàn bộ dữ liệu nóng (tasks, users, milestones, phòng họp) và dữ liệu lịch sử (weeklyArchives,
+    tickets, activityLogs, summaries) lưu chung trong 1 cây JSON trên Firebase RTDB.
+  + Khi xem thống kê/lịch sử/xuất Word, trình duyệt tải JSON về RAM (AppContext) rồi tính toán
+    bằng JavaScript (filter/map/reduce).
+- Ưu điểm khi thêm Lakehouse:
+  + Tách tải phân tích khỏi Firebase RTDB; không phải kéo toàn bộ lịch sử nhiều năm về trình duyệt.
+  + Hỗ trợ đầy đủ Standard SQL (JOIN, GROUP BY, WINDOW) và kết nối BigQuery Studio / Looker Studio.
+  + Lọc bỏ hoàn toàn PII trước khi đưa vào lớp phân tích.
+  + Lưu trữ dạng cột tối ưu cho dữ liệu lịch sử; dữ liệu gốc trên Firebase độc lập an toàn.
+- Nhược điểm & đánh đổi:
+  + Số liệu báo cáo có độ trễ theo chu kỳ sync (không real-time từng giây).
+  + Thêm đầu việc vận hành: quản lý IAM, BIGQUERY_SYNC_SECRET, lịch đồng bộ.
+  + Thêm trường mới trên Firebase cần cập nhật lại mapper trong lib/bigqueryLakehouse.ts.
+  + Gói BigQuery Sandbox có mốc hết hạn bảng 60 ngày nếu chưa gắn Billing.
+
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 8]
+Vậy là phải sync hệ thống sang Lakehouse thường xuyên à? Nếu data vẫn thế thì có khác gì
+so với việc sử dụng kiến trúc cũ?
+
+[TRẢ LỜI]
+- Tần suất sync không cần liên tục từng phút: với Saho Task, chỉ cần sync theo nhu cầu
+  (bấm "Đồng bộ ngay" sau khi chốt tuần, hoặc đặt cron tự động 1 lần/ngày vào ban đêm).
+- Dù "cùng dữ liệu gốc", nhưng CÁCH LƯU và CÁCH ĐỌC khác hẳn nhau:
+  1) Cấu trúc lưu trữ khác nhau:
+     - Firebase lưu dạng cây JSON lồng nhau (đọc 1 task theo ID cực nhanh, nhưng muốn tính
+       "tổng giờ thực tế vs ước tính theo từng Role trên 50 tuần" phải tải nguyên cây JSON
+       về duyệt từng phần tử).
+     - BigQuery phẳng hóa sang 6 bảng chuẩn hóa (2 Dimension + 4 Fact), lưu theo cột (columnar).
+       Khi query chỉ cần cột role, estimated_effort, actual_effort thì BigQuery chỉ quét đúng
+       3 cột đó, bỏ qua title/description/comments.
+  2) Nơi tính toán khác nhau:
+     - Kiến trúc cũ: tải dữ liệu qua mạng về trình duyệt của từng người dùng rồi chạy JS trên RAM
+       máy user. Dữ liệu càng dày (1-2 năm), băng thông Firebase Download càng phình to và UI chậm.
+     - Kiến trúc mới: tính toán bằng SQL ngay trên máy chủ BigQuery, chỉ trả về vài KB kết quả
+       tổng hợp cho Dashboard.
+  3) Khả năng mở rộng báo cáo khác nhau:
+     - Có thể viết câu SQL bất kỳ (JOIN task với milestone, ticket, chốt tuần, biên bản họp) hoặc
+       nối Looker Studio mà không cần sửa code giao diện hay tải thêm dữ liệu ở AppContext.
+
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 9]
+Tại sao Lakehouse lại không real-time được như Firebase? Phải chăng là do nếu real-time thì
+sẽ tốn tài nguyên request à?
+
+[TRẢ LỜI]
+Có 3 lý do kỹ thuật chính (không chỉ riêng tốn request):
+1) Bản chất lưu trữ cột (Columnar Storage) & tệp bất biến:
+   - Firebase RTDB giữ dữ liệu dạng cây JSON trong bộ nhớ/index để sửa từng field nhỏ (ví dụ
+     đổi status 1 task) mất vài mili-giây và push ngay qua WebSocket cho mọi client.
+   - BigQuery / Lakehouse lưu dữ liệu nén thành các khối cột lớn (columnar blocks/files) để
+     đọc hàng triệu dòng cực nhanh. Việc ghi lẻ tẻ từng dòng (1 click = 1 UPDATE/INSERT) cực
+     kỳ kém hiệu quả vì phải ghi đè/gom lại các khối nén.
+2) Chi phí & giới hạn của Streaming Insert:
+   - Đúng là nếu đẩy real-time từng thay đổi (Streaming Insert / Storage Write API) sẽ tốn thêm
+     lượng request/function gọi liên tục, tốn phí ghi theo dung lượng (~$0.01-$0.05/GB trên
+     BigQuery streaming) và bị khóa hoàn toàn trên BigQuery Sandbox.
+   - Trong khi đó Batch Load (nạp cả lô bằng NDJSON) được BigQuery miễn phí $0.
+3) Nhu cầu nghiệp vụ báo cáo không cần real-time từng giây:
+   - Màn hình làm việc (Kanban, kéo thả task, họp online) cần real-time → đã có Firebase lo.
+   - Màn hình phân tích xu hướng nhiều tuần, đối chiếu Estimate vs Actual, thời gian xử lý ticket
+     chỉ cần dữ liệu cập nhật theo ngày hoặc sau khi chốt tuần.
+
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 10]
+Tại sao lại phải có 1 lớp lọc PII mà không truyền hết dữ liệu qua luôn?
+
+[TRẢ LỜI]
+PII (Personally Identifiable Information) là thông tin nhạy cảm/định danh cá nhân. Trong nhánh
+/users của Firebase RTDB đang chứa: password, tempPassword, cccd, bankAccount, phone, email.
+Phải lọc bỏ trước khi đưa sang BigQuery vì 4 lý do:
+1) Giảm bề mặt rủi ro rò rỉ (Principle of Least Privilege):
+   - Dữ liệu trên BigQuery có thể được mở rộng sau này cho Leader/Quản lý xem báo cáo, nối
+     Looker Studio hoặc export CSV. Không ai cần xem mật khẩu, số CCCD hay số tài khoản ngân
+     hàng để phân tích hiệu suất công việc.
+2) An toàn khi kết nối AI:
+   - Nếu sau này cho AI (Gemini/OpenAI/DeepSeek) truy vấn hoặc đọc dữ liệu từ Lakehouse, việc
+     đã cắt bỏ PII ở tầng ETL đảm bảo 100% không bao giờ gửi nhầm mật khẩu/CCCD/ngân hàng lên
+     nhà cung cấp AI bên thứ ba.
+3) Nhẹ dữ liệu và không ảnh hưởng nghiệp vụ:
+   - Các bảng phân tích chỉ cần khóa định danh là account (ví dụ @LichDT), name, role để JOIN
+     với fact_tasks / fact_weekly_awards là đủ.
+4) Nguyên tắc tách kho:
+   - Dữ liệu nhạy cảm chỉ nằm ở đúng 1 nơi duy nhất được kiểm soát chặt (Firebase RTDB), không
+     nhân bản sang kho thứ hai.
+
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 11]
+NDJSON Batch Loader là cái gì?
+
+[TRẢ LỜI]
+Đây là bước cuối cùng trong luồng đồng bộ (hàm loadTableFromRows trong lib/bigqueryLakehouse.ts),
+gồm 2 khái niệm ghép lại:
+1) NDJSON (Newline-Delimited JSON):
+   - JSON thông thường bọc toàn bộ dữ liệu trong 1 mảng lớn: [ {...}, {...}, {...} ]. Muốn đọc
+     phải nạp cả cục vào bộ nhớ.
+   - NDJSON bỏ dấu [ ] và dấu phẩy giữa các phần tử — mỗi dòng là 1 object JSON độc lập, ngăn
+     cách bằng ký tự xuống dòng (\n):
+       {"task_id":"1","title":"Task A","actual_effort":4}
+       {"task_id":"2","title":"Task B","actual_effort":2.5}
+   - BigQuery hỗ trợ đọc NDJSON theo luồng (stream từng dòng) rất nhanh và ổn định.
+2) Batch Loader (table.createWriteStream với WRITE_TRUNCATE):
+   - Thay vì gửi từng dòng 1 (streaming insert — tốn phí và bị chặn ở Sandbox), server gom toàn
+     bộ các dòng của 1 bảng thành 1 chuỗi NDJSON rồi đẩy 1 lần (1 Load Job) sang BigQuery.
+   - Chi phí Load Job trên BigQuery là $0.
+   - Cờ WRITE_TRUNCATE nghĩa là xóa dữ liệu cũ của bảng đó và ghi đè bằng bản snapshot mới nhất,
+     giúp chống trùng dòng khi sync nhiều lần và tự làm mới hạn 60 ngày của BigQuery Sandbox.
+   - Cờ autodetect: false ép BigQuery dùng đúng schema đã khai báo (INT64, FLOAT64, BOOL,
+     TIMESTAMP) để không bao giờ đoán sai kiểu cột.
+
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 12]
+Hiện tại khi có Lakehouse thì mọi phân tích dữ liệu đã đẩy từ Lakehouse sang cho AI chưa?
+So với AI phân tích dữ liệu từ Firebase thì có nhanh hơn không, số liệu thế nào?
+
+[TRẢ LỜI]
+1) Trạng thái thực tế trong code hiện tại:
+   - CHƯA. Hiện tại AI Trợ Lý Dự Án (components/AIAssistantDrawer.tsx) và AI Tổng Hợp Tuần
+     (AIWeeklySummaryModal.tsx → app/api/gemini/route.ts) VẪN đang lấy dữ liệu từ AppContext
+     (Firebase RTDB trên trình duyệt) rồi đóng gói JSON gửi lên AI.
+   - BigQuery hiện mới phục vụ trang Dashboard Phân Tích (/lakehouse/analytics) và BigQuery Studio.
+   - Do gửi nguyên mảng JSON từ Firebase lên prompt dễ tràn token, code hiện tại trong
+     AIAssistantDrawer.tsx đang phải cắt lịch sử chỉ gửi tối đa 3 tuần gần nhất
+     (weeklyArchives.slice(0, 3)).
+2) Nếu nối AI sang đọc qua BigQuery Lakehouse thì nhanh hơn ở chỗ nào?
+   - Không nhanh hơn ở bước "lấy dữ liệu cục bộ":
+     + Firebase đã nằm sẵn trong RAM trình duyệt (~0 ms để đọc, nhưng nặng khi tải trang ban đầu).
+     + Gọi SQL sang BigQuery từ server tốn thêm ~0.5 - 1.5 giây network/query roundtrip (tùy
+       cache; trên BigQuery nếu trúng query cache thì gần như tức thì và 0 B scanned).
+   - NHƯNG nhanh hơn, chính xác hơn và hỏi được sâu hơn ở bước AI xử lý (LLM Inference):
+     + Với Firebase: phải nhồi hàng trăm dòng JSON task/archive vào prompt (hàng chục nghìn
+       token đầu vào) → AI đọc lâu hơn, tốn token hơn, dễ tính nhầm phép cộng/trung bình, và
+       bị cắt chỉ xem được 3 tuần gần nhất.
+     + Với BigQuery: SQL tính sẵn toàn bộ tổng/trung bình/xếp hạng trên cả 52 tuần (hoặc hàng
+       chục nghìn task) rồi chỉ đưa 1 bảng tóm tắt nhỏ (~1-3 KB, vài trăm token) cho AI nhận xét
+       → AI trả lời nhanh hơn vì ít input token, số liệu chính xác 100% (SQL tính thay AI),
+       và trả lời được câu hỏi xuyên suốt nhiều quý/năm.
+3) Về số liệu đo thực tế:
+   - Chưa có số liệu benchmark đo song song AI-Firebase vs AI-BigQuery vì chưa nối AIAssistantDrawer
+     vào BigQuery.
+   - Số liệu thật đã đo được hiện tại trên dự án:
+     + BigQuery chạy song song 4 câu SQL tổng hợp (xu hướng tuần, Estimate vs Actual, Ticket
+       chéo, Tải lượng họp) trên 1.201 dòng chỉ quét ~40 KB dữ liệu (0 B khi trúng cache).
+     + AI đọc Firebase hiện bị giới hạn cứng ở 3 tuần lịch sử (weeklyArchives.slice(0, 3)).
+
+--------------------------------------------------------------------------------
+
+[CÂU HỎI 13]
+6 nodes trong Sync API gồm những gì?
+
+[TRẢ LỜI]
+Trong hàm syncFirebaseToBigQuery (lib/bigqueryLakehouse.ts), Sync API đọc song song
+(Promise.all) đúng 6 nhánh (nodes) trên Firebase RTDB và ánh xạ 1-1 sang 6 bảng BigQuery:
+
+  1. /<dbRoot>/users           --> dim_users              (Danh mục thành viên, đã lọc bỏ PII)
+  2. /<dbRoot>/milestones      --> dim_milestones         (Danh mục cột mốc dự án)
+  3. /<dbRoot>/tasks           --> fact_tasks             (Toàn bộ task & subtask, effort, trạng thái)
+  4. /<dbRoot>/weeklyArchives  --> fact_weekly_awards     (Snapshot chốt tuần, tổng effort, thưởng/phạt)
+  5. /<dbRoot>/tickets         --> fact_tickets           (Phiếu request phối hợp chéo giữa các team)
+  6. /<meetingsRoot>/summaries --> fact_meeting_summaries (Biên bản họp AI, thời lượng, action items)
+
+Giá trị đường dẫn gốc thực tế:
+  - Môi trường chính (Prod): dbRoot = gmm-task      | meetingsRoot = saho-meetings
+  - Môi trường thử (Test):   dbRoot = gmm-task-test | meetingsRoot = saho-meetings-test
+
+Các nhánh KHÔNG đồng bộ sang BigQuery (chỉ phục vụ vận hành real-time trên Firebase):
+  - Trạng thái phòng họp live (rooms, participants, signaling WebRTC), nét vẽ whiteboard,
+    thông báo tạm thời, token push, cấu hình phiên đăng nhập.
+================================================================================

@@ -30,6 +30,7 @@ export interface ParsedSahoRoute {
   section?: MainSectionType;
   taskTab?: string;
   userSubTab?: 'USERS' | 'ROLES' | 'PERMISSIONS';
+  lakehouseSubTab?: 'ANALYTICS' | 'ARCHITECTURE';
   milestoneSubTab?: 'MILESTONES' | 'ADHOC';
   awardsSubTab?: 'LEADERBOARD' | 'BONUS_MINUS';
   meetingRoomId?: string;
@@ -92,6 +93,10 @@ export function getPagePath(
 ): string {
   if (section === 'meetings') return '/meetings';
   if (section === 'resources') return '/resources';
+  if (section === 'lakehouse') {
+    if (subTab === 'ARCHITECTURE') return '/lakehouse/architecture';
+    return '/lakehouse/analytics';
+  }
   if (section === 'users') {
     if (subTab === 'ROLES') return '/users/roles';
     if (subTab === 'PERMISSIONS') return '/users/permissions';
@@ -305,6 +310,14 @@ export function parseSahoRoute(pathname: string, search = ''): ParsedSahoRoute {
       section: 'meetings',
       meetingRoomId: second ? decodeURIComponent(second) : undefined,
     };
+  }
+
+  // /lakehouse, /lakehouse/analytics, /lakehouse/architecture
+  if (lowerFirst === 'lakehouse') {
+    if (second && second.toLowerCase() === 'architecture') {
+      return { section: 'lakehouse', lakehouseSubTab: 'ARCHITECTURE' };
+    }
+    return { section: 'lakehouse', lakehouseSubTab: 'ANALYTICS' };
   }
 
   // /resources, /resources/create, /resources/:id/edit
