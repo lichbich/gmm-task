@@ -4183,7 +4183,61 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     : showAllWeeklyRoleSchedules
       ? [...myWeeklyRoleDaySchedules, ...otherWeeklyRoleDaySchedules]
       : myWeeklyRoleDaySchedules;
-  const displayedDaySchedules = [...regularDaySchedules, ...displayedWeeklyRoleDaySchedules];
+  const todayDateKeyForSort = getDateKey(new Date(nowClockMs));
+  const getScheduleSortRank = (sc: MeetingScheduleRecord): number => {
+    const occ = sc.completedOccurrences?.[selectedDateKey] || null;
+    const targetRoom = rooms.find((r) => r.id === sc.roomId);
+    const liveCount = Object.keys(targetRoom?.participants || {}).length;
+    const [eh, em] = (sc.endTime || '23:59').split(':').map(Number);
+    const schedEndMs = new Date(
+      selectedDate.getFullYear(),
+      selectedDate.getMonth(),
+      selectedDate.getDate(),
+      Number.isFinite(eh) ? eh : 23,
+      Number.isFinite(em) ? em : 59,
+      0,
+      0
+    ).getTime();
+    const hasAnyAttendee = Boolean(occ?.attended && Object.keys(occ.attended).length > 0);
+    const isKeepWaitingExpired =
+      occ?.status === 'in-progress' &&
+      Boolean(occ?.keepWaiting) &&
+      liveCount === 0 &&
+      (selectedDateKey < todayDateKeyForSort || nowClockMs > schedEndMs + 4 * 60 * 60_000);
+    const isExpiredWithoutJoin =
+      occ?.status !== 'completed' &&
+      occ?.status !== 'in-progress' &&
+      !hasAnyAttendee &&
+      nowClockMs >= schedEndMs &&
+      (selectedDateKey < todayDateKeyForSort || liveCount === 0);
+    const isCompleted = occ?.status === 'completed' || isExpiredWithoutJoin || isKeepWaitingExpired;
+    if (isCompleted) return 2; // Đã kết thúc -> đẩy xuống dưới cùng
+
+    const activeMatch =
+      selectedDateKey === todayDateKeyForSort
+        ? getActiveScheduleForRoom(sc.roomId, [sc], nowClockMs)
+        : null;
+    const isLiveOrWaiting =
+      occ?.status === 'in-progress' || Boolean(activeMatch && liveCount > 0);
+    return isLiveOrWaiting ? 0 : 1; // 0: Đang diễn ra / Đang chờ họp, 1: Chuẩn bị / Đã lên lịch
+  };
+
+  const displayedDaySchedules = [...regularDaySchedules, ...displayedWeeklyRoleDaySchedules].sort(
+    (a, b) => {
+      const rankA = getScheduleSortRank(a);
+      const rankB = getScheduleSortRank(b);
+      if (rankA !== rankB) return rankA - rankB;
+      if (rankA === 2) {
+        const endA = a.completedOccurrences?.[selectedDateKey]?.endedAt || 0;
+        const endB = b.completedOccurrences?.[selectedDateKey]?.endedAt || 0;
+        if (endA !== endB) return endB - endA;
+        return b.startTime.localeCompare(a.startTime);
+      }
+      const byStart = a.startTime.localeCompare(b.startTime);
+      if (byStart !== 0) return byStart;
+      return a.topic.localeCompare(b.topic, 'vi');
+    }
+  );
 
   const renderSectionDivider = (label: string) => (
     <div className="flex items-center gap-3 pt-1">
