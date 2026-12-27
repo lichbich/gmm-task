@@ -366,12 +366,56 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     );
   }, [dayExistingSchedules, roomId]);
 
-  // Smart Suggested Free Time Slots (30m & 60m slots that don't overlap existing meetings)
+  // Helper: returns true if a schedule occurrence on `date` has already ended (completed or expired without join)
+  // so it NO LONGER blocks booking a new meeting in the same room.
+  // Schedules that are still scheduled, in-progress, or in waiting hold (`keepWaiting: true`) STILL block overlaps.
+  const isScheduleEndedOnSelectedDate = useMemo(() => {
+    const nowMs = Date.now();
+    const todayStr = formatDateStr(new Date(nowMs));
+    return (sc: MeetingScheduleRecord): boolean => {
+      const occ = sc.completedOccurrences?.[date];
+      if (occ?.status === 'completed') return true;
+
+      const [eh, em] = (sc.endTime || '23:59').split(':').map(Number);
+      const schedEndMs = new Date(
+        selectedDateObj.getFullYear(),
+        selectedDateObj.getMonth(),
+        selectedDateObj.getDate(),
+        Number.isFinite(eh) ? eh : 23,
+        Number.isFinite(em) ? em : 59,
+        0,
+        0
+      ).getTime();
+
+      const targetRoom = rooms.find((r) => r.id === sc.roomId);
+      const liveCount = Object.values(targetRoom?.participants || {}).filter(
+        (p) => Boolean(p && p.peerId && p.account)
+      ).length;
+
+      if (occ?.status === 'in-progress') {
+        // Still active or explicitly in waiting state -> block unless past 4h overtime with empty room
+        if (occ.keepWaiting && liveCount === 0) {
+          return date < todayStr || nowMs > schedEndMs + 4 * 60 * 60_000;
+        }
+        return false;
+      }
+
+      const hasAnyAttendee = Boolean(occ?.attended && Object.keys(occ.attended).length > 0);
+      if (!hasAnyAttendee && nowMs >= schedEndMs && (date < todayStr || liveCount === 0)) {
+        return true;
+      }
+      return false;
+    };
+  }, [date, selectedDateObj, rooms]);
+
+  // Smart Suggested Free Time Slots (30m & 60m slots that don't overlap uncompleted meetings)
   const suggestedSlots = useMemo(() => {
-    const busy = timelineDisplaySchedules.map((sc) => ({
-      s: timeToMinutes(sc.startTime),
-      e: timeToMinutes(sc.endTime),
-    }));
+    const busy = timelineDisplaySchedules
+      .filter((sc) => !isScheduleEndedOnSelectedDate(sc))
+      .map((sc) => ({
+        s: timeToMinutes(sc.startTime),
+        e: timeToMinutes(sc.endTime),
+      }));
     const isFree = (s: number, e: number) =>
       !busy.some((b) => Math.max(b.s, s) < Math.min(b.e, e));
 
@@ -410,18 +454,19 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
       candidates.push({ start: '09:00', end: '10:00' }, { start: '14:00', end: '15:00' });
     }
     return candidates;
-  }, [timelineDisplaySchedules, date]);
+  }, [timelineDisplaySchedules, date, isScheduleEndedOnSelectedDate]);
 
-  // Check overlap conflict in the same room
+  // Check overlap conflict in the same room (ONLY against uncompleted / active / waiting meetings)
   const hasRoomConflict = useMemo(() => {
     const s = timeToMinutes(startTime);
     const e = timeToMinutes(endTime);
     return dayExistingSchedules.some(
       (sc) =>
         sc.roomId === roomId &&
+        !isScheduleEndedOnSelectedDate(sc) &&
         Math.max(timeToMinutes(sc.startTime), s) < Math.min(timeToMinutes(sc.endTime), e)
     );
-  }, [dayExistingSchedules, roomId, startTime, endTime]);
+  }, [dayExistingSchedules, roomId, startTime, endTime, isScheduleEndedOnSelectedDate]);
 
   const roomOptions: DropdownOption<string>[] = useMemo(() => {
     return rooms.map((r) => {
@@ -1600,29 +1645,45 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                 {timelineDisplaySchedules.map((sc) => {
                   const { topPx, heightPx } = getBlockTopAndHeight(sc.startTime, sc.endTime);
                   const canSeeDetails = canUserSeeMeetingSchedule(sc, currentUser?.account);
+                  const isEnded = isScheduleEndedOnSelectedDate(sc);
                   const displayTitle = canSeeDetails ? sc.topic : 'Lịch họp riêng tư';
                   const displayRoom = canSeeDetails ? sc.roomTitle : sc.roomTitle;
                   return (
                     <div
                       key={sc.id}
                       style={{ top: topPx + 1, height: Math.max(22, heightPx - 2) }}
-                      title={`${sc.startTime}–${sc.endTime} · ${displayTitle} (${displayRoom})`}
+                      title={`${sc.startTime}–${sc.endTime} · ${displayTitle} (${displayRoom})${isEnded ? ' · Đã kết thúc' : ''}`}
                       className={`absolute left-1 right-1 z-10 rounded-[6px] border-l-[3px] px-2 py-1 overflow-hidden pointer-events-none ${
-                        !canSeeDetails
-                          ? 'border-[#D97706] bg-[rgba(245,158,11,0.12)] dark:bg-amber-950/45'
-                          : 'border-[#1890FF] bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/55'
+                        isEnded
+                          ? 'border-[#CBD5E1] dark:border-slate-600 bg-slate-100/75 dark:bg-slate-800/45 opacity-60'
+                          : !canSeeDetails
+                            ? 'border-[#D97706] bg-[rgba(245,158,11,0.12)] dark:bg-amber-950/45'
+                            : 'border-[#1890FF] bg-[rgba(24,144,255,0.12)] dark:bg-sky-950/55'
                       }`}
                     >
-                      <div className="flex items-center gap-1 text-[10.5px] font-bold text-[#1D202A] dark:text-slate-100 leading-tight truncate">
+                      <div
+                        className={`flex items-center gap-1 text-[10.5px] font-bold leading-tight truncate ${
+                          isEnded
+                            ? 'text-[#838899] dark:text-slate-400 line-through'
+                            : 'text-[#1D202A] dark:text-slate-100'
+                        }`}
+                      >
                         {sc.isPrivate && (
                           <Lock className="w-2.5 h-2.5 text-[#D97706] shrink-0" />
                         )}
-                        <span className="font-mono text-[#1890FF] shrink-0">{sc.startTime}</span>
+                        <span
+                          className={`font-mono shrink-0 ${
+                            isEnded ? 'text-[#838899]' : 'text-[#1890FF]'
+                          }`}
+                        >
+                          {sc.startTime}
+                        </span>
                         <span className="truncate">{displayTitle}</span>
                       </div>
                       {heightPx >= 38 && (
                         <div className="text-[10px] text-[#838899] truncate mt-0.5">
                           {displayRoom}
+                          {isEnded ? ' · Đã kết thúc' : ''}
                         </div>
                       )}
                     </div>
