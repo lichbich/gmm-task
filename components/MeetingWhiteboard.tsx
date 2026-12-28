@@ -46,17 +46,32 @@ import {
   MoreHorizontal,
 } from 'lucide-react';
 
+export type MeetingWhiteboardViewMode = 'personal' | 'shared-by-me' | 'shared-by-other';
+
 interface MeetingWhiteboardProps {
   roomId: string;
   roomTitle: string;
   myPeerId: string;
   currentUserAccount: string;
   currentUserName: string;
+  /** Safe account key owning this board (scopes Firebase path to personal/<ownerKey> so each user has an isolated board, and sharing instantaneously exposes their own drawings!) */
+  boardOwnerKey?: string;
+  /** Current view mode */
+  viewMode: MeetingWhiteboardViewMode;
+  /** Name of the person sharing the board when viewMode === 'shared-by-other' */
   openedByName?: string;
+  /** Admin can stop someone else's shared whiteboard if needed */
+  canForceStopShare?: boolean;
   isInFullscreen?: boolean;
   onToggleFullscreen?: () => void;
-  onHideLocally: () => void;
-  onCloseForRoom: () => void;
+  /** Close whiteboard locally (personal mode) or hide locally (shared-by-other) or stop sharing + close (shared-by-me) */
+  onClose: () => void;
+  /** Share my board to everyone in the room */
+  onShareToRoom: () => void;
+  /** Stop sharing to room (keeps sharer in personal mode, or for Admin closes room share) */
+  onStopSharing: () => void;
+  /** Switch to my own personal board while someone else is sharing */
+  onSwitchToPersonal?: () => void;
 }
 
 type HandleKind = 'nw' | 'ne' | 'sw' | 'se' | 'start' | 'end';
@@ -784,12 +799,25 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
   myPeerId,
   currentUserAccount,
   currentUserName,
+  boardOwnerKey,
+  viewMode,
   openedByName,
+  canForceStopShare = false,
   isInFullscreen = false,
   onToggleFullscreen,
-  onHideLocally,
-  onCloseForRoom,
+  onClose,
+  onShareToRoom,
+  onStopSharing,
+  onSwitchToPersonal,
 }) => {
+  const boardBasePath = useMemo(
+    () =>
+      boardOwnerKey
+        ? `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/personal/${boardOwnerKey}`
+        : `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}`,
+    [roomId, boardOwnerKey]
+  );
+  const isSharedMode = viewMode === 'shared-by-me' || viewMode === 'shared-by-other';
   const boardRootRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -942,20 +970,37 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
     return () => ro.disconnect();
   }, [fitBoardToContainer]);
 
+  // Reset selection/history cleanly only when switching to a different board owner/path
+  useEffect(() => {
+    setSelectedItemId(null);
+    setUndoStack([]);
+    setRedoStack([]);
+    setTextEditor(null);
+    setConfirmClear(false);
+  }, [boardBasePath]);
+
   // Subscribe to isolated Firebase whiteboard node ONLY while mounted
   useEffect(() => {
-    if (!roomId) return;
-    const itemsRef = ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/items`);
-    const liveRef = ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/live`);
-    const myLiveRef = ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/live/${myPeerId}`);
+    if (!roomId || !boardBasePath) return;
+    const itemsRef = ref(database, `${boardBasePath}/items`);
+    const unsubItems = onValue(itemsRef, (snap) => {
+      setItemsMap((snap.val() as Record<string, MeetingWhiteboardItem>) || {});
+    });
+
+    if (!isSharedMode) {
+      setLiveCursorsMap({});
+      return () => {
+        unsubItems();
+      };
+    }
+
+    const liveRef = ref(database, `${boardBasePath}/live`);
+    const myLiveRef = ref(database, `${boardBasePath}/live/${myPeerId}`);
 
     try {
       onDisconnect(myLiveRef).remove().catch(() => {});
     } catch {}
 
-    const unsubItems = onValue(itemsRef, (snap) => {
-      setItemsMap((snap.val() as Record<string, MeetingWhiteboardItem>) || {});
-    });
     const unsubLive = onValue(liveRef, (snap) => {
       setLiveCursorsMap((snap.val() as Record<string, MeetingWhiteboardLiveCursor>) || {});
     });
@@ -965,7 +1010,7 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
       unsubLive();
       remove(myLiveRef).catch(() => {});
     };
-  }, [roomId, myPeerId]);
+  }, [roomId, boardBasePath, isSharedMode, myPeerId]);
 
   useEffect(() => {
     if (!confirmClear) return;
@@ -1270,6 +1315,7 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
       preview: Omit<MeetingWhiteboardItem, 'id' | 'authorAccount' | 'authorName' | 'createdAt'> | null,
       force = false
     ) => {
+      if (!isSharedMode) return;
       const now = Date.now();
       if (!force && now - lastLiveBroadcastRef.current < LIVE_BROADCAST_MS) return;
       lastLiveBroadcastRef.current = now;
@@ -1296,12 +1342,9 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
         updatedAt: now,
         preview: compactPreview || null,
       };
-      set(
-        ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/live/${myPeerId}`),
-        payload
-      ).catch(() => {});
+      set(ref(database, `${boardBasePath}/live/${myPeerId}`), payload).catch(() => {});
     },
-    [roomId, myPeerId, currentUserAccount, currentUserName, color]
+    [boardBasePath, isSharedMode, myPeerId, currentUserAccount, currentUserName, color]
   );
 
   const commitItemToFirebase = useCallback(
@@ -1318,25 +1361,21 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
       };
       setUndoStack((prev) => [...prev.slice(-39), { kind: 'add', item }]);
       setRedoStack([]);
-      await set(
-        ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/items/${id}`),
-        item
-      ).catch(() => {});
+      await set(ref(database, `${boardBasePath}/items/${id}`), item).catch(() => {});
       return item;
     },
-    [roomId, currentUserAccount, currentUserName]
+    [boardBasePath, currentUserAccount, currentUserName]
   );
 
   const updateItemInFirebase = useCallback(
     async (prevItem: MeetingWhiteboardItem, nextItem: MeetingWhiteboardItem) => {
       setUndoStack((prev) => [...prev.slice(-39), { kind: 'update', prevItem, nextItem }]);
       setRedoStack([]);
-      await set(
-        ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/items/${nextItem.id}`),
-        nextItem
-      ).catch(() => {});
+      await set(ref(database, `${boardBasePath}/items/${nextItem.id}`), nextItem).catch(
+        () => {}
+      );
     },
-    [roomId]
+    [boardBasePath]
   );
 
   const deleteItemFromFirebase = useCallback(
@@ -1346,11 +1385,9 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
       if (selectedItemIdRef.current === item.id) {
         setSelectedItemId(null);
       }
-      await remove(
-        ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/items/${item.id}`)
-      ).catch(() => {});
+      await remove(ref(database, `${boardBasePath}/items/${item.id}`)).catch(() => {});
     },
-    [roomId]
+    [boardBasePath]
   );
 
   // Paste / Drop / Pick Image handler (client-side compressed, zero server storage!)
@@ -1437,21 +1474,18 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
 
     if (entry.kind === 'add') {
       if (selectedItemIdRef.current === entry.item.id) setSelectedItemId(null);
-      await remove(
-        ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/items/${entry.item.id}`)
-      ).catch(() => {});
+      await remove(ref(database, `${boardBasePath}/items/${entry.item.id}`)).catch(() => {});
     } else if (entry.kind === 'delete') {
-      await set(
-        ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/items/${entry.item.id}`),
-        entry.item
-      ).catch(() => {});
+      await set(ref(database, `${boardBasePath}/items/${entry.item.id}`), entry.item).catch(
+        () => {}
+      );
     } else if (entry.kind === 'update') {
       await set(
-        ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/items/${entry.prevItem.id}`),
+        ref(database, `${boardBasePath}/items/${entry.prevItem.id}`),
         entry.prevItem
       ).catch(() => {});
     }
-  }, [undoStack, roomId]);
+  }, [undoStack, boardBasePath]);
 
   const handleRedo = useCallback(async () => {
     if (redoStack.length === 0) return;
@@ -1460,22 +1494,19 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
     setUndoStack((prev) => [...prev.slice(-39), entry]);
 
     if (entry.kind === 'add') {
-      await set(
-        ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/items/${entry.item.id}`),
-        entry.item
-      ).catch(() => {});
+      await set(ref(database, `${boardBasePath}/items/${entry.item.id}`), entry.item).catch(
+        () => {}
+      );
     } else if (entry.kind === 'delete') {
       if (selectedItemIdRef.current === entry.item.id) setSelectedItemId(null);
-      await remove(
-        ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/items/${entry.item.id}`)
-      ).catch(() => {});
+      await remove(ref(database, `${boardBasePath}/items/${entry.item.id}`)).catch(() => {});
     } else if (entry.kind === 'update') {
       await set(
-        ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/items/${entry.nextItem.id}`),
+        ref(database, `${boardBasePath}/items/${entry.nextItem.id}`),
         entry.nextItem
       ).catch(() => {});
     }
-  }, [redoStack, roomId]);
+  }, [redoStack, boardBasePath]);
 
   const handleClearBoard = useCallback(async () => {
     if (!confirmClear) {
@@ -1486,11 +1517,9 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
     setSelectedItemId(null);
     setUndoStack([]);
     setRedoStack([]);
-    await remove(ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/items`)).catch(
-      () => {}
-    );
+    await remove(ref(database, `${boardBasePath}/items`)).catch(() => {});
     sahoToast.info('Đã xóa toàn bộ bảng vẽ');
-  }, [confirmClear, roomId]);
+  }, [confirmClear, boardBasePath]);
 
   const commitTextEditor = useCallback(() => {
     if (!textEditor) return;
@@ -1865,9 +1894,9 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
     if (selectionActionRef.current) {
       const act = selectionActionRef.current;
       selectionActionRef.current = null;
-      remove(ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/live/${myPeerId}`)).catch(
-        () => {}
-      );
+      if (isSharedMode) {
+        remove(ref(database, `${boardBasePath}/live/${myPeerId}`)).catch(() => {});
+      }
       if (act.moved) {
         updateItemInFirebase(act.origItem, act.currentItem);
       }
@@ -1881,9 +1910,9 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
     const draft = draftItemRef.current;
     draftItemRef.current = null;
 
-    remove(ref(database, `${MEETINGS_ROOT_NODE}/whiteboards/${roomId}/live/${myPeerId}`)).catch(
-      () => {}
-    );
+    if (isSharedMode) {
+      remove(ref(database, `${boardBasePath}/live/${myPeerId}`)).catch(() => {});
+    }
 
     if (!draft) return;
 
@@ -2121,13 +2150,30 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
       <div className="hidden md:flex px-2.5 py-1.5 bg-white/95 dark:bg-[#202124]/95 border-b border-[#E8E9EF] dark:border-[#323438] items-center justify-between gap-2 flex-nowrap shrink-0 z-20">
         {/* Left + Center: Scrollable Grouped Tool Ribbon (never breaks onto a second crooked line) */}
         <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar">
-          {/* Compact Board Badge */}
-          <div className="inline-flex items-center gap-1.5 h-7 px-2 rounded-[8px] bg-[rgba(24,144,255,0.12)] text-[#1890FF] text-[11.5px] font-bold shrink-0">
-            <Pencil className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Bảng vẽ</span>
-          </div>
+          {/* Compact Board Badge (reflects Personal vs Shared mode) */}
+          {viewMode === 'shared-by-me' ? (
+            <div className="inline-flex items-center gap-1.5 h-7 px-2 rounded-[8px] bg-[rgba(10,177,133,0.12)] border border-[#0AB185]/30 text-[#088E6A] dark:text-emerald-300 text-[11.5px] font-bold shrink-0">
+              <span className="w-2 h-2 rounded-full bg-[#0AB185] animate-pulse shrink-0" />
+              <span className="hidden sm:inline">Đang chia sẻ</span>
+            </div>
+          ) : viewMode === 'shared-by-other' ? (
+            <div
+              className="inline-flex items-center gap-1.5 h-7 px-2 rounded-[8px] bg-[rgba(24,144,255,0.12)] border border-[#1890FF]/25 text-[#1890FF] text-[11.5px] font-bold shrink-0 max-w-[170px]"
+              title={`Đang xem bảng vẽ chia sẻ bởi ${openedByName || 'thành viên'}`}
+            >
+              <Users className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline truncate">
+                Bảng của {openedByName || 'thành viên'}
+              </span>
+            </div>
+          ) : (
+            <div className="inline-flex items-center gap-1.5 h-7 px-2 rounded-[8px] bg-[#F3F4F7] dark:bg-[#292A2D] border border-[#E8E9EF] dark:border-[#3C4043] text-[#4B5563] dark:text-slate-200 text-[11.5px] font-bold shrink-0">
+              <Pencil className="w-3.5 h-3.5 text-[#1890FF]" />
+              <span className="hidden sm:inline">Bảng cá nhân</span>
+            </div>
+          )}
 
-          {remoteLiveCursors.length > 0 && (
+          {isSharedMode && remoteLiveCursors.length > 0 && (
             <SahoTooltip
               content={`${remoteLiveCursors.length} thành viên đang vẽ`}
               placement="bottom"
@@ -2362,26 +2408,98 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
             </SahoTooltip>
           )}
 
-          <SahoTooltip content="Ẩn bảng vẽ trên màn hình của bạn" placement="bottom">
-            <button
-              type="button"
-              onClick={onHideLocally}
-              aria-label="Ẩn bảng vẽ riêng tôi"
-              className="w-7 h-7 rounded-[7px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 hover:border-[#1890FF] hover:text-[#1890FF] flex items-center justify-center transition cursor-pointer"
+          {/* Explicit Room Broadcast / Personal Mode Controls */}
+          {viewMode === 'personal' && (
+            <SahoTooltip
+              content="Chia sẻ bảng vẽ này cho tất cả mọi người trong phòng cùng xem"
+              placement="bottom"
             >
-              <EyeOff className="w-3.5 h-3.5" />
-            </button>
-          </SahoTooltip>
+              <button
+                type="button"
+                onClick={onShareToRoom}
+                aria-label="Mở cho mọi người"
+                className="h-7 px-2.5 rounded-[7px] bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[11px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 active:scale-95"
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span className="hidden xl:inline">Mở cho mọi người</span>
+              </button>
+            </SahoTooltip>
+          )}
 
-          <SahoTooltip content="Đóng bảng vẽ cho cả phòng" placement="bottom">
+          {viewMode === 'shared-by-me' && (
+            <SahoTooltip
+              content="Ngừng hiển thị cho mọi người, giữ lại làm bảng cá nhân của bạn"
+              placement="bottom"
+            >
+              <button
+                type="button"
+                onClick={onStopSharing}
+                aria-label="Dừng chia sẻ"
+                className="h-7 px-2.5 rounded-[7px] border border-[#0AB185]/45 bg-[rgba(10,177,133,0.10)] hover:bg-[rgba(10,177,133,0.18)] text-[#088E6A] dark:text-emerald-300 text-[11px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 active:scale-95"
+              >
+                <EyeOff className="w-3.5 h-3.5" />
+                <span className="hidden xl:inline">Dừng chia sẻ</span>
+              </button>
+            </SahoTooltip>
+          )}
+
+          {viewMode === 'shared-by-other' && (
+            <>
+              {onSwitchToPersonal && (
+                <SahoTooltip
+                  content="Chuyển sang bảng vẽ cá nhân của riêng bạn"
+                  placement="bottom"
+                >
+                  <button
+                    type="button"
+                    onClick={onSwitchToPersonal}
+                    aria-label="Bảng riêng"
+                    className="h-7 px-2 rounded-[7px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 hover:border-[#1890FF] hover:text-[#1890FF] text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span className="hidden xl:inline">Bảng riêng</span>
+                  </button>
+                </SahoTooltip>
+              )}
+              {canForceStopShare && (
+                <SahoTooltip
+                  content="Tắt chia sẻ bảng vẽ cho cả phòng (Admin)"
+                  placement="bottom"
+                >
+                  <button
+                    type="button"
+                    onClick={onStopSharing}
+                    aria-label="Dừng chia sẻ"
+                    className="h-7 px-2 rounded-[7px] border border-[#FFA940]/50 bg-[rgba(255,169,64,0.12)] hover:bg-[rgba(255,169,64,0.22)] text-[#D46B08] dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+                  >
+                    <EyeOff className="w-3.5 h-3.5" />
+                    <span className="hidden xl:inline">Dừng chia sẻ</span>
+                  </button>
+                </SahoTooltip>
+              )}
+            </>
+          )}
+
+          <SahoTooltip
+            content={
+              viewMode === 'shared-by-me'
+                ? 'Dừng chia sẻ & đóng bảng vẽ'
+                : viewMode === 'shared-by-other'
+                ? 'Ẩn bảng vẽ trên màn hình của bạn'
+                : 'Đóng bảng vẽ cá nhân'
+            }
+            placement="bottom"
+          >
             <button
               type="button"
-              onClick={onCloseForRoom}
-              aria-label="Đóng bảng vẽ"
-              className="h-7 px-2 rounded-[7px] border border-[#FF4D4F]/35 bg-[rgba(255,77,79,0.08)] hover:bg-[#FF4D4F] text-[#FF4D4F] hover:text-white text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer"
+              onClick={onClose}
+              aria-label={viewMode === 'shared-by-other' ? 'Ẩn bảng vẽ' : 'Đóng bảng vẽ'}
+              className="h-7 px-2 rounded-[7px] border border-[#FF4D4F]/35 bg-[rgba(255,77,79,0.08)] hover:bg-[#FF4D4F] text-[#FF4D4F] hover:text-white text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer shrink-0"
             >
               <X className="w-3.5 h-3.5" />
-              <span className="hidden xl:inline">Đóng</span>
+              <span className="hidden xl:inline">
+                {viewMode === 'shared-by-other' ? 'Ẩn' : 'Đóng'}
+              </span>
             </button>
           </SahoTooltip>
         </div>
@@ -2473,14 +2591,14 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
             </button>
           </div>
 
-          {/* Right: Undo / Redo / Clear / More / Close */}
-          <div className="flex items-center gap-1">
+          {/* Right: Undo / Redo / Clear / Share / More / Close */}
+          <div className="flex items-center gap-0.5 sm:gap-1">
             <button
               type="button"
               onClick={handleUndo}
               disabled={undoStack.length === 0}
               aria-label="Hoàn tác"
-              className="w-8 h-8 rounded-[8px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 disabled:opacity-35 flex items-center justify-center cursor-pointer"
+              className="w-7 h-7 sm:w-8 sm:h-8 rounded-[8px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 disabled:opacity-35 flex items-center justify-center cursor-pointer"
             >
               <Undo2 className="w-3.5 h-3.5" />
             </button>
@@ -2489,7 +2607,7 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
               onClick={handleRedo}
               disabled={redoStack.length === 0}
               aria-label="Làm lại"
-              className="w-8 h-8 rounded-[8px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 disabled:opacity-35 flex items-center justify-center cursor-pointer"
+              className="w-7 h-7 sm:w-8 sm:h-8 rounded-[8px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 disabled:opacity-35 flex items-center justify-center cursor-pointer"
             >
               <Redo2 className="w-3.5 h-3.5" />
             </button>
@@ -2498,15 +2616,36 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
               onClick={handleClearBoard}
               disabled={itemsList.length === 0}
               aria-label="Xóa toàn bộ bảng vẽ"
-              className={`h-8 rounded-[8px] border text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition cursor-pointer disabled:opacity-35 ${
+              className={`h-7 sm:h-8 rounded-[8px] border text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition cursor-pointer disabled:opacity-35 ${
                 confirmClear
                   ? 'px-2 bg-[#FF4D4F] border-[#FF4D4F] text-white'
-                  : 'w-8 border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300'
+                  : 'w-7 sm:w-8 border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300'
               }`}
             >
               <Trash2 className="w-3.5 h-3.5" />
               {confirmClear && <span>Xóa?</span>}
             </button>
+            {viewMode === 'personal' && (
+              <button
+                type="button"
+                onClick={onShareToRoom}
+                aria-label="Mở cho mọi người xem"
+                className="w-7 h-7 sm:w-8 sm:h-8 rounded-[8px] border border-[#1890FF]/35 bg-[rgba(24,144,255,0.12)] text-[#1890FF] flex items-center justify-center cursor-pointer"
+              >
+                <Users className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {viewMode === 'shared-by-me' && (
+              <button
+                type="button"
+                onClick={onStopSharing}
+                aria-label="Dừng chia sẻ"
+                className="relative w-7 h-7 sm:w-8 sm:h-8 rounded-[8px] border border-[#0AB185]/45 bg-[rgba(10,177,133,0.14)] text-[#088E6A] dark:text-emerald-300 flex items-center justify-center cursor-pointer"
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-[#0AB185] animate-pulse" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -2514,7 +2653,7 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
                 setShowMobileStylePopover(false);
               }}
               aria-label="Thêm công cụ"
-              className={`w-8 h-8 rounded-[8px] border flex items-center justify-center transition cursor-pointer ${
+              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-[8px] border flex items-center justify-center transition cursor-pointer ${
                 showMobileToolsMenu
                   ? 'border-[#1890FF] bg-[rgba(24,144,255,0.10)] text-[#1890FF]'
                   : 'border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300'
@@ -2524,14 +2663,64 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
             </button>
             <button
               type="button"
-              onClick={onCloseForRoom}
-              aria-label="Đóng bảng vẽ"
-              className="w-8 h-8 rounded-[8px] border border-[#FF4D4F]/35 bg-[rgba(255,77,79,0.08)] text-[#FF4D4F] flex items-center justify-center cursor-pointer"
+              onClick={onClose}
+              aria-label={viewMode === 'shared-by-other' ? 'Ẩn bảng vẽ' : 'Đóng bảng vẽ'}
+              className="w-7 h-7 sm:w-8 sm:h-8 rounded-[8px] border border-[#FF4D4F]/35 bg-[rgba(255,77,79,0.08)] text-[#FF4D4F] flex items-center justify-center cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
+
+        {/* Slim mobile status strip when in shared mode */}
+        {isSharedMode && (
+          <div className="px-2.5 py-1 border-t border-[#E8E9EF] dark:border-[#323438] bg-[#F8FAFC] dark:bg-[#1C1D20] flex items-center justify-between gap-2 text-[11px]">
+            {viewMode === 'shared-by-me' ? (
+              <>
+                <span className="inline-flex items-center gap-1.5 text-[#088E6A] dark:text-emerald-300 font-semibold truncate">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185] animate-pulse shrink-0" />
+                  <span className="truncate">Đang chia sẻ cho cả phòng</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={onStopSharing}
+                  className="h-6 px-2 rounded-[6px] border border-[#0AB185]/45 bg-[rgba(10,177,133,0.10)] text-[#088E6A] dark:text-emerald-300 text-[10.5px] font-semibold shrink-0 cursor-pointer"
+                >
+                  Dừng chia sẻ
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="inline-flex items-center gap-1.5 text-[#1890FF] font-semibold truncate">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#1890FF] shrink-0" />
+                  <span className="truncate">
+                    Đang xem bảng của {openedByName || 'thành viên'}
+                  </span>
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {onSwitchToPersonal && (
+                    <button
+                      type="button"
+                      onClick={onSwitchToPersonal}
+                      className="h-6 px-2 rounded-[6px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 text-[10.5px] font-semibold cursor-pointer"
+                    >
+                      Bảng riêng
+                    </button>
+                  )}
+                  {canForceStopShare && (
+                    <button
+                      type="button"
+                      onClick={onStopSharing}
+                      className="h-6 px-2 rounded-[6px] border border-[#FFA940]/50 bg-[rgba(255,169,64,0.12)] text-[#D46B08] dark:text-amber-300 text-[10.5px] font-semibold cursor-pointer"
+                    >
+                      Dừng
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
 
         {/* Mobile inline Color & Stroke Width row */}
         {showMobileStylePopover && (
@@ -2733,16 +2922,68 @@ export const MeetingWhiteboard: React.FC<MeetingWhiteboardProps> = ({
                   <span>{isInFullscreen ? 'Thu nhỏ' : 'Toàn màn'}</span>
                 </button>
               )}
+              {viewMode === 'personal' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileToolsMenu(false);
+                    onShareToRoom();
+                  }}
+                  className="h-7 px-2.5 rounded-[7px] bg-[#1890FF] text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Mở cho mọi người xem</span>
+                </button>
+              )}
+              {viewMode === 'shared-by-me' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileToolsMenu(false);
+                    onStopSharing();
+                  }}
+                  className="h-7 px-2.5 rounded-[7px] border border-[#0AB185]/45 bg-[rgba(10,177,133,0.10)] text-[#088E6A] dark:text-emerald-300 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <EyeOff className="w-3.5 h-3.5" />
+                  <span>Dừng chia sẻ cả phòng</span>
+                </button>
+              )}
+              {viewMode === 'shared-by-other' && onSwitchToPersonal && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileToolsMenu(false);
+                    onSwitchToPersonal();
+                  }}
+                  className="h-7 px-2.5 rounded-[7px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Chuyển sang bảng riêng</span>
+                </button>
+              )}
+              {viewMode === 'shared-by-other' && canForceStopShare && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileToolsMenu(false);
+                    onStopSharing();
+                  }}
+                  className="h-7 px-2.5 rounded-[7px] border border-[#FFA940]/50 bg-[rgba(255,169,64,0.12)] text-[#D46B08] dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <EyeOff className="w-3.5 h-3.5" />
+                  <span>Dừng chia sẻ</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
                   setShowMobileToolsMenu(false);
-                  onHideLocally();
+                  onClose();
                 }}
-                className="h-7 px-2.5 rounded-[7px] border border-[#E8E9EF] dark:border-[#3C4043] bg-white dark:bg-[#292A2D] text-[#5B6070] dark:text-slate-300 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                className="h-7 px-2.5 rounded-[7px] border border-[#FF4D4F]/35 bg-[rgba(255,77,79,0.08)] text-[#FF4D4F] text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <EyeOff className="w-3.5 h-3.5" />
-                <span>Ẩn riêng</span>
+                <X className="w-3.5 h-3.5" />
+                <span>{viewMode === 'shared-by-other' ? 'Ẩn bảng' : 'Đóng bảng'}</span>
               </button>
             </div>
           </div>

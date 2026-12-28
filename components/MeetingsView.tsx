@@ -35,6 +35,7 @@ import { UserAvatar } from './common/UserAvatar';
 import { MentionInput } from './common/MentionInput';
 import { ChatLinkMetadataCard, extractUniqueUrls } from './common/ChatLinkMetadataCard';
 import { SahoStatusTag, SahoToggle, SahoTooltip } from './common/SahoControls';
+import { sahoToast } from './common/SahoToast';
 import { Modal } from './common/Modal';
 import { Dropdown } from './common/Dropdown';
 import { ActionMenu, ActionMenuItem } from './common/ActionMenu';
@@ -622,7 +623,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
   const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
-  const [isWhiteboardHiddenLocally, setIsWhiteboardHiddenLocally] = useState(false);
+  const [isPersonalWhiteboardOpen, setIsPersonalWhiteboardOpen] = useState(false);
+  const [isSharedWhiteboardHiddenLocally, setIsSharedWhiteboardHiddenLocally] = useState(false);
+  const [preferPersonalWhileShared, setPreferPersonalWhileShared] = useState(false);
+  const lastWhiteboardShareToggleAtRef = useRef<number>(0);
+  const lastSeenWbOpenedAtRef = useRef<number | undefined>(undefined);
   const [isBottomStripCollapsed, setIsBottomStripCollapsed] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [localNotesDraft, setLocalNotesDraft] = useState('');
@@ -669,10 +674,28 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     return map;
   }, [milestones]);
 
-  // Reset local whiteboard dismiss when switching rooms or when a new whiteboard session is opened
+  // Reset local whiteboard states when switching rooms
   useEffect(() => {
-    setIsWhiteboardHiddenLocally(false);
-  }, [activeRoomId, activeRoom?.whiteboardMeta?.openedAt]);
+    setIsPersonalWhiteboardOpen(false);
+    setIsSharedWhiteboardHiddenLocally(false);
+    setPreferPersonalWhileShared(false);
+    lastSeenWbOpenedAtRef.current = undefined;
+  }, [activeRoomId]);
+
+  // Show shared whiteboard to everyone when a user newly clicks "Mở cho mọi người"
+  useEffect(() => {
+    const wbMeta = activeRoom?.whiteboardMeta;
+    const openedAt = wbMeta?.openedAt;
+    if (!wbMeta?.isOpen || !openedAt) return;
+    if (lastSeenWbOpenedAtRef.current === openedAt) return;
+    const isInitialMountForRoom = lastSeenWbOpenedAtRef.current === undefined;
+    lastSeenWbOpenedAtRef.current = openedAt;
+    setIsSharedWhiteboardHiddenLocally(false);
+    setPreferPersonalWhileShared(false);
+    if (!isInitialMountForRoom) {
+      setPinnedPeerId(null);
+    }
+  }, [activeRoom?.whiteboardMeta?.isOpen, activeRoom?.whiteboardMeta?.openedAt]);
 
   // Handle deep-link `/meetings/:roomId` (and reset guard whenever initialRoomId clears)
   useEffect(() => {
@@ -1510,20 +1533,89 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       ? participantsList.find((p) => p.peerId === pinnedPeerId) || null
       : null;
 
-    const isRoomWhiteboardOpen = Boolean(activeRoom.whiteboardMeta?.isOpen);
-    const isWhiteboardVisible =
-      isRoomWhiteboardOpen && !isWhiteboardHiddenLocally && !pinnedPeer;
+    const mySafeAccountKey = (currentUser?.account || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[.#$/\[\]]/g, '_');
 
-    const handleToggleWhiteboardDock = async () => {
-      if (!isRoomWhiteboardOpen) {
-        setPinnedPeerId(null);
-        setIsWhiteboardHiddenLocally(false);
-        await setRoomWhiteboardOpen(true);
-      } else if (isWhiteboardHiddenLocally || pinnedPeer) {
-        setPinnedPeerId(null);
-        setIsWhiteboardHiddenLocally(false);
+    const wbMeta = activeRoom.whiteboardMeta;
+    const isRoomWhiteboardOpen = Boolean(wbMeta?.isOpen);
+    const isMySharedWhiteboard =
+      isRoomWhiteboardOpen &&
+      Boolean(wbMeta?.openedByAccount) &&
+      Boolean(currentUser?.account) &&
+      wbMeta!.openedByAccount!.trim().toLowerCase() ===
+        currentUser!.account.trim().toLowerCase();
+
+    const activeWhiteboardView: 'none' | 'personal' | 'shared-by-me' | 'shared-by-other' = pinnedPeer
+      ? 'none'
+      : isMySharedWhiteboard
+      ? 'shared-by-me'
+      : isRoomWhiteboardOpen && !isSharedWhiteboardHiddenLocally && !preferPersonalWhileShared
+      ? 'shared-by-other'
+      : isPersonalWhiteboardOpen
+      ? 'personal'
+      : 'none';
+
+    const isWhiteboardVisible = activeWhiteboardView !== 'none';
+    const activeBoardOwnerKey =
+      activeWhiteboardView === 'shared-by-other'
+        ? wbMeta?.boardOwnerKey || undefined
+        : mySafeAccountKey || undefined;
+
+    const handleShareWhiteboardToRoom = async () => {
+      const now = Date.now();
+      if (now - lastWhiteboardShareToggleAtRef.current < 2500) {
+        sahoToast.info('Vui lòng đợi vài giây trước khi chia sẻ lại bảng vẽ');
+        return;
+      }
+      lastWhiteboardShareToggleAtRef.current = now;
+      setPinnedPeerId(null);
+      setPreferPersonalWhileShared(false);
+      setIsPersonalWhiteboardOpen(true);
+      await setRoomWhiteboardOpen(true, mySafeAccountKey);
+      sahoToast.success('Đã mở bảng vẽ cho mọi người trong phòng cùng xem');
+    };
+
+    const handleStopSharingWhiteboard = async () => {
+      if (isMySharedWhiteboard) {
+        setIsPersonalWhiteboardOpen(true);
+        await setRoomWhiteboardOpen(false);
+        sahoToast.info('Đã dừng chia sẻ — bảng vẽ chuyển về chế độ cá nhân');
       } else {
         await setRoomWhiteboardOpen(false);
+        sahoToast.info('Đã tắt chia sẻ bảng vẽ cho cả phòng');
+      }
+    };
+
+    const handleCloseWhiteboard = async () => {
+      if (activeWhiteboardView === 'personal') {
+        setIsPersonalWhiteboardOpen(false);
+      } else if (activeWhiteboardView === 'shared-by-me') {
+        setIsPersonalWhiteboardOpen(false);
+        await setRoomWhiteboardOpen(false);
+      } else if (activeWhiteboardView === 'shared-by-other') {
+        setIsSharedWhiteboardHiddenLocally(true);
+      }
+    };
+
+    const handleToggleWhiteboardDock = async () => {
+      if (activeWhiteboardView === 'personal') {
+        setIsPersonalWhiteboardOpen(false);
+      } else if (activeWhiteboardView === 'shared-by-me') {
+        setIsPersonalWhiteboardOpen(false);
+        await setRoomWhiteboardOpen(false);
+      } else if (activeWhiteboardView === 'shared-by-other') {
+        setIsSharedWhiteboardHiddenLocally(true);
+        setIsPersonalWhiteboardOpen(false);
+      } else {
+        setPinnedPeerId(null);
+        if (isRoomWhiteboardOpen && !isMySharedWhiteboard) {
+          setIsSharedWhiteboardHiddenLocally(false);
+          setPreferPersonalWhileShared(false);
+        } else {
+          setIsPersonalWhiteboardOpen(true);
+        }
       }
     };
 
@@ -1982,21 +2074,27 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               </button>
             </SahoTooltip>
 
-            {isRoomWhiteboardOpen && !isWhiteboardVisible && (
-              <SahoTooltip content="Quay lại xem bảng vẽ chung đang mở" placement="bottom">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPinnedPeerId(null);
-                    setIsWhiteboardHiddenLocally(false);
-                  }}
-                  className="h-7 px-2.5 rounded-[6px] bg-[rgba(24,144,255,0.12)] hover:bg-[rgba(24,144,255,0.2)] border border-[#1890FF]/35 text-[#1890FF] text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+            {isRoomWhiteboardOpen &&
+              !isMySharedWhiteboard &&
+              activeWhiteboardView !== 'shared-by-other' && (
+                <SahoTooltip
+                  content={`Quay lại xem bảng vẽ của ${wbMeta?.openedByName || 'phòng'}`}
+                  placement="bottom"
                 >
-                  <PenTool className="w-3 h-3" />
-                  <span>Bảng vẽ đang mở · Xem</span>
-                </button>
-              </SahoTooltip>
-            )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPinnedPeerId(null);
+                      setIsSharedWhiteboardHiddenLocally(false);
+                      setPreferPersonalWhileShared(false);
+                    }}
+                    className="h-7 px-2.5 rounded-[6px] bg-[rgba(24,144,255,0.12)] hover:bg-[rgba(24,144,255,0.2)] border border-[#1890FF]/35 text-[#1890FF] text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    <PenTool className="w-3 h-3" />
+                    <span>Bảng vẽ của {wbMeta?.openedByName || 'phòng'} · Xem</span>
+                  </button>
+                </SahoTooltip>
+              )}
 
             {(activeRoomSchedule || activeBookedWaitingSchedule) && (() => {
               const displaySched = activeRoomSchedule || activeBookedWaitingSchedule!;
@@ -2149,19 +2247,27 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                   onPointerMove={handleFullscreenPointerMove}
                   className="relative flex-1 min-h-0 flex flex-col gap-2.5"
                 >
-                  {/* MAIN STAGE: Collaborative Whiteboard OR Adaptive Bento Grid */}
-                  {isWhiteboardVisible && currentUser && myPeerId ? (
+                  {/* MAIN STAGE: Personal / Shared Whiteboard OR Adaptive Bento Grid */}
+                  {activeWhiteboardView !== 'none' && currentUser && myPeerId ? (
                     <MeetingWhiteboard
                       roomId={activeRoom.id}
                       roomTitle={activeRoom.title}
                       myPeerId={myPeerId}
                       currentUserAccount={currentUser.account}
                       currentUserName={currentUser.name || currentUser.account}
-                      openedByName={activeRoom.whiteboardMeta?.openedByName}
+                      boardOwnerKey={activeBoardOwnerKey}
+                      viewMode={activeWhiteboardView}
+                      openedByName={wbMeta?.openedByName}
+                      canForceStopShare={currentUser.role === 'Admin'}
                       isInFullscreen={isInFullscreen}
                       onToggleFullscreen={handleToggleFullscreen}
-                      onHideLocally={() => setIsWhiteboardHiddenLocally(true)}
-                      onCloseForRoom={() => setRoomWhiteboardOpen(false)}
+                      onClose={handleCloseWhiteboard}
+                      onShareToRoom={handleShareWhiteboardToRoom}
+                      onStopSharing={handleStopSharingWhiteboard}
+                      onSwitchToPersonal={() => {
+                        setPreferPersonalWhileShared(true);
+                        setIsPersonalWhiteboardOpen(true);
+                      }}
                     />
                   ) : (
                   <motion.div
@@ -2787,11 +2893,15 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                         {/* Whiteboard toggle in Fullscreen Dock */}
                         <SahoTooltip
                           content={
-                            isWhiteboardVisible
-                              ? 'Đóng bảng vẽ chung'
-                              : isRoomWhiteboardOpen
-                              ? 'Hiện lại bảng vẽ đang mở'
-                              : 'Mở bảng vẽ phác thảo'
+                            activeWhiteboardView === 'shared-by-me'
+                              ? 'Dừng chia sẻ & đóng bảng vẽ'
+                              : activeWhiteboardView === 'shared-by-other'
+                              ? 'Ẩn bảng vẽ đang chia sẻ'
+                              : activeWhiteboardView === 'personal'
+                              ? 'Đóng bảng vẽ cá nhân'
+                              : isRoomWhiteboardOpen && !isMySharedWhiteboard
+                              ? `Xem bảng vẽ của ${wbMeta?.openedByName || 'phòng'}`
+                              : 'Mở bảng vẽ cá nhân'
                           }
                           placement="top"
                         >
@@ -2799,13 +2909,18 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                             type="button"
                             onClick={handleToggleWhiteboardDock}
                             aria-label="Bảng vẽ phác thảo"
-                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
-                              isRoomWhiteboardOpen
+                            className={`relative w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
+                              isWhiteboardVisible || isRoomWhiteboardOpen
                                 ? 'bg-[rgba(24,144,255,0.14)] border-[#1890FF]/45 text-[#1890FF]'
                                 : 'bg-[#F3F4F7] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-100 hover:border-[#1890FF] hover:text-[#1890FF]'
                             }`}
                           >
                             <PenTool className="w-4 h-4" />
+                            {isRoomWhiteboardOpen &&
+                              !isMySharedWhiteboard &&
+                              activeWhiteboardView !== 'shared-by-other' && (
+                                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#1890FF] ring-2 ring-white dark:ring-slate-900" />
+                              )}
                           </button>
                         </SahoTooltip>
 
@@ -3305,14 +3420,18 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                 </SahoTooltip>
               </div>
 
-              {/* 5b. Collaborative Whiteboard toggle */}
+              {/* 5b. Personal / Shared Whiteboard toggle */}
               <SahoTooltip
                 content={
-                  isWhiteboardVisible
-                    ? 'Đóng bảng vẽ chung'
-                    : isRoomWhiteboardOpen
-                    ? 'Hiện lại bảng vẽ đang mở'
-                    : 'Mở bảng vẽ phác thảo'
+                  activeWhiteboardView === 'shared-by-me'
+                    ? 'Dừng chia sẻ & đóng bảng vẽ'
+                    : activeWhiteboardView === 'shared-by-other'
+                    ? 'Ẩn bảng vẽ đang chia sẻ'
+                    : activeWhiteboardView === 'personal'
+                    ? 'Đóng bảng vẽ cá nhân'
+                    : isRoomWhiteboardOpen && !isMySharedWhiteboard
+                    ? `Xem bảng vẽ của ${wbMeta?.openedByName || 'phòng'}`
+                    : 'Mở bảng vẽ cá nhân'
                 }
                 placement="top"
               >
@@ -3321,15 +3440,17 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                   onClick={handleToggleWhiteboardDock}
                   aria-label="Bảng vẽ phác thảo"
                   className={`relative w-10 h-10 rounded-full flex items-center justify-center border transition cursor-pointer active:scale-95 ${
-                    isRoomWhiteboardOpen
+                    isWhiteboardVisible || isRoomWhiteboardOpen
                       ? 'bg-[rgba(24,144,255,0.14)] border-[#1890FF]/45 text-[#1890FF]'
                       : 'bg-[#F8FAFB] dark:bg-slate-800 border-[#E8E9EF] dark:border-slate-700 text-[#1D202A] dark:text-slate-200 hover:border-[#1890FF] hover:text-[#1890FF]'
                   }`}
                 >
                   <PenTool className="w-4 h-4" />
-                  {isRoomWhiteboardOpen && !isWhiteboardVisible && (
-                    <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#1890FF] ring-2 ring-white dark:ring-slate-900" />
-                  )}
+                  {isRoomWhiteboardOpen &&
+                    !isMySharedWhiteboard &&
+                    activeWhiteboardView !== 'shared-by-other' && (
+                      <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#1890FF] ring-2 ring-white dark:ring-slate-900" />
+                    )}
                 </button>
               </SahoTooltip>
 

@@ -121,6 +121,8 @@ export interface MeetingSummaryRecord {
 
 export interface MeetingWhiteboardMeta {
   isOpen: boolean;
+  /** Safe account key owning the board currently shared to the room (falls back to legacy shared path if omitted) */
+  boardOwnerKey?: string;
   openedByAccount?: string;
   openedByName?: string;
   openedAt?: number;
@@ -250,6 +252,12 @@ export interface MeetingScheduleRecord {
   isPrivate?: boolean;
   autoRecordMeetingNote?: boolean;
   autoCreateMeetingTasks?: boolean;
+  /** True nếu gửi lời mời lịch chuẩn iCalendar (.ics) qua email cho thành viên được mời */
+  sendCalendarInvite?: boolean;
+  /** Bộ đếm RFC 5545 SEQUENCE để Google Calendar cập nhật / hủy đúng sự kiện cũ */
+  calendarSequence?: number;
+  /** Event ID trả về từ Google Calendar API (Cách B) để PATCH / DELETE đúng lịch */
+  googleCalendarEventId?: string;
   createdByAccount: string;
   createdByName: string;
   createdAt: number;
@@ -320,6 +328,32 @@ function getScheduleWindowMs(dateKey: string, startTime: string, endTime: string
     endMs = startMs + 60 * 60_000;
   }
   return { startMs, endMs };
+}
+
+/**
+ * Returns true if a one-time meeting schedule has already finished (either explicitly completed
+ * or past its scheduled end time and not actively running overtime).
+ * Recurring schedules (weekly/monthly) always have future occurrences so they return false.
+ */
+export function isMeetingScheduleEnded(
+  schedule: MeetingScheduleRecord | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!schedule || schedule.recurrence !== 'one-time') return false;
+  const occ = schedule.completedOccurrences?.[schedule.date];
+  if (occ?.status === 'completed') return true;
+  if (
+    Object.values(schedule.completedOccurrences || {}).some(
+      (o) => o?.status === 'completed'
+    )
+  ) {
+    return true;
+  }
+  const win = getScheduleWindowMs(schedule.date, schedule.startTime, schedule.endTime);
+  if (!win) return false;
+  const MAX_OVERTIME_MS = 4 * 60 * 60_000;
+  if (nowMs > win.endMs + MAX_OVERTIME_MS) return true;
+  return nowMs >= win.endMs && occ?.status !== 'in-progress';
 }
 
 function isSameRoomForSummaryAndSchedule(

@@ -53,6 +53,7 @@ import {
   MeetingScheduleAttendee,
   MeetingScheduleOccurrenceState,
   MeetingRecurrence,
+  MeetingWhiteboardMeta,
   getMeetingDateKey,
   doesScheduleOccurOnDate,
   findMatchingSummaryForSchedule,
@@ -60,6 +61,7 @@ import {
   getActiveScheduleForRoom,
   getBookedWaitingScheduleForRoom,
   getActivePrivateScheduleForRoom,
+  isMeetingScheduleEnded,
   ActiveRoomScheduleMatch,
   BOOKED_EARLY_WAIT_MINUTES,
   canUserSeeMeetingSchedule,
@@ -138,6 +140,7 @@ export interface CreateMeetingScheduleInput {
   isPrivate?: boolean;
   autoRecordMeetingNote?: boolean;
   autoCreateMeetingTasks?: boolean;
+  sendCalendarInvite?: boolean;
 }
 
 interface MeetingContextValue {
@@ -259,7 +262,7 @@ interface MeetingContextValue {
   editChatMessage: (messageId: string, newText: string) => Promise<void>;
   deleteChatMessage: (messageId: string) => Promise<void>;
   updateSharedNotes: (notes: string) => void;
-  setRoomWhiteboardOpen: (open: boolean) => Promise<void>;
+  setRoomWhiteboardOpen: (open: boolean, boardOwnerKey?: string) => Promise<void>;
   startLocalRecording: (options?: StartLocalRecordingOptions) => Promise<void>;
   stopLocalRecording: () => void;
   toggleAiAudioCapture: () => Promise<'started' | 'stopped-with-audio' | 'stopped-empty'>;
@@ -1560,6 +1563,18 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             item.autoCreateMeetingTasks !== undefined
               ? Boolean(item.autoCreateMeetingTasks)
               : undefined,
+          sendCalendarInvite:
+            item.sendCalendarInvite !== undefined
+              ? Boolean(item.sendCalendarInvite)
+              : undefined,
+          calendarSequence:
+            item.calendarSequence !== undefined
+              ? Number(item.calendarSequence || 0)
+              : undefined,
+          googleCalendarEventId:
+            typeof item.googleCalendarEventId === 'string'
+              ? item.googleCalendarEventId
+              : undefined,
           isSystemWeeklyRoleMeeting:
             item.isSystemWeeklyRoleMeeting !== undefined
               ? Boolean(item.isSystemWeeklyRoleMeeting)
@@ -1814,6 +1829,15 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           existing?.autoCreateMeetingTasks !== undefined
             ? Boolean(existing.autoCreateMeetingTasks)
             : false,
+        sendCalendarInvite:
+          existing?.sendCalendarInvite !== undefined
+            ? Boolean(existing.sendCalendarInvite)
+            : false,
+        calendarSequence:
+          existing?.calendarSequence !== undefined
+            ? Number(existing.calendarSequence || 0)
+            : 0,
+        googleCalendarEventId: existing?.googleCalendarEventId,
         createdByAccount: existing?.createdByAccount || 'system',
         createdByName: existing?.createdByName || 'Hệ thống (Admin)',
         createdAt: existing?.createdAt || 0,
@@ -1854,6 +1878,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         isPrivate: Boolean(item.isPrivate),
         autoRecordMeetingNote: Boolean(item.autoRecordMeetingNote),
         autoCreateMeetingTasks: Boolean(item.autoCreateMeetingTasks),
+        sendCalendarInvite: Boolean(item.sendCalendarInvite),
+        calendarSequence: Number(item.calendarSequence || 0),
+        googleCalendarEventId:
+          typeof item.googleCalendarEventId === 'string'
+            ? item.googleCalendarEventId
+            : undefined,
         completedOccurrences: item.completedOccurrences,
         isSystemWeeklyRoleMeeting: Boolean(item.isSystemWeeklyRoleMeeting),
         roleCode: item.roleCode,
@@ -4697,11 +4727,31 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       } catch {}
 
       // Auto-close the collaborative whiteboard once the last participant leaves the room
+      // or when the user currently presenting/sharing the whiteboard leaves the room.
       if (remainingOtherPeersCount === 0) {
         update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/whiteboardMeta`), {
           isOpen: false,
           updatedAt: leaveNow,
         }).catch(() => {});
+      } else if (currentUser?.account) {
+        const myAccLower = currentUser.account.trim().toLowerCase();
+        get(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/whiteboardMeta`))
+          .then((snap) => {
+            const meta = snap.val() as MeetingWhiteboardMeta | null;
+            if (
+              meta?.isOpen &&
+              meta.openedByAccount?.trim().toLowerCase() === myAccLower
+            ) {
+              return update(
+                ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/whiteboardMeta`),
+                {
+                  isOpen: false,
+                  updatedAt: Date.now(),
+                }
+              );
+            }
+          })
+          .catch(() => {});
       }
 
       if (activeSched) {
@@ -6712,14 +6762,18 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const setRoomWhiteboardOpen = useCallback(
-    async (open: boolean) => {
+    async (open: boolean, boardOwnerKey?: string) => {
       const rId = activeRoomIdRef.current;
       if (!rId || !currentUser) return;
       const now = Date.now();
+      const safeOwnerKey =
+        boardOwnerKey ||
+        currentUser.account.trim().toLowerCase().replace(/[.#$/\[\]]/g, '_');
       await update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/whiteboardMeta`), {
         isOpen: open,
         ...(open
           ? {
+              boardOwnerKey: safeOwnerKey,
               openedByAccount: currentUser.account,
               openedByName: currentUser.name || currentUser.account,
               openedAt: now,
@@ -7645,6 +7699,136 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     await remove(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`));
   }, []);
 
+  const dispatchCalendarInviteEmail = useCallback(
+    async (params: {
+      action: 'request' | 'cancel';
+      isUpdate?: boolean;
+      record: MeetingScheduleRecord;
+      overrideAccounts?: string[];
+      sequence: number;
+    }) => {
+      const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      const targetAccounts = params.overrideAccounts ?? params.record.invitedAccounts ?? [];
+      if (targetAccounts.length === 0) return;
+
+      const userByLower = new Map<string, { email?: string; name?: string }>();
+      (usersRef.current || []).forEach((u) => {
+        if (u?.account) {
+          userByLower.set(u.account.trim().toLowerCase(), u);
+        }
+      });
+
+      const attendees: Array<{ email: string; name: string }> = [];
+      const seenEmails = new Set<string>();
+      targetAccounts.forEach((acc) => {
+        const cleanAcc = String(acc || '').trim().toLowerCase();
+        if (!cleanAcc) return;
+        const matched = userByLower.get(cleanAcc);
+        const email = String(matched?.email || '').trim().toLowerCase();
+        if (!email || !EMAIL_RE.test(email) || seenEmails.has(email)) return;
+        seenEmails.add(email);
+        attendees.push({
+          email,
+          name: matched?.name || acc,
+        });
+      });
+
+      if (attendees.length === 0) {
+        if (params.action === 'request') {
+          sahoToast.warning(
+            'Chưa gửi được lời mời Google Calendar',
+            'Các thành viên được mời chưa có địa chỉ email hợp lệ trong hồ sơ.'
+          );
+        }
+        return;
+      }
+
+      const siteUrl =
+        typeof window !== 'undefined' &&
+        window.location.hostname !== 'localhost' &&
+        window.location.hostname !== '127.0.0.1'
+          ? window.location.origin
+          : 'https://www.sahotask.site';
+
+      try {
+        const res = await fetch('/api/meetings/calendar-invite', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: params.action,
+            isUpdate: Boolean(params.isUpdate),
+            scheduleId: params.record.id,
+            googleCalendarEventId: params.record.googleCalendarEventId,
+            sequence: params.sequence,
+            topic: params.record.topic,
+            date: params.record.date,
+            startTime: params.record.startTime,
+            endTime: params.record.endTime,
+            recurrence: params.record.recurrence,
+            roomId: params.record.roomId,
+            roomTitle: params.record.roomTitle,
+            description: params.record.description || '',
+            organizerName:
+              params.record.createdByName || currentUser?.name || currentUser?.account || 'Saho Task',
+            organizerAccount: params.record.createdByAccount || currentUser?.account || '',
+            attendees,
+            siteUrl,
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.success) {
+          // Persist Google Calendar Event ID so future updates / deletes PATCH / DELETE the exact event
+          if (
+            data.googleCalendarEventId &&
+            typeof data.googleCalendarEventId === 'string' &&
+            data.googleCalendarEventId !== params.record.googleCalendarEventId
+          ) {
+            update(
+              ref(database, `${MEETINGS_ROOT_NODE}/schedules/${params.record.id}`),
+              { googleCalendarEventId: data.googleCalendarEventId }
+            ).catch(() => {});
+          }
+
+          const count = Number(data.sentCount || attendees.length);
+          const viaGcal = data.provider === 'google-calendar';
+          if (params.action === 'cancel') {
+            sahoToast.success(
+              'Đã hủy lịch họp trên Google Calendar',
+              `Đã thông báo hủy lịch tới ${count} thành viên.`
+            );
+          } else if (params.isUpdate) {
+            sahoToast.success(
+              'Đã cập nhật lời mời Google Calendar',
+              `Đã gửi bản cập nhật lịch họp tới ${count} thành viên.`
+            );
+          } else {
+            sahoToast.success(
+              'Đã gửi lời mời Google Calendar',
+              viaGcal
+                ? `Đã tạo sự kiện trên Google Calendar và mời ${count} thành viên.`
+                : `Đã gửi lịch họp tới ${count} thành viên qua email.`
+            );
+          }
+        } else if (data?.code === 'NO_VALID_EMAILS') {
+          if (params.action === 'request') {
+            sahoToast.warning('Chưa gửi được lời mời lịch', data.error || 'Thiếu email hợp lệ.');
+          }
+        } else {
+          sahoToast.warning(
+            'Chưa gửi được lời mời Google Calendar',
+            data?.error || 'Không thể gửi email lời mời lịch lúc này.'
+          );
+        }
+      } catch {
+        sahoToast.warning(
+          'Chưa gửi được lời mời Google Calendar',
+          'Lỗi kết nối khi gửi email lời mời lịch.'
+        );
+      }
+    },
+    [currentUser?.name, currentUser?.account]
+  );
+
   const createSchedule = useCallback(
     async (input: CreateMeetingScheduleInput): Promise<MeetingScheduleRecord | null> => {
       if (!currentUser || !canUseMeetings) return null;
@@ -7666,6 +7850,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         isPrivate: Boolean(input.isPrivate),
         autoRecordMeetingNote: Boolean(input.autoRecordMeetingNote),
         autoCreateMeetingTasks: Boolean(input.autoCreateMeetingTasks),
+        sendCalendarInvite: Boolean(input.sendCalendarInvite),
+        calendarSequence: 0,
         createdByAccount: currentUser.account,
         createdByName: currentUser.name || currentUser.account,
         createdAt: Date.now(),
@@ -7707,9 +7893,18 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }).catch(() => {});
       });
 
+      // Fire-and-forget RFC 5545 .ics calendar invite via SMTP (never blocks schedule save)
+      if (record.sendCalendarInvite && record.invitedAccounts.length > 0) {
+        void dispatchCalendarInviteEmail({
+          action: 'request',
+          record,
+          sequence: 0,
+        });
+      }
+
       return record;
     },
-    [currentUser, canUseMeetings, dbRoomsMap]
+    [currentUser, canUseMeetings, dbRoomsMap, dispatchCalendarInviteEmail]
   );
 
   const updateSchedule = useCallback(
@@ -7728,6 +7923,52 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         sahoToast.error('Chỉ Admin mới có quyền chỉnh sửa lịch họp định kỳ Chủ nhật.');
         return false;
       }
+
+      const prevSendInvite = Boolean(existingTarget?.sendCalendarInvite);
+      const nextSendInvite =
+        updates.sendCalendarInvite !== undefined
+          ? Boolean(updates.sendCalendarInvite)
+          : prevSendInvite;
+
+      const prevInvitedNormalized = (existingTarget?.invitedAccounts || []).map((a) =>
+        a.trim().toLowerCase()
+      );
+      const nextInvitedList =
+        updates.invitedAccounts !== undefined
+          ? Array.from(new Set(updates.invitedAccounts.filter(Boolean)))
+          : existingTarget?.invitedAccounts || [];
+      const nextInvitedNormalized = nextInvitedList.map((a) => a.trim().toLowerCase());
+      const removedAccounts = (existingTarget?.invitedAccounts || []).filter(
+        (a) => !nextInvitedNormalized.includes(a.trim().toLowerCase())
+      );
+
+      const coreFieldsChanged = Boolean(
+        existingTarget &&
+          ((updates.topic !== undefined && updates.topic.trim() !== existingTarget.topic) ||
+            (updates.date !== undefined && updates.date !== existingTarget.date) ||
+            (updates.startTime !== undefined && updates.startTime !== existingTarget.startTime) ||
+            (updates.endTime !== undefined && updates.endTime !== existingTarget.endTime) ||
+            (updates.recurrence !== undefined && updates.recurrence !== existingTarget.recurrence) ||
+            (updates.roomId !== undefined && updates.roomId !== existingTarget.roomId) ||
+            (updates.description !== undefined &&
+              updates.description.trim() !== (existingTarget.description || '').trim()) ||
+            (updates.invitedAccounts !== undefined &&
+              JSON.stringify([...prevInvitedNormalized].sort()) !==
+                JSON.stringify([...nextInvitedNormalized].sort())))
+      );
+
+      const shouldSendRequest =
+        nextSendInvite && existingTarget && (coreFieldsChanged || !prevSendInvite);
+      // When backed by Google Calendar API (googleCalendarEventId exists), PATCH with the new attendees
+      // list already notifies removed attendees automatically — only send a manual cancel on legacy SMTP .ics.
+      const shouldSendCancelToRemoved =
+        prevSendInvite &&
+        removedAccounts.length > 0 &&
+        !existingTarget?.googleCalendarEventId;
+      const nextSequence =
+        shouldSendRequest || shouldSendCancelToRemoved
+          ? (existingTarget?.calendarSequence ?? 0) + 1
+          : existingTarget?.calendarSequence ?? 0;
 
       const payload: Record<string, any> = {
         updatedAt: Date.now(),
@@ -7757,11 +7998,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           updates.autoCreateMeetingTasks !== undefined
             ? Boolean(updates.autoCreateMeetingTasks)
             : Boolean(existingTarget.autoCreateMeetingTasks);
+        payload.sendCalendarInvite = nextSendInvite;
+        payload.calendarSequence = nextSequence;
         payload.createdByAccount = existingTarget.createdByAccount || 'system';
         payload.createdByName = existingTarget.createdByName || 'Hệ thống (Admin)';
         payload.createdAt = existingTarget.createdAt || Date.now();
         if (updates.invitedAccounts !== undefined) {
-          payload.invitedAccounts = Array.from(new Set(updates.invitedAccounts.filter(Boolean)));
+          payload.invitedAccounts = nextInvitedList;
           payload.customInvitedAccounts = true;
         }
       } else {
@@ -7774,7 +8017,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (updates.roomTitle !== undefined) payload.roomTitle = updates.roomTitle;
         if (updates.description !== undefined) payload.description = updates.description.trim();
         if (updates.invitedAccounts !== undefined) {
-          payload.invitedAccounts = Array.from(new Set(updates.invitedAccounts.filter(Boolean)));
+          payload.invitedAccounts = nextInvitedList;
         }
         if (updates.isPrivate !== undefined) {
           payload.isPrivate = Boolean(updates.isPrivate);
@@ -7785,11 +8028,51 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (updates.autoCreateMeetingTasks !== undefined) {
           payload.autoCreateMeetingTasks = Boolean(updates.autoCreateMeetingTasks);
         }
+        if (updates.sendCalendarInvite !== undefined) {
+          payload.sendCalendarInvite = nextSendInvite;
+        }
+        if (shouldSendRequest || shouldSendCancelToRemoved) {
+          payload.calendarSequence = nextSequence;
+        }
       }
       await update(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`), payload);
+
+      if (existingTarget && (shouldSendRequest || shouldSendCancelToRemoved)) {
+        const mergedRecord: MeetingScheduleRecord = {
+          ...existingTarget,
+          topic: (updates.topic ?? existingTarget.topic).trim(),
+          date: updates.date ?? existingTarget.date,
+          startTime: updates.startTime ?? existingTarget.startTime,
+          endTime: updates.endTime ?? existingTarget.endTime,
+          recurrence: updates.recurrence ?? existingTarget.recurrence,
+          roomId: updates.roomId ?? existingTarget.roomId,
+          roomTitle: updates.roomTitle ?? existingTarget.roomTitle,
+          description: (updates.description ?? existingTarget.description ?? '').trim(),
+          invitedAccounts: nextInvitedList,
+          sendCalendarInvite: nextSendInvite,
+          calendarSequence: nextSequence,
+        };
+        if (shouldSendRequest && mergedRecord.invitedAccounts.length > 0) {
+          void dispatchCalendarInviteEmail({
+            action: 'request',
+            isUpdate: prevSendInvite,
+            record: mergedRecord,
+            sequence: nextSequence,
+          });
+        }
+        if (shouldSendCancelToRemoved) {
+          void dispatchCalendarInviteEmail({
+            action: 'cancel',
+            record: mergedRecord,
+            overrideAccounts: removedAccounts,
+            sequence: nextSequence,
+          });
+        }
+      }
+
       return true;
     },
-    [currentUser, canUseMeetings]
+    [currentUser, canUseMeetings, dispatchCalendarInviteEmail]
   );
 
   const deleteSchedule = useCallback(
@@ -7810,9 +8093,20 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           true
         );
       }
+      const shouldSendCancelInvite =
+        Boolean(existingTarget?.sendCalendarInvite) &&
+        (existingTarget?.invitedAccounts?.length ?? 0) > 0 &&
+        !isMeetingScheduleEnded(existingTarget);
+      if (shouldSendCancelInvite && existingTarget) {
+        void dispatchCalendarInviteEmail({
+          action: 'cancel',
+          record: existingTarget,
+          sequence: (existingTarget.calendarSequence ?? 0) + 1,
+        });
+      }
       await remove(ref(database, `${MEETINGS_ROOT_NODE}/schedules/${scheduleId}`));
     },
-    [currentUser]
+    [currentUser, dispatchCalendarInviteEmail]
   );
 
   const completeSchedule = useCallback(

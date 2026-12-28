@@ -24,7 +24,10 @@ import {
   HelpCircle,
   FilePenLine,
   Lock,
+  Mail,
+  Calendar,
 } from 'lucide-react';
+import { buildGoogleCalendarTemplateUrl } from '../lib/meetingCalendarHelper';
 import { Modal } from './common/Modal';
 import { DatePicker } from './common/DatePicker';
 import { TimePicker } from './common/TimePicker';
@@ -157,6 +160,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
   const [isPrivate, setIsPrivate] = useState(false);
   const [autoRecordMeetingNote, setAutoRecordMeetingNote] = useState(false);
   const [autoCreateMeetingTasks, setAutoCreateMeetingTasks] = useState(false);
+  const [sendCalendarInvite, setSendCalendarInvite] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -200,6 +204,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
       setIsPrivate(Boolean(editingSchedule.isPrivate));
       setAutoRecordMeetingNote(Boolean(editingSchedule.autoRecordMeetingNote));
       setAutoCreateMeetingTasks(Boolean(editingSchedule.autoCreateMeetingTasks));
+      setSendCalendarInvite(Boolean(editingSchedule.sendCalendarInvite));
     } else {
       const defaults = getDefaultStartEndTimes();
       setTopic('');
@@ -213,6 +218,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
       setIsPrivate(false);
       setAutoRecordMeetingNote(false);
       setAutoCreateMeetingTasks(false);
+      setSendCalendarInvite(true);
     }
   };
 
@@ -261,6 +267,24 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
     });
     return map;
   }, [users]);
+
+  const invitedEmailStats = useMemo(() => {
+    const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const validEmails: string[] = [];
+    const seen = new Set<string>();
+    invitedAccounts.forEach((acc) => {
+      const u = usersByAccount.get((acc || '').trim().toLowerCase());
+      const email = String(u?.email || '').trim().toLowerCase();
+      if (email && EMAIL_RE.test(email) && !seen.has(email)) {
+        seen.add(email);
+        validEmails.push(email);
+      }
+    });
+    return {
+      validEmails,
+      totalCount: invitedAccounts.length,
+    };
+  }, [invitedAccounts, usersByAccount]);
 
   // Compute actual attendees for completed meeting detail (merging recorded room attendance + linked AI Meeting Note)
   const actualAttendeesList = useMemo(() => {
@@ -671,6 +695,7 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
           isPrivate,
           autoRecordMeetingNote,
           autoCreateMeetingTasks,
+          sendCalendarInvite,
         },
         editingSchedule?.id
       );
@@ -1421,6 +1446,61 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
                     />
                   )}
                 </div>
+
+                {/* Option 3: Send Google Calendar / .ics invite via Email */}
+                <div className="px-3 py-2.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Mail className="w-3.5 h-3.5 text-[#1890FF] shrink-0" />
+                    <span className="text-[12.5px] font-medium text-[#1D202A] dark:text-slate-100 truncate">
+                      Gửi lời mời Google Calendar (Email)
+                    </span>
+                    <SahoTooltip
+                      content={
+                        <span className="block max-w-[290px] whitespace-normal leading-relaxed">
+                          Tự động gửi email kèm tệp lịch chuẩn <strong>.ics</strong> tới các thành viên có email trong hồ sơ để hiện trực tiếp lên Google Calendar (tự gửi cập nhật khi sửa giờ/phòng và hủy khi xóa lịch).
+                        </span>
+                      }
+                      placement="top"
+                    >
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        aria-label="Giải thích tính năng Gửi lời mời Google Calendar"
+                        className="w-4 h-4 rounded-full text-[#A2A6B4] hover:text-[#1890FF] flex items-center justify-center transition cursor-help shrink-0"
+                      >
+                        <HelpCircle className="w-3.5 h-3.5" />
+                      </button>
+                    </SahoTooltip>
+                    {!readOnly && invitedEmailStats.totalCount > 0 && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold tabular-nums shrink-0 ${
+                          invitedEmailStats.validEmails.length > 0
+                            ? 'bg-[rgba(10,177,133,0.12)] text-[#088E6A] dark:text-emerald-300'
+                            : 'bg-[rgba(245,158,11,0.14)] text-[#B45309] dark:text-amber-300'
+                        }`}
+                      >
+                        {invitedEmailStats.validEmails.length}/{invitedEmailStats.totalCount} email
+                      </span>
+                    )}
+                  </div>
+                  {readOnly ? (
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${
+                        sendCalendarInvite
+                          ? 'bg-[rgba(24,144,255,0.14)] text-[#1890FF] dark:text-sky-300'
+                          : 'bg-[#F3F4F7] dark:bg-[#292A2D] text-[#838899]'
+                      }`}
+                    >
+                      {sendCalendarInvite ? 'Đang bật' : 'Tắt'}
+                    </span>
+                  ) : (
+                    <SahoToggle
+                      size="sm"
+                      checked={sendCalendarInvite}
+                      onChange={setSendCalendarInvite}
+                    />
+                  )}
+                </div>
               </div>
             </div>
 
@@ -1467,27 +1547,66 @@ export const BookMeetingModal: React.FC<BookMeetingModalProps> = ({
             )}
           </div>
 
-          {/* Bottom Row: Subtle Creator info in Read-Only mode, OR Cancel / Submit in Edit/Create mode */}
+          {/* Bottom Row: Subtle Creator info + Google Calendar quick-add in Read-Only mode, OR Cancel / Submit in Edit/Create mode */}
           {readOnly ? (
-            editingSchedule?.isSystemWeeklyRoleMeeting ? (
-              <div className="pl-9 pt-1 text-[11.5px] text-[#838899]">
-                Lịch họp định kỳ theo Role{' '}
-                {editingSchedule.roleCode && (
-                  <span className="font-semibold text-[#1890FF]">{editingSchedule.roleCode}</span>
-                )}{' '}
-                · <span className="font-medium">Chỉ Admin có quyền chỉnh sửa</span>
+            <div className="pl-9 pt-1 flex items-center justify-between gap-2.5 flex-wrap">
+              <div className="text-[11.5px] text-[#838899] min-w-0">
+                {editingSchedule?.isSystemWeeklyRoleMeeting ? (
+                  <>
+                    Lịch họp định kỳ theo Role{' '}
+                    {editingSchedule.roleCode && (
+                      <span className="font-semibold text-[#1890FF]">
+                        {editingSchedule.roleCode}
+                      </span>
+                    )}{' '}
+                    · <span className="font-medium">Chỉ Admin có quyền chỉnh sửa</span>
+                  </>
+                ) : editingSchedule?.createdByName ? (
+                  <>
+                    Người đặt lịch:{' '}
+                    <span className="font-semibold text-[#1D202A] dark:text-slate-200">
+                      {editingSchedule.createdByName}
+                    </span>
+                    {editingSchedule.createdByAccount && (
+                      <span className="font-mono ml-1">(@{editingSchedule.createdByAccount})</span>
+                    )}
+                  </>
+                ) : null}
               </div>
-            ) : editingSchedule?.createdByName ? (
-              <div className="pl-9 pt-1 text-[11.5px] text-[#838899]">
-                Người đặt lịch:{' '}
-                <span className="font-semibold text-[#1D202A] dark:text-slate-200">
-                  {editingSchedule.createdByName}
-                </span>
-                {editingSchedule.createdByAccount && (
-                  <span className="font-mono ml-1">(@{editingSchedule.createdByAccount})</span>
-                )}
-              </div>
-            ) : null
+
+              {roomId && date && (() => {
+                const siteUrl =
+                  typeof window !== 'undefined' &&
+                  window.location.hostname !== 'localhost' &&
+                  window.location.hostname !== '127.0.0.1'
+                    ? window.location.origin
+                    : 'https://www.sahotask.site';
+                const gcalUrl = buildGoogleCalendarTemplateUrl({
+                  topic: topic.trim() || editingSchedule?.topic || 'Cuộc họp Saho Task',
+                  date,
+                  startTime,
+                  endTime,
+                  recurrence,
+                  roomId,
+                  roomTitle: selectedRoomObj?.title || editingSchedule?.roomTitle || roomId,
+                  description,
+                  attendeeEmails: invitedEmailStats.validEmails,
+                  siteUrl,
+                });
+                return (
+                  <a
+                    href={gcalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="h-8 px-3 rounded-[8px] border border-[#E8E9EF] dark:border-[#323438] bg-white dark:bg-[#292a2d] hover:border-[#1890FF] hover:text-[#1890FF] text-[#1D202A] dark:text-slate-200 text-[12px] font-semibold inline-flex items-center gap-1.5 transition shrink-0"
+                  >
+                    <Calendar className="w-3.5 h-3.5 text-[#1890FF]" />
+                    <span>Thêm vào Google Calendar</span>
+                    <ExternalLink className="w-3 h-3 opacity-70" />
+                  </a>
+                );
+              })()}
+            </div>
           ) : (
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
