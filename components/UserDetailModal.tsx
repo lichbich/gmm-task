@@ -4,7 +4,17 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useApp } from '../context/AppContext';
 import { useSyncModalUrl } from '../lib/sahoUrl';
 import { calculateUserCumulativeEffortStats } from '../lib/taskEffortHelper';
-import { User, UserRole, Specialization, validateRoleQuota, calculateHighestRole, getUserRoleInSpec, isUserAdminOrPO } from '../types/task';
+import {
+  User,
+  UserRole,
+  Specialization,
+  validateRoleQuota,
+  calculateHighestRole,
+  getUserRoleInSpec,
+  isUserAdminOrPO,
+  isUserDisabled,
+  type Task,
+} from '../types/task';
 import {
   X,
   User as UserIcon,
@@ -12,6 +22,7 @@ import {
   KeyRound,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Briefcase,
   Layers,
   Save,
@@ -24,18 +35,31 @@ import {
   Phone,
   Mail,
   Calendar,
-  FileText,
-  Cpu,
-  Info,
+  IdCard,
   Copy,
   Check,
   Edit2,
   FileSpreadsheet,
   Send,
+  TrendingUp,
+  Trophy,
+  Clock,
+  Sparkles,
+  ArrowRight,
+  Loader2,
 } from 'lucide-react';
 import { UserAvatar } from './common/UserAvatar';
 import { Dropdown } from './common/Dropdown';
 import { Modal } from './common/Modal';
+import { SahoTooltip } from './common/SahoTooltip';
+import {
+  EffortArcGauge,
+  WeeklyEffortTrendChart,
+  formatProfileShortDate,
+  parseProfileSkillTokens,
+  type ProfileArchivedWeekItem,
+  type ProfileTrendPoint,
+} from './common/ProfileCharts';
 import { parseSheetRow } from './UserManagementView';
 
 interface UserDetailModalProps {
@@ -44,6 +68,8 @@ interface UserDetailModalProps {
   onClose: () => void;
   initialEditMode?: boolean;
 }
+
+type DetailTab = 'OVERVIEW' | 'PERSONAL' | 'JOB' | 'PERMISSIONS';
 
 interface SavedSnapshot {
   role: UserRole;
@@ -59,7 +85,12 @@ interface SavedSnapshot {
   technologies: string;
 }
 
-export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, onClose, initialEditMode = false }) => {
+export const UserDetailModal: React.FC<UserDetailModalProps> = ({
+  user,
+  isOpen,
+  onClose,
+  initialEditMode = false,
+}) => {
   const {
     currentUser,
     users,
@@ -67,6 +98,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     tasks,
     selectedWeek,
     selectedYear,
+    weeklyAwards,
     weeklyArchives,
     getWeeklyAwardsForWeek,
     updateUser,
@@ -76,6 +108,10 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
   } = useApp();
 
   const liveUser = (user ? users.find((u) => u.id === user.id) : null) || user;
+
+  const [activeTab, setActiveTab] = useState<DetailTab>(
+    initialEditMode ? 'PERSONAL' : 'OVERVIEW'
+  );
 
   // Form Fields (Admin updates role, specializations, and personal info)
   const [userRole, setUserRole] = useState<UserRole>('Member');
@@ -97,7 +133,10 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     if (!liveUser) return true;
     const snapshot = lastSavedSnapshotRef.current || {
       role: liveUser.role || 'Member',
-      specs: liveUser.specializations && liveUser.specializations.length > 0 ? liveUser.specializations : ['BA'],
+      specs:
+        liveUser.specializations && liveUser.specializations.length > 0
+          ? liveUser.specializations
+          : ['BA'],
       specRoles: liveUser.specializationRoles || {},
       name: liveUser.name || '',
       phone: liveUser.phone || '',
@@ -133,14 +172,19 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
       }
     }
 
-    if (userRole !== snapshot.role || currentSpecsSorted !== snapshotSpecsSorted || specRolesChanged) {
+    if (
+      userRole !== snapshot.role ||
+      currentSpecsSorted !== snapshotSpecsSorted ||
+      specRolesChanged
+    ) {
       isDirty = true;
     }
 
     if (isDirty) {
       confirmDialog({
         title: 'Thay đổi chưa được lưu',
-        message: 'Bạn đang chỉnh sửa thông tin thành viên chưa lưu. Bạn có chắc chắn muốn hủy và đóng không?',
+        message:
+          'Bạn đang chỉnh sửa thông tin thành viên chưa lưu. Bạn có chắc chắn muốn hủy và đóng không?',
         confirmText: 'Rời khỏi',
         cancelText: 'Tiếp tục sửa',
         type: 'warning',
@@ -193,7 +237,9 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
           targetId === liveUser.account.toLowerCase() ||
           targetId === liveUser.id.toLowerCase()
         ) {
-          setIsEditingProfile(parsed.modal.kind === 'user-edit' && currentUser?.role === 'Admin');
+          const wantEdit = parsed.modal.kind === 'user-edit' && currentUser?.role === 'Admin';
+          setIsEditingProfile(wantEdit);
+          if (wantEdit) setActiveTab('PERSONAL');
           return true;
         }
       }
@@ -232,7 +278,10 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     if (!isOpen || !liveUser) return;
     const initialRole = liveUser.role || 'Member';
     setUserRole(initialRole);
-    const initialSpecs = liveUser.specializations && liveUser.specializations.length > 0 ? liveUser.specializations : ['BA'];
+    const initialSpecs =
+      liveUser.specializations && liveUser.specializations.length > 0
+        ? liveUser.specializations
+        : ['BA'];
     setSelectedSpecs(initialSpecs);
 
     const initialSpecRoles: Record<Specialization, UserRole> = liveUser.specializationRoles
@@ -244,8 +293,8 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
         initialSpecRoles[s] = hasExplicitInitialMap
           ? 'Member'
           : initialRole === 'Admin'
-            ? 'Member'
-            : initialRole;
+          ? 'Member'
+          : initialRole;
       }
     });
     setSpecRoles(initialSpecRoles);
@@ -268,6 +317,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     setUserBankAccount(initialBankAccount);
     setUserTechnologies(initialTechnologies);
     setIsEditingProfile(Boolean(initialEditMode));
+    setActiveTab(initialEditMode ? 'PERSONAL' : 'OVERVIEW');
     setErrorMsg('');
     setSuccessMsg('');
 
@@ -299,10 +349,150 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     [liveUser?.account, tasks, weeklyArchives, selectedWeek, selectedYear, getWeeklyAwardsForWeek]
   );
 
+  // Real weekly archive history for this user (sorted newest -> oldest)
+  const userArchivedHistory = useMemo<ProfileArchivedWeekItem[]>(() => {
+    const accLower = (liveUser?.account || '').trim().toLowerCase();
+    if (!accLower) return [];
+    const list: ProfileArchivedWeekItem[] = [];
+    weeklyArchives.forEach((arch) => {
+      const award = (arch.awards || []).find(
+        (a) => a.account?.trim().toLowerCase() === accLower
+      );
+      if (award) {
+        list.push({
+          weekNumber: arch.weekNumber,
+          year: arch.year,
+          archivedAt: arch.archivedAt,
+          award,
+        });
+      }
+    });
+    return list.sort((a, b) => {
+      if (a.year !== b.year) return b.year - a.year;
+      return b.weekNumber - a.weekNumber;
+    });
+  }, [weeklyArchives, liveUser?.account]);
+
+  const trendPoints = useMemo<ProfileTrendPoint[]>(() => {
+    const latestArchived = [...userArchivedHistory].slice(0, 7).reverse();
+    const pts: ProfileTrendPoint[] = latestArchived.map((item) => ({
+      label: `T${item.weekNumber}`,
+      fullLabel: `Tuần ${item.weekNumber}/${item.year}`,
+      effort: Math.round((Number(item.award.totalEffort) || 0) * 10) / 10,
+      isTopEffort: Boolean(item.award.isTopEffort),
+      isLate: Boolean(item.award.isLate),
+    }));
+
+    const hasCurrentArchived = latestArchived.some(
+      (i) => i.weekNumber === selectedWeek && i.year === selectedYear
+    );
+    if (!hasCurrentArchived) {
+      pts.push({
+        label: `T${selectedWeek}`,
+        fullLabel: `Tuần ${selectedWeek} (hiện tại)`,
+        effort: Math.round((Number(userEffortStats.currentWeekEffort) || 0) * 10) / 10,
+        isCurrent: true,
+      });
+    }
+    return pts;
+  }, [userArchivedHistory, selectedWeek, selectedYear, userEffortStats.currentWeekEffort]);
+
+  const userRelatedTasks = useMemo<Task[]>(() => {
+    const accLower = (liveUser?.account || '').trim().toLowerCase();
+    if (!accLower) return [];
+    return tasks.filter((t) => {
+      if (t.isParentTask) return false;
+      const isPrimary = (t.assigneeAccount || '').trim().toLowerCase() === accLower;
+      const isSupporter = (t.supporterAccounts || []).some(
+        (s) => s.trim().toLowerCase() === accLower
+      );
+      return isPrimary || isSupporter;
+    });
+  }, [tasks, liveUser?.account]);
+
+  const attentionItems = useMemo(() => {
+    const items: { id: string; text: string; tone: 'warning' | 'danger' | 'info' }[] = [];
+    const todayStr = new Date().toISOString().slice(0, 10);
+
+    const isWeekFinalized = weeklyArchives.some(
+      (a) => a.weekNumber === selectedWeek && a.year === selectedYear
+    );
+    const currentAward = weeklyAwards.find(
+      (w) => w.account?.toLowerCase() === liveUser?.account?.toLowerCase()
+    );
+    if (isWeekFinalized && currentAward?.isLate) {
+      items.push({
+        id: 'late-report',
+        text:
+          currentAward.penaltyReason ||
+          `Có báo cáo nộp sau 22:00 Chủ Nhật (Tuần ${selectedWeek}).`,
+        tone: 'danger',
+      });
+    }
+
+    const overdueTasks = userRelatedTasks.filter(
+      (t) =>
+        t.status !== 'Done' &&
+        (t.completionPercentage || 0) < 100 &&
+        Boolean(t.endDate) &&
+        String(t.endDate).slice(0, 10) < todayStr
+    );
+    if (overdueTasks.length > 0) {
+      items.push({
+        id: 'overdue-tasks',
+        text: `${overdueTasks.length} task đã quá hạn deadline (${
+          overdueTasks[0].code || overdueTasks[0].title
+        }).`,
+        tone: 'warning',
+      });
+    }
+
+    const pendingClaims = userRelatedTasks.filter(
+      (t) =>
+        t.assignmentRequestStatus === 'PENDING' &&
+        (t.assignmentRequestedBy || '').trim().toLowerCase() ===
+          (liveUser?.account || '').trim().toLowerCase()
+    );
+    if (pendingClaims.length > 0) {
+      items.push({
+        id: 'pending-claims',
+        text: `${pendingClaims.length} yêu cầu nhận task đang chờ Leader duyệt.`,
+        tone: 'info',
+      });
+    }
+
+    return items;
+  }, [weeklyArchives, selectedWeek, selectedYear, weeklyAwards, liveUser?.account, userRelatedTasks]);
+
+  const recentActivityTasks = useMemo(() => {
+    return [...userRelatedTasks]
+      .sort((a, b) => {
+        const ta = new Date(a.updatedAt || a.lastSubmittedAt || a.createdAt || 0).getTime();
+        const tb = new Date(b.updatedAt || b.lastSubmittedAt || b.createdAt || 0).getTime();
+        return tb - ta;
+      })
+      .slice(0, 4);
+  }, [userRelatedTasks]);
+
+  const jobSummaryStats = useMemo(() => {
+    const totalWeeks = userArchivedHistory.length;
+    const lateWeeks = userArchivedHistory.filter((i) => i.award.isLate).length;
+    const onTimeWeeks = Math.max(0, totalWeeks - lateWeeks);
+    const topWeeks = userArchivedHistory.filter((i) => i.award.isTopEffort).length;
+    return { totalWeeks, onTimeWeeks, topWeeks, lateWeeks };
+  }, [userArchivedHistory]);
+
   if (!liveUser) return null;
 
   const isAdmin = currentUser?.role === 'Admin';
+  const isSelf = Boolean(
+    currentUser?.account &&
+      liveUser.account &&
+      currentUser.account.trim().toLowerCase() === liveUser.account.trim().toLowerCase()
+  );
+  const canViewPrivateInfo = isAdmin || isSelf;
   const canViewTempPassword = isUserAdminOrPO(currentUser);
+
   const {
     activeTasksCount,
     completedTasksCount,
@@ -310,6 +500,30 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     totalEffortCumulative,
     archivedWeeksCount,
   } = userEffortStats;
+
+  const totalTasksCount = activeTasksCount + completedTasksCount;
+  const completionRate =
+    totalTasksCount > 0 ? Math.round((completedTasksCount / totalTasksCount) * 100) : 0;
+
+  const isWeekFinalized = weeklyArchives.some(
+    (a) => a.weekNumber === selectedWeek && a.year === selectedYear
+  );
+  const currentUserAward = weeklyAwards.find(
+    (w) => w.account?.toLowerCase() === liveUser.account?.toLowerCase()
+  );
+  const isTopEffort = isWeekFinalized && (currentUserAward?.isTopEffort || false);
+  const isLate = isWeekFinalized && (currentUserAward?.isLate || false);
+  const disabledAccount = isUserDisabled(liveUser);
+
+  const skillTokens = parseProfileSkillTokens(userTechnologies || liveUser.technologies);
+  const subtitleText = selectedSpecs
+    .map((spec) => {
+      const matched = roles.find((r) => r.code === spec);
+      return matched?.name && matched.name.trim().toLowerCase() !== spec.trim().toLowerCase()
+        ? matched.name
+        : spec;
+    })
+    .join(' · ');
 
   const handleUserRoleChange = (newRole: UserRole) => {
     setUserRole(newRole);
@@ -334,7 +548,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
   const toggleSpec = (specCode: Specialization) => {
     if (!isAdmin) return;
     if (selectedSpecs.includes(specCode)) {
-      if (selectedSpecs.length === 1) return; // Must keep at least 1 role
+      if (selectedSpecs.length === 1) return;
       const nextSpecs = selectedSpecs.filter((s) => s !== specCode);
       setSelectedSpecs(nextSpecs);
       const nextSpecRoles = { ...specRoles };
@@ -373,7 +587,9 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
             account: liveUser.account,
             tempPassword: res.tempPassword,
           });
-          setSuccessMsg(`Đã thu hồi phiên đăng nhập & tạo mật khẩu tạm thời mới cho ${liveUser.account}!`);
+          setSuccessMsg(
+            `Đã thu hồi phiên đăng nhập & tạo mật khẩu tạm thời mới cho ${liveUser.account}!`
+          );
         } else {
           setErrorMsg(res.error || 'Có lỗi xảy ra khi đặt lại mật khẩu.');
         }
@@ -401,14 +617,14 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
       return;
     }
 
-    // Validate Role Level Quota per specialization when changing role or specs
     const quotaCheck = validateRoleQuota(userRole, selectedSpecs, users, liveUser.id, specRoles);
     if (!quotaCheck.valid && quotaCheck.error) {
       setErrorMsg(quotaCheck.error);
       return;
     }
 
-    const effectiveRole = userRole === 'Admin' ? 'Admin' : calculateHighestRole(specRoles, userRole);
+    const effectiveRole =
+      userRole === 'Admin' ? 'Admin' : calculateHighestRole(specRoles, userRole);
 
     setErrorMsg('');
     setSuccessMsg('');
@@ -460,56 +676,68 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
     }, 300);
   };
 
-  const getRoleTheme = (role: string) => {
+  const getRoleBadgeClasses = (role: string) => {
     switch (role) {
       case 'Admin':
-        return {
-          badge: 'bg-purple-100 text-purple-700 border-purple-300',
-          gradient: 'from-purple-600 to-indigo-600',
-          icon: <ShieldCheck className="w-3.5 h-3.5 text-purple-600" />,
-        };
+        return 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/50 dark:text-purple-300 dark:border-purple-800';
       case 'Leader':
-        return {
-          badge: 'bg-amber-100 text-amber-700 border-amber-300',
-          gradient: 'from-amber-500 to-orange-600',
-          icon: <Award className="w-3.5 h-3.5 text-amber-600" />,
-        };
+        return 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800';
       case 'Advisor':
-        return {
-          badge: 'bg-emerald-100 text-emerald-700 border-emerald-300',
-          gradient: 'from-emerald-600 to-teal-600',
-          icon: <Award className="w-3.5 h-3.5 text-emerald-600" />,
-        };
+        return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800';
       default:
-        return {
-          badge: 'bg-blue-100 text-blue-700 border-blue-300',
-          gradient: 'from-indigo-600 to-blue-500',
-          icon: <Briefcase className="w-3.5 h-3.5 text-blue-600" />,
-        };
+        return 'bg-[#E6F7FF] text-[#1890FF] border-[#BAE0FF] dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800';
     }
   };
 
-  const roleTheme = getRoleTheme(userRole);
+  const tabItems: { id: DetailTab; label: string }[] = [
+    { id: 'OVERVIEW', label: 'Tổng quan' },
+    { id: 'PERSONAL', label: 'Cá nhân' },
+    { id: 'JOB', label: 'Công việc & Thành tích' },
+    { id: 'PERMISSIONS', label: isAdmin ? 'Phân quyền' : 'Vai trò & Team' },
+  ];
+
+  const inputBaseClass =
+    'w-full h-[38px] bg-[#F8FAFC] dark:bg-slate-800/80 border border-[#E2E8F0] dark:border-slate-700 rounded-[10px] px-3 text-[13px] text-[#1D202A] dark:text-slate-100 focus:outline-none focus:border-[#1890FF] focus:bg-white dark:focus:bg-slate-900 focus:ring-2 focus:ring-[#1890FF]/15 transition';
+
+  const hasUnsavedPermissionChanges = (() => {
+    const snapshot = lastSavedSnapshotRef.current;
+    if (!snapshot) return false;
+    if (userRole !== snapshot.role) return true;
+    if ([...selectedSpecs].sort().join(',') !== [...snapshot.specs].sort().join(',')) return true;
+    return selectedSpecs.some(
+      (s) => (specRoles[s] || 'Member') !== (snapshot.specRoles[s] || 'Member')
+    );
+  })();
 
   return (
     <Modal
       isOpen={isOpen}
       onClose={onClose}
       onRequestClose={checkDirtyAndConfirmClose}
-      size="2xl"
+      size="5xl"
       icon={<UserIcon className="w-4 h-4 text-[#1890FF]" />}
-      title={isAdmin ? 'Chi Tiết & Quản Lý Thông Tin Nhân Viên' : 'Thông Tin Chi Tiết Thành Viên'}
-      bodyClassName="space-y-4 sm:space-y-5"
+      title={
+        <div className="flex items-center gap-1.5 text-[13.5px] min-w-0">
+          <span className="text-[#838899] dark:text-slate-400 font-medium hidden sm:inline">
+            {isAdmin ? 'Quản lý thành viên' : 'Hồ sơ thành viên'}
+          </span>
+          <span className="text-[#CBD5E1] dark:text-slate-600 hidden sm:inline">/</span>
+          <span className="text-[#1D202A] dark:text-slate-100 font-semibold truncate">
+            {userName || liveUser.name}
+          </span>
+        </div>
+      }
+      bodyClassName="bg-[#F6F8FB] dark:bg-[#141414] space-y-4 p-4 sm:p-5"
       footer={
         <div className="flex items-center justify-between gap-3">
           {isAdmin ? (
             <button
               type="button"
               onClick={handleDeleteUser}
-              className="h-[36px] px-3.5 bg-red-50 hover:bg-red-100 text-[#FF4D4F] border border-red-200 rounded-[8px] text-xs font-semibold transition flex items-center gap-1.5 active:scale-95 cursor-pointer"
+              className="h-[36px] px-3.5 bg-red-50 hover:bg-red-100 dark:bg-red-950/30 dark:hover:bg-red-950/50 text-[#FF4D4F] border border-red-200 dark:border-red-900/60 rounded-[8px] text-xs font-semibold transition flex items-center gap-1.5 active:scale-95 cursor-pointer"
             >
               <Trash2 className="w-4 h-4" />
-              Xóa Thành Viên
+              <span className="hidden sm:inline">Xóa thành viên</span>
             </button>
           ) : (
             <div />
@@ -517,12 +745,11 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
 
           <div className="flex items-center gap-2">
             {isSaved && (
-              <span className="flex items-center gap-1.5 text-xs text-emerald-700 font-bold bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-[8px] animate-in fade-in slide-in-from-right-2">
+              <span className="flex items-center gap-1.5 text-xs text-emerald-700 font-bold bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-[8px]">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                Đã lưu thành công!
+                Đã lưu!
               </span>
             )}
-
             <button
               type="button"
               onClick={handleRequestClose}
@@ -535,28 +762,26 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
                 type="submit"
                 form="user-detail-modal-form"
                 disabled={isSaving}
-                className={`h-[36px] px-5 text-white text-xs font-semibold rounded-[8px] shadow-md transition-all flex items-center gap-1.5 active:scale-95 cursor-pointer ${
+                className={`h-[36px] px-5 text-white text-xs font-semibold rounded-[8px] shadow-sm transition-all flex items-center gap-1.5 active:scale-95 cursor-pointer ${
                   isSaved
-                    ? 'bg-emerald-600 hover:bg-emerald-500 shadow-emerald-600/20'
-                    : isSaving
-                    ? 'bg-[#1890FF] opacity-80 cursor-wait'
-                    : 'bg-[#1890FF] hover:bg-[#40A9FF] shadow-[#1890FF]/25'
-                }`}
+                    ? 'bg-[#0AB185] hover:bg-[#099c75]'
+                    : 'bg-[#1890FF] hover:bg-[#40A9FF] shadow-[0_2px_8px_rgba(24,144,255,0.28)]'
+                } ${isSaving ? 'opacity-80 cursor-wait' : ''}`}
               >
                 {isSaving ? (
                   <>
-                    <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     <span>Đang lưu...</span>
                   </>
                 ) : isSaved ? (
                   <>
-                    <CheckCircle2 className="w-4 h-4 text-white" />
-                    <span>Đã Lưu!</span>
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>Đã lưu</span>
                   </>
                 ) : (
                   <>
                     <Save className="w-4 h-4" />
-                    <span>Lưu Thay Đổi</span>
+                    <span>Lưu thay đổi</span>
                   </>
                 )}
               </button>
@@ -586,10 +811,20 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
               <div className="flex items-center gap-2 w-full">
                 <button
                   type="button"
-                  onClick={() => handleCopyAllInfo(tempCredModal.account, tempCredModal.name, tempCredModal.tempPassword)}
-                  className="flex-1 min-h-[36px] py-2 px-3.5 bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs leading-snug rounded-[8px] shadow-md shadow-purple-600/20 transition flex items-center justify-center gap-2 active:scale-95 cursor-pointer"
+                  onClick={() =>
+                    handleCopyAllInfo(
+                      tempCredModal.account,
+                      tempCredModal.name,
+                      tempCredModal.tempPassword
+                    )
+                  }
+                  className="flex-1 min-h-[36px] py-2 px-3.5 bg-[#1890FF] hover:bg-[#40A9FF] text-white font-semibold text-xs rounded-[8px] transition flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  {copiedField === 'all' ? <Check className="w-4 h-4 shrink-0" /> : <Copy className="w-4 h-4 shrink-0" />}
+                  {copiedField === 'all' ? (
+                    <Check className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Copy className="w-4 h-4 shrink-0" />
+                  )}
                   <span>{copiedField === 'all' ? 'Đã sao chép!' : 'Sao chép thông tin'}</span>
                 </button>
                 <button
@@ -605,733 +840,1243 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({ user, isOpen, 
         >
           {tempCredModal && (
             <div className="space-y-4">
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Mật khẩu cũ đã bị hủy. Hãy gửi thông tin đăng nhập và mật khẩu tạm thời mới này cho nhân viên.
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Mật khẩu cũ đã bị hủy. Hãy gửi thông tin đăng nhập và mật khẩu tạm thời mới này
+                cho nhân viên.
               </p>
 
-              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
+              <div className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl p-4 space-y-3">
                 <div className="flex justify-between items-center text-xs">
                   <span className="text-slate-500 font-medium">Họ &amp; Tên:</span>
-                  <span className="font-bold text-slate-800">{tempCredModal.name}</span>
+                  <span className="font-bold text-slate-800 dark:text-slate-100">
+                    {tempCredModal.name}
+                  </span>
                 </div>
                 <div className="flex justify-between items-center text-xs">
                   <span className="text-slate-500 font-medium">Staff Code:</span>
-                  <span className="font-mono font-bold text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-lg border border-indigo-200">
+                  <span className="font-mono font-bold text-[#1890FF] bg-[#E6F7FF] dark:bg-sky-950/50 px-2.5 py-1 rounded-lg border border-[#BAE0FF] dark:border-sky-800">
                     {tempCredModal.account}
                   </span>
                 </div>
-                <div className="pt-2.5 border-t border-slate-200 flex justify-between items-center">
+                <div className="pt-2.5 border-t border-slate-200 dark:border-slate-700 flex justify-between items-center">
                   <div>
-                    <span className="text-[10px] text-amber-700 uppercase font-bold tracking-wider block">Mật Khẩu Tạm Thời Mới</span>
-                    <span className="font-mono font-black text-amber-800 text-base tracking-wider">
+                    <span className="text-[10px] text-amber-700 uppercase font-bold tracking-wider block">
+                      Mật Khẩu Tạm Thời Mới
+                    </span>
+                    <span className="font-mono font-black text-amber-800 dark:text-amber-300 text-base tracking-wider">
                       {tempCredModal.tempPassword}
                     </span>
                   </div>
                   <button
                     type="button"
                     onClick={() => handleCopyPasswordOnly(tempCredModal.tempPassword)}
-                    className="px-2.5 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded-xl text-xs font-bold border border-amber-300 flex items-center gap-1.5 transition active:scale-95 cursor-pointer"
-                    title="Chỉ sao chép mật khẩu"
+                    className="px-2.5 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded-xl text-xs font-bold border border-amber-300 flex items-center gap-1.5 transition cursor-pointer"
                   >
-                    {copiedField === 'password' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedField === 'password' ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
                     <span>{copiedField === 'password' ? 'Đã chép!' : 'Chép MK'}</span>
                   </button>
                 </div>
-              </div>
-
-              <div className="p-3 bg-indigo-50/70 border border-indigo-200/70 rounded-xl text-[11px] text-indigo-900 space-y-1">
-                <div className="font-bold flex items-center gap-1.5">
-                  <Shield className="w-3.5 h-3.5 text-indigo-600" />
-                  Cơ chế bảo mật đổi mật khẩu lần đầu
-                </div>
-                <p className="text-indigo-800 leading-snug">
-                  Khi nhân viên đăng nhập bằng mật khẩu tạm này, hệ thống sẽ yêu cầu tạo mật khẩu mới ngay lập tức.
-                </p>
               </div>
             </div>
           )}
         </Modal>
       }
     >
-      {/* User Profile Banner Header */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between bg-gradient-to-r from-[#096DD9] via-[#1890FF] to-[#1D202A] text-white rounded-[12px] p-4 shadow-md gap-4">
-            <div className="flex items-center gap-3.5">
-              <UserAvatar
-                user={liveUser}
-                size="xl"
-                showStatus
-                isOnline={Boolean(liveUser.password && liveUser.password.trim() !== '' && liveUser.firstLoginCompleted === true)}
-              />
+      {/* FIGMA HERO BANNER CARD */}
+      <div className="rounded-[16px] border border-[#E1ECF7] dark:border-slate-700/80 bg-gradient-to-r from-[#EBF5FF] via-[#F7FBFF] to-[#F3FAFF] dark:from-[#1B2638] dark:via-[#1E2430] dark:to-[#18222F] p-4 sm:p-5 shadow-[0_1px_4px_rgba(24,144,255,0.06)]">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-5">
+          {/* Portrait Avatar */}
+          <div className="relative w-[84px] h-[84px] sm:w-[96px] sm:h-[96px] rounded-[16px] overflow-hidden ring-2 ring-white dark:ring-slate-700 shadow-sm bg-white dark:bg-slate-800 flex items-center justify-center shrink-0">
+            <UserAvatar
+              user={liveUser}
+              size="xl"
+              className="!w-full !h-full !rounded-[16px]"
+              isOnline={
+                !disabledAccount &&
+                Boolean(
+                  liveUser.password &&
+                    liveUser.password.trim() !== '' &&
+                    liveUser.firstLoginCompleted === true
+                )
+              }
+            />
+          </div>
 
-              <div className="space-y-1">
-                <h3 className="text-base sm:text-lg font-bold text-white leading-tight">
-                  {userName || liveUser.name}
-                </h3>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-mono text-sky-100 bg-white/15 px-2 py-0.5 rounded-[4px] font-bold">
-                    @{liveUser.account}
-                  </span>
+          <div className="flex-1 min-w-0 flex flex-col gap-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h2 className="text-[20px] sm:text-[22px] font-bold text-[#1D202A] dark:text-white leading-tight truncate">
+                    {userName || liveUser.name}
+                  </h2>
                   <span
-                    className={`inline-flex items-center gap-1 text-[11px] font-extrabold px-2 py-0.5 rounded-md border ${roleTheme.badge}`}
-                    title={`Cấp hệ thống cao nhất: ${userRole}`}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                      disabledAccount
+                        ? 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
+                        : 'bg-[#E6FCF5] text-[#088E6A] border-[#96F2D7] dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
+                    }`}
                   >
-                    {roleTheme.icon}
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        disabledAccount ? 'bg-slate-400' : 'bg-[#0AB185]'
+                      }`}
+                    />
+                    {disabledAccount ? 'Đã khóa' : 'Đang hoạt động'}
+                  </span>
+                </div>
+                <p className="text-[13px] text-[#5B6070] dark:text-slate-300 mt-0.5 truncate">
+                  {subtitleText}
+                </p>
+              </div>
+
+              {isAdmin && (
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleResetPassword}
+                    className="h-[34px] px-3 rounded-[9px] bg-white dark:bg-slate-800 border border-[#FFD591] dark:border-amber-700/70 text-[#D46B08] dark:text-amber-300 hover:bg-[#FFF7E6] dark:hover:bg-amber-950/40 text-[12px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer active:scale-95"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Đặt lại mật khẩu</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('PERSONAL');
+                      setIsEditingProfile(true);
+                    }}
+                    className="h-[34px] px-3.5 rounded-[9px] bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[12.5px] font-semibold inline-flex items-center gap-1.5 shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition cursor-pointer active:scale-95"
+                  >
+                    <Edit2 className="w-3.5 h-3.5" />
+                    <span>Chỉnh sửa hồ sơ</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Metadata Row */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 pt-2 border-t border-[#DCE8F5]/80 dark:border-slate-700/70">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                  Mã nhân viên
+                </div>
+                <div className="text-[13px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono truncate">
+                  @{liveUser.account}
+                </div>
+              </div>
+
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                  Vai trò
+                </div>
+                <div className="mt-0.5">
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${getRoleBadgeClasses(
+                      userRole
+                    )}`}
+                  >
+                    {userRole === 'Admin' ? (
+                      <ShieldCheck className="w-3 h-3" />
+                    ) : userRole === 'Leader' || userRole === 'Advisor' ? (
+                      <Award className="w-3 h-3" />
+                    ) : (
+                      <Briefcase className="w-3 h-3" />
+                    )}
                     {userRole}
                   </span>
-                  {selectedSpecs.map((spec) => {
-                    const sRole = specRoles[spec] || (userRole === 'Admin' ? 'Admin' : userRole);
-                    const isL = sRole === 'Leader';
-                    const isA = sRole === 'Advisor';
-                    const isM = sRole === 'Member';
-                    const pillClass =
-                      isL
-                        ? 'bg-amber-500/25 text-amber-200 border-amber-400/50'
-                        : isA
-                        ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/50'
-                        : isM
-                        ? 'bg-blue-500/25 text-blue-200 border-blue-400/50'
-                        : 'bg-purple-500/25 text-purple-200 border-purple-400/50';
-
-                    return (
-                      <span
-                        key={spec}
-                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold border flex items-center gap-1 font-mono ${pillClass}`}
-                        title={`Nghiệp vụ ${spec}: ${sRole}`}
-                      >
-                        <span>{spec}</span>
-                        <span className="opacity-90 font-normal">
-                          • {isL ? '👑 Leader' : isA ? '🎖️ Advisor' : isM ? '👥 Member' : sRole}
-                        </span>
-                      </span>
-                    );
-                  })}
                 </div>
               </div>
-            </div>
 
-            {/* Quick Action: Reset Password Button */}
-            {isAdmin && (
-              <div className="shrink-0 flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleResetPassword}
-                  className="px-3 py-2 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/40 rounded-xl text-xs font-bold transition flex items-center gap-1.5 active:scale-95"
-                  title="Đặt lại mật khẩu cho nhân viên này"
-                >
-                  <KeyRound className="w-4 h-4 text-amber-300" />
-                  Đặt Lại Mật Khẩu
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Temporary Password Notice Banner (STRICTLY Admin / PO only) */}
-          {canViewTempPassword && liveUser.firstLoginCompleted === false && liveUser.tempPassword && (
-            <div className="bg-amber-50 border border-amber-200/90 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs shadow-2xs">
-              <div className="flex items-start gap-3">
-                <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0 mt-0.5">
-                  <KeyRound className="w-4 h-4" />
-                </div>
-                <div>
-                  <div className="font-bold text-amber-900">
-                    Tài khoản chưa hoàn tất đổi mật khẩu lần đầu
+              {(userEmail || liveUser.email) && (
+                <div className="min-w-0 col-span-2 sm:col-span-1">
+                  <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                    Email
                   </div>
-                  <div className="text-amber-700 text-[11px] mt-0.5 flex items-center gap-1.5 flex-wrap">
-                    <span>Mật khẩu tạm thời đang cấp:</span>
-                    <span className="font-mono font-bold text-amber-900 bg-amber-100/80 px-2 py-0.5 rounded border border-amber-300">
-                      {liveUser.tempPassword}
+                  <a
+                    href={`mailto:${userEmail || liveUser.email}`}
+                    className="text-[13px] font-medium text-[#1890FF] hover:underline truncate block"
+                    title={userEmail || liveUser.email}
+                  >
+                    {userEmail || liveUser.email}
+                  </a>
+                </div>
+              )}
+
+              {canViewPrivateInfo && (userPhone || liveUser.phone) && (
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                    Số điện thoại
+                  </div>
+                  <div className="text-[13px] font-semibold text-[#1890FF] font-mono truncate">
+                    {userPhone || liveUser.phone}
+                  </div>
+                </div>
+              )}
+
+              {(userTelegramAccount || liveUser.telegramAccount) && (
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                    Telegram
+                  </div>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[13px] font-semibold text-[#1890FF] font-mono truncate">
+                      @{(userTelegramAccount || liveUser.telegramAccount || '').replace(/^@+/, '')}
                     </span>
+                    {liveUser.telegramUserId && (
+                      <SahoTooltip content="Đã liên kết nhận thông báo Telegram" placement="top">
+                        <span className="w-4 h-4 rounded-full bg-[#E6FCF5] text-[#0AB185] flex items-center justify-center shrink-0">
+                          <Check className="w-2.5 h-2.5" strokeWidth={3} />
+                        </span>
+                      </SahoTooltip>
+                    )}
                   </div>
                 </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleCopyAllInfo(liveUser.account, userName || liveUser.name, liveUser.tempPassword!)}
-                className="px-3.5 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl font-bold flex items-center justify-center gap-1.5 transition active:scale-95 shrink-0 shadow-xs"
-              >
-                {copiedField === 'all' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedField === 'all' ? 'Đã Sao Chép!' : 'Sao Chép Thông Tin'}</span>
-              </button>
+              )}
             </div>
-          )}
+          </div>
+        </div>
+      </div>
 
-          {/* Messages */}
-          {errorMsg && (
-            <div className="p-3 bg-red-50 border border-red-200 rounded-2xl text-xs text-red-600 font-medium flex items-center gap-2 animate-in fade-in">
-              <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
-              <span>{errorMsg}</span>
+      {/* Temp Password Banner (Admin / PO only) */}
+      {canViewTempPassword && liveUser.firstLoginCompleted === false && liveUser.tempPassword && (
+        <div className="bg-[#FFF7E6] dark:bg-amber-950/35 border border-[#FFD591] dark:border-amber-800/60 rounded-[14px] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-[12.5px]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <KeyRound className="w-4 h-4 text-[#FA8C16] shrink-0" />
+            <div className="min-w-0">
+              <span className="font-semibold text-[#AD4E00] dark:text-amber-200">
+                Chưa đổi mật khẩu lần đầu · MK tạm:{' '}
+              </span>
+              <span className="font-mono font-bold text-[#AD4E00] dark:text-amber-300 bg-white/80 dark:bg-slate-900 px-2 py-0.5 rounded border border-[#FFD591] dark:border-amber-700">
+                {liveUser.tempPassword}
+              </span>
             </div>
-          )}
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              handleCopyAllInfo(liveUser.account, userName || liveUser.name, liveUser.tempPassword!)
+            }
+            className="h-[32px] px-3 bg-[#FA8C16] hover:bg-[#FFA940] text-white rounded-[8px] font-semibold text-[12px] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            {copiedField === 'all' ? (
+              <Check className="w-3.5 h-3.5" />
+            ) : (
+              <Copy className="w-3.5 h-3.5" />
+            )}
+            <span>{copiedField === 'all' ? 'Đã chép' : 'Sao chép thông tin'}</span>
+          </button>
+        </div>
+      )}
 
-          {successMsg && (
-            <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-2xl text-xs text-emerald-700 font-semibold flex items-center gap-2 animate-in fade-in">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>{successMsg}</span>
-            </div>
-          )}
+      {/* Feedback Banners */}
+      {errorMsg && (
+        <div className="px-3.5 py-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-[12px] text-[12.5px] text-red-600 dark:text-red-300 font-medium flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+      {successMsg && (
+        <div className="px-3.5 py-2.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 rounded-[12px] text-[12.5px] text-emerald-700 dark:text-emerald-300 font-semibold flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{successMsg}</span>
+        </div>
+      )}
 
-          {/* Stats Grid */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div
-              className="bg-purple-50/80 border border-purple-200/80 rounded-2xl p-3 text-center space-y-0.5"
-              title={`Tổng hợp từ ${archivedWeeksCount} tuần đã chốt và Tuần ${selectedWeek} (đã tách Collab, không tính trùng Main task)`}
+      {/* FIGMA UNDERLINE TAB BAR */}
+      <div className="flex items-center gap-6 border-b border-[#E8E9EF] dark:border-slate-800 px-1 overflow-x-auto no-scrollbar">
+        {tabItems.map((tab) => {
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setActiveTab(tab.id);
+                setErrorMsg('');
+                setSuccessMsg('');
+              }}
+              className={`relative pb-2.5 text-[13.5px] whitespace-nowrap transition cursor-pointer inline-flex items-center gap-1.5 ${
+                active
+                  ? 'text-[#1890FF] font-semibold'
+                  : 'text-[#5B6070] dark:text-slate-400 hover:text-[#1D202A] dark:hover:text-slate-200 font-medium'
+              }`}
             >
-              <div className="text-[10px] text-purple-600 font-extrabold uppercase tracking-wider">
-                Tổng Effort Lũy Kế
+              <span>{tab.label}</span>
+              {tab.id === 'PERMISSIONS' && hasUnsavedPermissionChanges && (
+                <span className="w-1.5 h-1.5 rounded-full bg-[#FA8C16]" />
+              )}
+              {active && (
+                <span className="absolute bottom-0 left-0 right-0 h-[2.5px] rounded-full bg-[#1890FF]" />
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Main form wraps all tabs so Admin "Lưu thay đổi" in footer always submits cleanly */}
+      <form id="user-detail-modal-form" onSubmit={handleSaveUser} className="space-y-4">
+        {/* TAB 1: OVERVIEW */}
+        {activeTab === 'OVERVIEW' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-5 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] flex flex-col justify-between gap-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                    Hiệu suất &amp; Effort
+                  </h3>
+                  <span className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-[#1890FF] bg-[#E6F7FF] dark:bg-sky-950/50 px-2.5 py-0.5 rounded-full">
+                    Tuần {selectedWeek}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-5">
+                  <EffortArcGauge
+                    percent={
+                      totalTasksCount > 0 ? completionRate : Math.min(100, currentWeekEffort * 5)
+                    }
+                    primaryValue={`${completionRate}%`}
+                    subLabel="hoàn thành"
+                  />
+
+                  <div className="flex-1 min-w-0 space-y-2.5 text-[12.5px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-2 text-[#5B6070] dark:text-slate-300">
+                        <span className="w-2 h-2 rounded-full bg-[#1890FF] shrink-0" />
+                        Effort lũy kế
+                      </span>
+                      <span className="font-bold text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                        {totalEffortCumulative}h
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-2 text-[#5B6070] dark:text-slate-300">
+                        <span className="w-2 h-2 rounded-full bg-[#FAAD14] shrink-0" />
+                        Effort tuần {selectedWeek}
+                      </span>
+                      <span className="font-bold text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                        {currentWeekEffort}h
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-2 text-[#5B6070] dark:text-slate-300">
+                        <span className="w-2 h-2 rounded-full bg-[#0AB185] shrink-0" />
+                        Đã xong / Đang làm
+                      </span>
+                      <span className="font-bold text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                        {completedTasksCount} / {activeTasksCount}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-[#F1F5F9] dark:border-slate-800 flex items-center justify-between text-[12px]">
+                  {isTopEffort ? (
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#0AB185]">
+                      <Trophy className="w-3.5 h-3.5" />
+                      Top Effort tuần {selectedWeek}
+                    </span>
+                  ) : isLate ? (
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#FF4D4F]">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      Có báo cáo nộp muộn tuần {selectedWeek}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[#5B6070] dark:text-slate-400">
+                      <Sparkles className="w-3.5 h-3.5 text-[#1890FF]" />
+                      Tổng hợp từ {archivedWeeksCount} tuần đã chốt
+                    </span>
+                  )}
+                </div>
               </div>
-              <div className="text-base sm:text-lg font-black text-purple-700 font-mono">
-                {totalEffortCumulative}h
+
+              <div className="lg:col-span-7 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] flex flex-col justify-between gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                      Xu hướng Effort theo tuần
+                    </h3>
+                    <TrendingUp className="w-4 h-4 text-[#1890FF]" />
+                  </div>
+                  <span className="text-[11.5px] font-medium text-[#1890FF]">
+                    {trendPoints.length > 0
+                      ? `${trendPoints[0].label} – ${trendPoints[trendPoints.length - 1].label} · ${selectedYear}`
+                      : `${selectedYear}`}
+                  </span>
+                </div>
+                <WeeklyEffortTrendChart points={trendPoints} />
               </div>
             </div>
 
-            <div className="bg-amber-50/80 border border-amber-200/80 rounded-2xl p-3 text-center space-y-0.5">
-              <div className="text-[10px] text-amber-600 font-extrabold uppercase tracking-wider">
-                Effort Tuần {selectedWeek}
-              </div>
-              <div className="text-base sm:text-lg font-black text-amber-700 font-mono">
-                {currentWeekEffort}h
-              </div>
-            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-5 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] flex flex-col gap-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                    Cần chú ý
+                  </h3>
+                  <span className="text-[11px] font-semibold text-[#838899] dark:text-slate-400">
+                    {attentionItems.length} mục
+                  </span>
+                </div>
 
-            <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3 text-center space-y-0.5">
-              <div className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">
-                Task Đang Làm
+                {attentionItems.length === 0 ? (
+                  <div className="flex items-center gap-2 text-[12.5px] text-[#088E6A] dark:text-emerald-300 bg-[#E6FCF5] dark:bg-emerald-950/40 border border-[#96F2D7] dark:border-emerald-800 rounded-[10px] px-3 py-2.5">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>Không có mục nào cần chú ý lúc này.</span>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {attentionItems.map((item) => (
+                      <div
+                        key={item.id}
+                        className={`text-[12.5px] font-medium px-3 py-2 rounded-[10px] border flex items-start gap-2 ${
+                          item.tone === 'danger'
+                            ? 'text-[#CF1322] dark:text-red-300 bg-[#FFF1F0] dark:bg-red-950/40 border-[#FFA39E] dark:border-red-900/60'
+                            : item.tone === 'warning'
+                            ? 'text-[#D46B08] dark:text-amber-300 bg-[#FFF7E6] dark:bg-amber-950/40 border-[#FFD591] dark:border-amber-900/60'
+                            : 'text-[#096DD9] dark:text-sky-300 bg-[#E6F7FF] dark:bg-sky-950/40 border-[#91CAFF] dark:border-sky-900/60'
+                        }`}
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                        <span>{item.text}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
-              <div className="text-base sm:text-lg font-black text-indigo-600 font-mono">
-                {activeTasksCount}
-              </div>
-            </div>
 
-            <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3 text-center space-y-0.5">
-              <div className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">
-                Đã Hoàn Thành
-              </div>
-              <div className="text-base sm:text-lg font-black text-emerald-600 font-mono">
-                {completedTasksCount}
+              <div className="lg:col-span-7 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] flex flex-col gap-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                    Hoạt động gần đây
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('JOB')}
+                    className="text-[12px] font-medium text-[#1890FF] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    Xem lịch sử
+                    <ArrowRight className="w-3 h-3" />
+                  </button>
+                </div>
+
+                {recentActivityTasks.length === 0 ? (
+                  <div className="text-[12.5px] text-[#838899] dark:text-slate-400 py-3">
+                    Chưa có hoạt động task nào được ghi nhận.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#F1F5F9] dark:divide-slate-800">
+                    {recentActivityTasks.map((t) => (
+                      <div
+                        key={t.id}
+                        className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-3 text-[12.5px]"
+                      >
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              t.status === 'Done' || (t.completionPercentage || 0) >= 100
+                                ? 'bg-[#0AB185]'
+                                : 'bg-[#1890FF]'
+                            }`}
+                          />
+                          <span className="text-[#1D202A] dark:text-slate-200 font-medium truncate">
+                            {t.code ? `${t.code} · ` : ''}
+                            {t.title}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="text-[11px] font-semibold text-[#5B6070] dark:text-slate-400 tabular-nums">
+                            {t.completionPercentage || 0}%
+                          </span>
+                          <span className="text-[11.5px] text-[#838899] dark:text-slate-400 font-mono tabular-nums">
+                            {formatProfileShortDate(t.updatedAt || t.lastSubmittedAt || t.createdAt)}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>
+        )}
 
-          {/* Admin Edit Controls: Level & Specializations + Personal Profile Info */}
-          <form id="user-detail-modal-form" onSubmit={handleSaveUser} className="space-y-4">
-            <div className="border border-purple-200/80 rounded-2xl p-4 bg-purple-50/30 space-y-4 shadow-2xs">
-              <h4 className="text-xs font-bold text-purple-900 uppercase tracking-wider flex items-center gap-1.5 border-b border-purple-100 pb-2">
-                <Shield className="w-4 h-4 text-purple-600" />
-                {isAdmin ? 'Quản Lý Phân Quyền & Vai Trò Chuyên Môn (Admin Only)' : 'Phân Quyền & Vị Trí Chuyên Môn'}
-              </h4>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {/* Level / Quyền */}
-                <div>
-                  <label className="text-xs font-semibold text-slate-700 block mb-1">
-                    Cấp Phân Quyền Tổng Thể (System Level):
-                  </label>
-                  {isAdmin ? (
-                    <Dropdown
-                      value={userRole}
-                      onChange={(newRole) => handleUserRoleChange(newRole as UserRole)}
-                      options={[
-                        { value: 'Leader', label: '👑 Leader (Trưởng nhóm)' },
-                        { value: 'Advisor', label: '🎖️ Advisor (Cố vấn)' },
-                        { value: 'Member', label: '👥 Member (Thành viên)' },
-                        { value: 'Admin', label: '🛡️ Admin (Quản trị)' },
-                      ]}
-                      className="w-full"
-                      buttonClassName="py-2 px-3 text-xs bg-white border-purple-300 font-bold text-slate-800 shadow-2xs"
-                    />
-                  ) : (
-                    <div className="py-2 px-3 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-700">
-                      {userRole}
-                    </div>
+        {/* TAB 2: PERSONAL */}
+        {activeTab === 'PERSONAL' && !isEditingProfile && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                    Thông tin cá nhân
+                  </h3>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setIsEditingProfile(true)}
+                      className="text-[12px] font-medium text-[#1890FF] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Edit2 className="w-3 h-3" />
+                      Chỉnh sửa
+                    </button>
                   )}
                 </div>
 
-                {/* Staff Code (Read-Only) */}
-                <div>
-                  <label className="text-xs font-semibold text-slate-700 block mb-1">
-                    Staff Code (Username):
-                  </label>
-                  <div className="py-2 px-3 bg-white border border-slate-200 rounded-xl text-xs font-mono font-bold text-indigo-700 shadow-2xs">
-                    @{liveUser.account}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5">
+                      Họ và tên
+                    </div>
+                    <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                      {userName || liveUser.name}
+                    </div>
                   </div>
+                  <div>
+                    <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5">
+                      Mã nhân viên
+                    </div>
+                    <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono">
+                      @{liveUser.account}
+                    </div>
+                  </div>
+                  {(userBirthDate || liveUser.birthDate) && (
+                    <div>
+                      <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                        <Calendar className="w-3 h-3" /> Năm sinh
+                      </div>
+                      <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                        {userBirthDate || liveUser.birthDate}
+                      </div>
+                    </div>
+                  )}
+                  {(userEmail || liveUser.email) && (
+                    <div className="min-w-0">
+                      <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                        <Mail className="w-3 h-3" /> Email
+                      </div>
+                      <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 truncate">
+                        {userEmail || liveUser.email}
+                      </div>
+                    </div>
+                  )}
+                  {canViewPrivateInfo && (userPhone || liveUser.phone) && (
+                    <div>
+                      <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                        <Phone className="w-3 h-3" /> Số điện thoại
+                      </div>
+                      <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono">
+                        {userPhone || liveUser.phone}
+                      </div>
+                    </div>
+                  )}
+                  {(userTelegramAccount || liveUser.telegramAccount) && (
+                    <div>
+                      <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                        <Send className="w-3 h-3 text-[#1890FF]" /> Telegram
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-[13.5px] font-semibold text-[#1890FF] font-mono">
+                          @{(userTelegramAccount || liveUser.telegramAccount || '').replace(/^@+/, '')}
+                        </span>
+                        {liveUser.telegramUserId && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#E6FCF5] text-[#088E6A] font-semibold border border-[#96F2D7]">
+                            Đã gắn ID
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                    Vị trí chuyên môn &amp; Kỹ năng
+                  </h3>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('PERMISSIONS')}
+                      className="text-[12px] font-medium text-[#1890FF] hover:underline cursor-pointer"
+                    >
+                      Phân quyền
+                    </button>
+                  )}
                 </div>
 
-                {/* Specializations (Role Position) */}
-                <div className="sm:col-span-2 space-y-1.5">
-                  <label className="text-xs font-semibold text-slate-700 block">
-                    Vị Trí Chuyên Môn Kiêm Nhiệm (Role):
-                  </label>
-                  <div className="flex flex-wrap gap-2 pt-0.5">
-                    {roles.map((r) => {
-                      const isChecked = selectedSpecs.includes(r.code);
+                <div className="space-y-1.5">
+                  <div className="text-[11.5px] text-[#838899] dark:text-slate-400">
+                    Team / Chuyên môn
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {selectedSpecs.map((spec) => {
+                      const matched = roles.find((r) => r.code === spec);
+                      const specRole = specRoles[spec] || getUserRoleInSpec(liveUser, spec);
                       return (
-                        <button
-                          key={r.id}
-                          type="button"
-                          onClick={() => toggleSpec(r.code)}
-                          disabled={!isAdmin}
-                          className={`px-3 py-1.5 rounded-xl border text-xs font-semibold transition flex items-center gap-1.5 ${
-                            isChecked
-                              ? 'bg-purple-600 text-white border-purple-600 shadow-sm font-bold'
-                              : 'bg-white text-slate-600 border-slate-300 hover:bg-purple-50'
-                          } ${!isAdmin ? 'cursor-default opacity-85' : 'active:scale-95'}`}
+                        <span
+                          key={spec}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[9px] bg-[#F0F7FF] dark:bg-sky-950/40 border border-[#BAE0FF] dark:border-sky-800/70 text-[12px] font-semibold text-[#096DD9] dark:text-sky-300"
                         >
-                          {isChecked ? (
-                            <CheckSquare className="w-3.5 h-3.5 text-white" />
-                          ) : (
-                            <Square className="w-3.5 h-3.5 text-slate-400" />
-                          )}
+                          <Layers className="w-3.5 h-3.5" />
                           <span>
-                            {r.name && r.name.trim().toLowerCase() !== r.code.trim().toLowerCase() ? `${r.code} (${r.name})` : r.code}
+                            {spec}
+                            {matched?.name && matched.name.trim().toLowerCase() !== spec.trim().toLowerCase()
+                              ? ` (${matched.name})`
+                              : ''}
                           </span>
-                        </button>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-800 text-[#5B6070] dark:text-slate-300 font-medium">
+                            {specRole}
+                          </span>
+                        </span>
                       );
                     })}
                   </div>
                 </div>
 
-                {/* Granular Role per Specialization Selector Matrix */}
-                {selectedSpecs.length > 0 && userRole !== 'Admin' && (
-                  <div className="sm:col-span-2 pt-3 space-y-2.5 border-t border-purple-200/80">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                      <label className="text-xs font-bold text-purple-950 block flex items-center gap-1.5">
-                        <Shield className="w-3.5 h-3.5 text-purple-600" />
-                        Phân Quyền Vai Trò Cho Từng Nghiệp Vụ Chuyên Môn:
-                      </label>
-                      <span className="text-[11px] text-purple-700 font-medium italic">
-                        (Thiết lập riêng vai trò Leader / Advisor / Member cho từng team)
-                      </span>
+                {skillTokens.length > 0 && (
+                  <div className="space-y-1.5 pt-2 border-t border-[#F1F5F9] dark:border-slate-800">
+                    <div className="text-[11.5px] text-[#838899] dark:text-slate-400">
+                      Công nghệ &amp; Kỹ năng thế mạnh
                     </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {selectedSpecs.map((spec) => {
-                        const currentSpecRole = specRoles[spec] || userRole || 'Member';
-                        const rObj = roles.find((r) => r.code === spec);
-                        return (
-                          <div
-                            key={spec}
-                            className="bg-white border border-purple-200/90 rounded-xl p-3 shadow-2xs space-y-2.5"
-                          >
-                            <div className="flex items-center justify-between">
-                              <span className="font-bold text-xs text-slate-800 flex items-center gap-1.5">
-                                <span className="font-mono text-purple-800 bg-purple-100 px-2 py-0.5 rounded text-xs font-black">
-                                  {spec}
-                                </span>
-                                {rObj?.name && rObj.name !== spec && (
-                                  <span className="text-[11px] text-slate-500 font-normal truncate max-w-[130px]">
-                                    ({rObj.name})
-                                  </span>
-                                )}
-                              </span>
-                              <span
-                                className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                                  currentSpecRole === 'Leader'
-                                    ? 'bg-amber-100 text-amber-800 border-amber-300'
-                                    : currentSpecRole === 'Advisor'
-                                    ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                                    : 'bg-blue-100 text-blue-800 border-blue-300'
-                                }`}
-                              >
-                                {currentSpecRole === 'Leader'
-                                  ? '👑 Leader'
-                                  : currentSpecRole === 'Advisor'
-                                  ? '🎖️ Advisor'
-                                  : '👥 Member'}
-                              </span>
-                            </div>
-
-                            {isAdmin ? (
-                              <div className="grid grid-cols-3 gap-1.5">
-                                {(['Leader', 'Advisor', 'Member'] as UserRole[]).map((rOption) => {
-                                  const isSelected = currentSpecRole === rOption;
-                                  const optColor =
-                                    rOption === 'Leader'
-                                      ? isSelected
-                                        ? 'bg-amber-500 text-white font-bold border-amber-500 shadow-xs'
-                                        : 'bg-amber-50/60 text-amber-800 hover:bg-amber-100 border-amber-200'
-                                      : rOption === 'Advisor'
-                                      ? isSelected
-                                        ? 'bg-emerald-600 text-white font-bold border-emerald-600 shadow-xs'
-                                        : 'bg-emerald-50/60 text-emerald-800 hover:bg-emerald-100 border-emerald-200'
-                                      : isSelected
-                                      ? 'bg-blue-600 text-white font-bold border-blue-600 shadow-xs'
-                                      : 'bg-blue-50/60 text-blue-800 hover:bg-blue-100 border-blue-200';
-
-                                  return (
-                                    <button
-                                      key={rOption}
-                                      type="button"
-                                      onClick={() => handleSpecRoleChange(spec, rOption)}
-                                      className={`py-1 px-1 rounded-lg text-[11px] border transition flex items-center justify-center gap-1 cursor-pointer active:scale-95 font-semibold ${optColor}`}
-                                    >
-                                      <span>
-                                        {rOption === 'Leader'
-                                          ? '👑 Leader'
-                                          : rOption === 'Advisor'
-                                          ? '🎖️ Advisor'
-                                          : '👥 Member'}
-                                      </span>
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            ) : (
-                              <div className="text-[11px] font-medium text-slate-600">
-                                Vai trò: <span className="font-bold">{currentSpecRole}</span>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                    <div className="flex flex-wrap gap-1.5">
+                      {skillTokens.map((sk) => (
+                        <span
+                          key={sk}
+                          className="px-2.5 py-1 rounded-full bg-[#F8FAFC] dark:bg-slate-800 border border-[#E2E8F0] dark:border-slate-700 text-[12px] font-medium text-[#1D202A] dark:text-slate-200"
+                        >
+                          {sk}
+                        </span>
+                      ))}
                     </div>
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Personal Details Section (View Mode with Edit Trigger or Active Edit Mode) */}
-            <div className={`border rounded-2xl p-4 bg-white space-y-3.5 shadow-2xs transition-all duration-200 ${
-              isEditingProfile ? 'border-purple-300 ring-2 ring-purple-100/80 bg-purple-50/10' : 'border-slate-200'
-            }`}>
-              <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
-                <div className="flex items-center gap-2">
-                  <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
-                    <FileText className="w-4 h-4 text-purple-600" />
-                    Hồ Sơ Lý Lịch Nhân Sự
-                  </h4>
-                  {isEditingProfile && (
-                    <span className="inline-flex items-center gap-1 text-[10px] text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-md font-bold animate-pulse">
-                      <Edit2 className="w-3 h-3 text-purple-600" />
-                      Đang mở chỉnh sửa
-                    </span>
-                  )}
+            {canViewPrivateInfo &&
+              (userCccd || liveUser.cccd || userBankAccount || liveUser.bankAccount) && (
+                <div className="rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-3">
+                  <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                    Định danh &amp; Thanh toán
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {(userCccd || liveUser.cccd) && (
+                      <div>
+                        <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                          <IdCard className="w-3.5 h-3.5" /> Số căn cước (CCCD)
+                        </div>
+                        <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono">
+                          {userCccd || liveUser.cccd}
+                        </div>
+                      </div>
+                    )}
+                    {(userBankAccount || liveUser.bankAccount) && (
+                      <div>
+                        <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                          <CreditCard className="w-3.5 h-3.5" /> Tài khoản ngân hàng thụ hưởng
+                        </div>
+                        <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono">
+                          {userBankAccount || liveUser.bankAccount}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+          </div>
+        )}
+
+        {/* TAB 2 EDIT MODE (Admin Only) */}
+        {activeTab === 'PERSONAL' && isEditingProfile && isAdmin && (
+          <div className="rounded-[16px] bg-white dark:bg-slate-900 border border-[#BAE0FF] dark:border-sky-800/70 p-4 sm:p-5 shadow-sm space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-[#F1F5F9] dark:border-slate-800">
+              <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100 flex items-center gap-2">
+                <Edit2 className="w-4 h-4 text-[#1890FF]" />
+                Chỉnh sửa hồ sơ nhân sự
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  const snapshot = lastSavedSnapshotRef.current;
+                  const baseUser = snapshot || liveUser;
+                  const isProfileDirty =
+                    userName.trim() !== (baseUser.name || '') ||
+                    userPhone.trim() !== (baseUser.phone || '') ||
+                    userEmail.trim() !== (baseUser.email || '') ||
+                    userCccd.trim() !== (baseUser.cccd || '') ||
+                    userBirthDate.trim() !==
+                      (baseUser.birthDate ? String(baseUser.birthDate) : '') ||
+                    userBankAccount.trim() !== (baseUser.bankAccount || '') ||
+                    userTechnologies.trim() !== (baseUser.technologies || '');
+
+                  const resetFields = () => {
+                    setUserName(baseUser.name || '');
+                    setUserPhone(baseUser.phone || '');
+                    setUserEmail(baseUser.email || '');
+                    setUserCccd(baseUser.cccd || '');
+                    setUserBirthDate(baseUser.birthDate ? String(baseUser.birthDate) : '');
+                    setUserBankAccount(baseUser.bankAccount || '');
+                    setUserTechnologies(baseUser.technologies || '');
+                    setIsEditingProfile(false);
+                    setErrorMsg('');
+                  };
+
+                  if (isProfileDirty) {
+                    confirmDialog({
+                      title: 'Hủy chỉnh sửa hồ sơ',
+                      message:
+                        'Các thông tin bạn vừa nhập sẽ không được lưu. Bạn có chắc chắn muốn hủy chỉnh sửa không?',
+                      confirmText: 'Hủy thay đổi',
+                      cancelText: 'Tiếp tục sửa',
+                      type: 'warning',
+                      onConfirm: resetFields,
+                    });
+                  } else {
+                    resetFields();
+                  }
+                }}
+                className="flex items-center gap-1 px-2.5 py-1 text-[#5B6070] hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold rounded-lg border border-[#E2E8F0] dark:border-slate-700 transition cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Hủy</span>
+              </button>
+            </div>
+
+            {/* Quick Sheet Paste Bar */}
+            <div className="bg-[#F0F7FF] dark:bg-sky-950/30 border border-[#BAE0FF] dark:border-sky-800/60 rounded-[12px] p-2.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2 text-xs">
+              <div className="flex items-center gap-1.5 text-[#096DD9] dark:text-sky-300 font-semibold shrink-0">
+                <FileSpreadsheet className="w-4 h-4" />
+                <span>Dán từ Sheet:</span>
+              </div>
+              <input
+                type="text"
+                placeholder="Dán (Ctrl + V) dòng thông tin copy từ Google Sheet để tự động điền..."
+                onPaste={(e) => {
+                  const text = e.clipboardData.getData('text');
+                  if (text) {
+                    e.preventDefault();
+                    const parsed = parseSheetRow(text, roles);
+                    if (parsed) {
+                      if (parsed.name) setUserName(parsed.name);
+                      if (parsed.phone) setUserPhone(parsed.phone);
+                      if (parsed.email) setUserEmail(parsed.email);
+                      if (parsed.cccd) setUserCccd(parsed.cccd);
+                      if (parsed.birthDate) setUserBirthDate(parsed.birthDate);
+                      if (parsed.bankAccount) setUserBankAccount(parsed.bankAccount);
+                      if (parsed.technologies) setUserTechnologies(parsed.technologies);
+                      if (parsed.specializations.length > 0)
+                        setSelectedSpecs(parsed.specializations);
+                      if (parsed.role) setUserRole(parsed.role);
+                      setSuccessMsg(
+                        `Đã trích xuất thông tin từ Sheet cho ${parsed.name || liveUser.name}!`
+                      );
+                      setTimeout(() => setSuccessMsg(''), 3000);
+                    } else {
+                      setErrorMsg('Không thể nhận diện định dạng dòng từ Sheet.');
+                      setTimeout(() => setErrorMsg(''), 3000);
+                    }
+                  }
+                }}
+                className="flex-1 bg-white dark:bg-slate-900 border border-[#BAE0FF] dark:border-sky-800 rounded-[8px] px-2.5 py-1.5 text-xs focus:outline-none focus:border-[#1890FF]"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const text = await navigator.clipboard.readText();
+                    if (text) {
+                      const parsed = parseSheetRow(text, roles);
+                      if (parsed) {
+                        if (parsed.name) setUserName(parsed.name);
+                        if (parsed.phone) setUserPhone(parsed.phone);
+                        if (parsed.email) setUserEmail(parsed.email);
+                        if (parsed.cccd) setUserCccd(parsed.cccd);
+                        if (parsed.birthDate) setUserBirthDate(parsed.birthDate);
+                        if (parsed.bankAccount) setUserBankAccount(parsed.bankAccount);
+                        if (parsed.technologies) setUserTechnologies(parsed.technologies);
+                        if (parsed.specializations.length > 0)
+                          setSelectedSpecs(parsed.specializations);
+                        if (parsed.role) setUserRole(parsed.role);
+                        setSuccessMsg(
+                          `Đã trích xuất thông tin từ Sheet cho ${parsed.name || liveUser.name}!`
+                        );
+                        setTimeout(() => setSuccessMsg(''), 3000);
+                      }
+                    }
+                  } catch {}
+                }}
+                className="px-3 py-1.5 bg-[#1890FF] hover:bg-[#40A9FF] text-white rounded-[8px] text-xs font-semibold shrink-0 flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Dán Clipboard</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                  Họ &amp; Tên <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={userName}
+                  onChange={(e) => setUserName(e.target.value)}
+                  required
+                  className={inputBaseClass}
+                />
+              </div>
+              <div>
+                <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                  Số điện thoại
+                </label>
+                <input
+                  type="text"
+                  value={userPhone}
+                  onChange={(e) => setUserPhone(e.target.value)}
+                  className={`${inputBaseClass} font-mono`}
+                />
+              </div>
+              <div>
+                <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                  Gmail / Email
+                </label>
+                <input
+                  type="email"
+                  value={userEmail}
+                  onChange={(e) => setUserEmail(e.target.value)}
+                  className={inputBaseClass}
+                />
+              </div>
+              <div>
+                <label className="text-[11.5px] font-semibold text-[#1890FF] block mb-1">
+                  Account Telegram
+                </label>
+                <input
+                  type="text"
+                  value={userTelegramAccount}
+                  onChange={(e) => setUserTelegramAccount(e.target.value)}
+                  placeholder="VD: @lichbich"
+                  className={`${inputBaseClass} font-mono`}
+                />
+              </div>
+              <div>
+                <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                  Số căn cước (CCCD)
+                </label>
+                <input
+                  type="text"
+                  value={userCccd}
+                  onChange={(e) => setUserCccd(e.target.value)}
+                  className={`${inputBaseClass} font-mono`}
+                />
+              </div>
+              <div>
+                <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                  Năm sinh
+                </label>
+                <input
+                  type="text"
+                  value={userBirthDate}
+                  onChange={(e) => setUserBirthDate(e.target.value)}
+                  placeholder="YYYY"
+                  className={`${inputBaseClass} font-mono`}
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                  Tài khoản ngân hàng thụ hưởng
+                </label>
+                <input
+                  type="text"
+                  value={userBankAccount}
+                  onChange={(e) => setUserBankAccount(e.target.value)}
+                  className={`${inputBaseClass} font-mono`}
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                  Kỹ năng / Công nghệ (cách nhau bằng dấu phẩy)
+                </label>
+                <input
+                  type="text"
+                  value={userTechnologies}
+                  onChange={(e) => setUserTechnologies(e.target.value)}
+                  placeholder="ReactJS, Next.js, Figma, BA..."
+                  className={inputBaseClass}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: JOB & ACHIEVEMENTS */}
+        {activeTab === 'JOB' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-7 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                    Lịch sử chốt tuần
+                  </h3>
+                  <span className="text-[11.5px] font-medium text-[#838899] dark:text-slate-400">
+                    {jobSummaryStats.totalWeeks} tuần
+                  </span>
                 </div>
 
-                {isAdmin && (
-                  <div>
-                    {!isEditingProfile ? (
-                      <button
-                        type="button"
-                        onClick={() => setIsEditingProfile(true)}
-                        className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-50 hover:bg-purple-100 text-purple-700 text-xs font-bold rounded-xl border border-purple-200/90 transition active:scale-95 shadow-2xs cursor-pointer"
-                        title="Bấm vào để mở các ô nhập liệu chỉnh sửa hồ sơ"
-                      >
-                        <Edit2 className="w-3.5 h-3.5 text-purple-600" />
-                        <span>Chỉnh Sửa Hồ Sơ</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const snapshot = lastSavedSnapshotRef.current;
-                          const baseUser = snapshot || liveUser;
-                          const isProfileDirty =
-                            userName.trim() !== (baseUser.name || '') ||
-                            userPhone.trim() !== (baseUser.phone || '') ||
-                            userEmail.trim() !== (baseUser.email || '') ||
-                            userCccd.trim() !== (baseUser.cccd || '') ||
-                            userBirthDate.trim() !== (baseUser.birthDate ? String(baseUser.birthDate) : '') ||
-                            userBankAccount.trim() !== (baseUser.bankAccount || '') ||
-                            userTechnologies.trim() !== (baseUser.technologies || '');
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div className="rounded-[12px] bg-[#F8FAFC] dark:bg-slate-800/70 border border-[#EEF2F6] dark:border-slate-700/70 p-3">
+                    <div className="text-[18px] font-bold text-[#1D202A] dark:text-slate-100 tabular-nums">
+                      {jobSummaryStats.totalWeeks}
+                    </div>
+                    <div className="text-[11px] text-[#838899] dark:text-slate-400 font-medium">
+                      Tuần đã chốt
+                    </div>
+                  </div>
+                  <div className="rounded-[12px] bg-[#F8FAFC] dark:bg-slate-800/70 border border-[#EEF2F6] dark:border-slate-700/70 p-3">
+                    <div className="text-[18px] font-bold text-[#0AB185] tabular-nums">
+                      {jobSummaryStats.onTimeWeeks}
+                    </div>
+                    <div className="text-[11px] text-[#838899] dark:text-slate-400 font-medium">
+                      Đúng hạn
+                    </div>
+                  </div>
+                  <div className="rounded-[12px] bg-[#F8FAFC] dark:bg-slate-800/70 border border-[#EEF2F6] dark:border-slate-700/70 p-3">
+                    <div className="text-[18px] font-bold text-[#1890FF] tabular-nums">
+                      {jobSummaryStats.topWeeks}
+                    </div>
+                    <div className="text-[11px] text-[#838899] dark:text-slate-400 font-medium">
+                      Top Effort
+                    </div>
+                  </div>
+                  <div className="rounded-[12px] bg-[#F8FAFC] dark:bg-slate-800/70 border border-[#EEF2F6] dark:border-slate-700/70 p-3">
+                    <div className="text-[18px] font-bold text-[#FF4D4F] tabular-nums">
+                      {jobSummaryStats.lateWeeks}
+                    </div>
+                    <div className="text-[11px] text-[#838899] dark:text-slate-400 font-medium">
+                      Báo cáo trễ
+                    </div>
+                  </div>
+                </div>
 
-                          const resetFields = () => {
-                            setUserName(baseUser.name || '');
-                            setUserPhone(baseUser.phone || '');
-                            setUserEmail(baseUser.email || '');
-                            setUserCccd(baseUser.cccd || '');
-                            setUserBirthDate(baseUser.birthDate ? String(baseUser.birthDate) : '');
-                            setUserBankAccount(baseUser.bankAccount || '');
-                            setUserTechnologies(baseUser.technologies || '');
-                            setIsEditingProfile(false);
-                            setErrorMsg('');
-                          };
-
-                          if (isProfileDirty) {
-                            confirmDialog({
-                              title: 'Hủy chỉnh sửa hồ sơ',
-                              message: 'Các thông tin bạn vừa nhập sẽ không được lưu. Bạn có chắc chắn muốn hủy chỉnh sửa không?',
-                              confirmText: 'Hủy thay đổi',
-                              cancelText: 'Tiếp tục sửa',
-                              type: 'warning',
-                              onConfirm: resetFields,
-                            });
-                          } else {
-                            resetFields();
-                          }
-                        }}
-                        className="flex items-center gap-1 px-2.5 py-1 text-slate-500 hover:text-slate-800 hover:bg-slate-100 text-xs font-semibold rounded-lg border border-slate-200 transition active:scale-95 cursor-pointer"
+                {userArchivedHistory.length === 0 ? (
+                  <div className="text-[12.5px] text-[#838899] dark:text-slate-400 py-2">
+                    Chưa có dữ liệu chốt tuần cho thành viên này.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#F1F5F9] dark:divide-slate-800 max-h-[240px] overflow-y-auto pr-1">
+                    {userArchivedHistory.slice(0, 8).map((item) => (
+                      <div
+                        key={`${item.year}-${item.weekNumber}`}
+                        className="py-2.5 flex items-center justify-between gap-3 text-[12.5px]"
                       >
-                        <X className="w-3.5 h-3.5" />
-                        <span>Hủy Chỉnh Sửa</span>
-                      </button>
-                    )}
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[#1D202A] dark:text-slate-100">
+                            Tuần {item.weekNumber} / {item.year}
+                          </div>
+                          <div className="text-[11px] text-[#838899] dark:text-slate-400 flex items-center gap-1.5">
+                            <Clock className="w-3 h-3" />
+                            Chốt ngày {formatProfileShortDate(item.archivedAt)}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="font-mono font-bold text-[#1D202A] dark:text-slate-100 tabular-nums">
+                            {Math.round((Number(item.award.totalEffort) || 0) * 10) / 10}h
+                          </span>
+                          {item.award.isLate ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#FF4D4F] bg-[#FFF1F0] dark:bg-red-950/40 px-2 py-0.5 rounded-full">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#FF4D4F]" />
+                              Trễ hạn
+                            </span>
+                          ) : item.award.isTopEffort ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1890FF] bg-[#E6F7FF] dark:bg-sky-950/40 px-2 py-0.5 rounded-full">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#1890FF]" />
+                              Top {item.award.topEffortRank || 1}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0AB185] bg-[#E6FCF5] dark:bg-emerald-950/40 px-2 py-0.5 rounded-full">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185]" />
+                              Đúng hạn
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
 
-              {!isEditingProfile ? (
-                /* VIEW MODE: Read-only display cards to prevent accidental changes */
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                  <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200/70 space-y-0.5">
-                    <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">Họ & Tên</span>
-                    <span className="font-bold text-slate-800 text-xs">{userName || liveUser.name || '—'}</span>
-                  </div>
-
-                  <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200/70 space-y-0.5">
-                    <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block flex items-center gap-1">
-                      <Phone className="w-3 h-3 text-slate-400" /> Số Điện Thoại
-                    </span>
-                    <span className="font-mono font-bold text-slate-800">{userPhone || liveUser.phone || '—'}</span>
-                  </div>
-
-                  <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200/70 space-y-0.5">
-                    <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block flex items-center gap-1">
-                      <Mail className="w-3 h-3 text-slate-400" /> Gmail / Email
-                    </span>
-                    <span className="font-semibold text-slate-800 truncate block">{userEmail || liveUser.email || '—'}</span>
-                  </div>
-
-                  <div className="bg-sky-50/70 p-2.5 rounded-xl border border-sky-200/70 space-y-0.5">
-                    <span className="text-[10px] text-sky-600 uppercase font-bold tracking-wider block flex items-center gap-1">
-                      <Send className="w-3 h-3 text-sky-500" /> Account Telegram
-                    </span>
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="font-mono font-bold text-sky-700">
-                        {(userTelegramAccount || liveUser.telegramAccount)
-                          ? `@${(userTelegramAccount || liveUser.telegramAccount || '').replace(/^@+/, '')}`
-                          : '—'}
-                      </span>
-                      {liveUser.telegramUserId && (
-                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-semibold border border-emerald-200">
-                          Đã gắn ID
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {(isAdmin || currentUser?.account?.toLowerCase() === liveUser.account.toLowerCase()) && (
-                    <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200/70 space-y-0.5">
-                      <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block flex items-center gap-1">
-                        <FileText className="w-3 h-3 text-slate-400" /> Số Căn Cước (CCCD)
-                      </span>
-                      <span className="font-mono font-bold text-slate-800">{userCccd || liveUser.cccd || '—'}</span>
-                    </div>
-                  )}
-
-                  <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200/70 space-y-0.5">
-                    <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block flex items-center gap-1">
-                      <Calendar className="w-3 h-3 text-slate-400" /> Năm Sinh
-                    </span>
-                    <span className="font-mono font-bold text-slate-800">{userBirthDate || liveUser.birthDate || '—'}</span>
-                  </div>
-
-                  {(isAdmin || currentUser?.account?.toLowerCase() === liveUser.account.toLowerCase()) && (
-                    <div className="sm:col-span-2 bg-slate-50 p-2.5 rounded-xl border border-slate-200/70 space-y-0.5">
-                      <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block flex items-center gap-1">
-                        <CreditCard className="w-3 h-3 text-slate-400" /> Tài Khoản Ngân Hàng (Tk Bank)
-                      </span>
-                      <span className="font-mono font-bold text-slate-800 text-[11px] block">
-                        {userBankAccount || liveUser.bankAccount || '—'}
-                      </span>
-                    </div>
-                  )}
-
-                  <div className="sm:col-span-2 bg-indigo-50/60 p-2.5 rounded-xl border border-indigo-100 space-y-0.5">
-                    <span className="text-[10px] text-indigo-500 uppercase font-bold tracking-wider block flex items-center gap-1">
-                      <Cpu className="w-3 h-3 text-indigo-500" /> Kỹ Năng / Công Nghệ (Technology)
-                    </span>
-                    <span className="font-semibold text-indigo-700 text-xs block">
-                      {userTechnologies || liveUser.technologies || '—'}
-                    </span>
-                  </div>
-                </div>
-              ) : (
-                /* EDIT MODE: Active, bright input fields for editing */
-                <div className="space-y-3.5 animate-in fade-in duration-150">
-                  {/* Quick Sheet Paste Bar in Edit Mode */}
-                  <div className="bg-purple-50/80 border border-purple-200/90 rounded-xl p-2.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2 text-xs">
-                    <div className="flex items-center gap-1.5 text-purple-900 font-bold shrink-0">
-                      <FileSpreadsheet className="w-4 h-4 text-purple-600" />
-                      <span>Dán từ Sheet:</span>
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Dán (Ctrl + V) dòng thông tin copy từ Google Sheet để tự động điền..."
-                      onPaste={(e) => {
-                        const text = e.clipboardData.getData('text');
-                        if (text) {
-                          e.preventDefault();
-                          const parsed = parseSheetRow(text, roles);
-                          if (parsed) {
-                            if (parsed.name) setUserName(parsed.name);
-                            if (parsed.phone) setUserPhone(parsed.phone);
-                            if (parsed.email) setUserEmail(parsed.email);
-                            if (parsed.cccd) setUserCccd(parsed.cccd);
-                            if (parsed.birthDate) setUserBirthDate(parsed.birthDate);
-                            if (parsed.bankAccount) setUserBankAccount(parsed.bankAccount);
-                            if (parsed.technologies) setUserTechnologies(parsed.technologies);
-                            if (parsed.specializations.length > 0) setSelectedSpecs(parsed.specializations);
-                            if (parsed.role) setUserRole(parsed.role);
-                            setSuccessMsg(`Đã trích xuất thông tin từ Sheet cho ${parsed.name || liveUser.name}!`);
-                            setTimeout(() => setSuccessMsg(''), 3000);
-                          } else {
-                            setErrorMsg('Không thể nhận diện định dạng dòng từ Sheet.');
-                            setTimeout(() => setErrorMsg(''), 3000);
-                          }
-                        }
-                      }}
-                      className="flex-1 bg-white border border-purple-300 rounded-lg px-2.5 py-1 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-purple-600 focus:ring-1 focus:ring-purple-200"
-                    />
+              <div className="lg:col-span-5 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                    Chuyên môn &amp; Kỹ năng
+                  </h3>
+                  {isAdmin && (
                     <button
                       type="button"
-                      onClick={async () => {
-                        try {
-                          const text = await navigator.clipboard.readText();
-                          if (text) {
-                            const parsed = parseSheetRow(text, roles);
-                            if (parsed) {
-                              if (parsed.name) setUserName(parsed.name);
-                              if (parsed.phone) setUserPhone(parsed.phone);
-                              if (parsed.email) setUserEmail(parsed.email);
-                              if (parsed.cccd) setUserCccd(parsed.cccd);
-                              if (parsed.birthDate) setUserBirthDate(parsed.birthDate);
-                              if (parsed.bankAccount) setUserBankAccount(parsed.bankAccount);
-                              if (parsed.technologies) setUserTechnologies(parsed.technologies);
-                              if (parsed.specializations.length > 0) setSelectedSpecs(parsed.specializations);
-                              if (parsed.role) setUserRole(parsed.role);
-                              setSuccessMsg(`Đã trích xuất thông tin từ Sheet cho ${parsed.name || liveUser.name}!`);
-                              setTimeout(() => setSuccessMsg(''), 3000);
-                            }
-                          }
-                        } catch {
-                          // ignore
-                        }
-                      }}
-                      className="px-2.5 py-1 bg-purple-600 hover:bg-purple-500 text-white rounded-lg text-xs font-bold transition shrink-0 active:scale-95 flex items-center justify-center gap-1 cursor-pointer"
+                      onClick={() => setActiveTab('PERMISSIONS')}
+                      className="text-[12px] font-medium text-[#1890FF] hover:underline cursor-pointer"
                     >
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>Dán Clipboard</span>
+                      Sửa
                     </button>
-                  </div>
+                  )}
+                </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                    {/* Họ & Tên */}
-                    <div>
-                      <label className="text-[10px] text-slate-600 uppercase font-bold tracking-wider block mb-1 flex items-center gap-1">
-                        <UserIcon className="w-3 h-3 text-purple-600" /> Họ & Tên <span className="text-red-500">*</span>
-                      </label>
-                      <input
-                        type="text"
-                        value={userName}
-                        onChange={(e) => setUserName(e.target.value)}
-                      placeholder="Nhập họ và tên..."
-                      required
-                      className="w-full bg-white border border-purple-300 rounded-xl px-3 py-2 text-xs text-slate-800 font-bold focus:outline-none focus:border-purple-600 focus:ring-2 focus:ring-purple-200 shadow-2xs transition"
-                    />
-                  </div>
+                <div className="space-y-2.5">
+                  {selectedSpecs.map((spec) => {
+                    const matched = roles.find((r) => r.code === spec);
+                    const specRole = specRoles[spec] || getUserRoleInSpec(liveUser, spec);
+                    const levelPct =
+                      specRole === 'Admin' || specRole === 'Leader'
+                        ? 100
+                        : specRole === 'Advisor'
+                        ? 85
+                        : 65;
+                    return (
+                      <div key={spec} className="space-y-1">
+                        <div className="flex items-center justify-between text-[12.5px]">
+                          <span className="font-semibold text-[#1D202A] dark:text-slate-100">
+                            {spec}
+                            {matched?.name && matched.name.trim().toLowerCase() !== spec.trim().toLowerCase()
+                              ? ` · ${matched.name}`
+                              : ''}
+                          </span>
+                          <span className="text-[11px] font-semibold text-[#1890FF]">
+                            {specRole}
+                          </span>
+                        </div>
+                        <div className="h-[6px] rounded-full bg-[#EEF2F6] dark:bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-[#1890FF] transition-all duration-300"
+                            style={{ width: `${levelPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
 
-                  {/* Số Điện Thoại */}
-                  <div>
-                    <label className="text-[10px] text-slate-600 uppercase font-bold tracking-wider block mb-1 flex items-center gap-1">
-                      <Phone className="w-3 h-3 text-purple-600" /> Số Điện Thoại
-                    </label>
-                    <input
-                      type="text"
-                      value={userPhone}
-                      onChange={(e) => setUserPhone(e.target.value)}
-                      placeholder="0901234567..."
-                      className="w-full bg-white border border-purple-300 rounded-xl px-3 py-2 text-xs text-slate-800 font-mono font-semibold focus:outline-none focus:border-purple-600 focus:ring-2 focus:ring-purple-200 shadow-2xs transition"
-                    />
+                {skillTokens.length > 0 && (
+                  <div className="pt-3 border-t border-[#F1F5F9] dark:border-slate-800 space-y-2">
+                    <div className="text-[11.5px] font-medium text-[#838899] dark:text-slate-400">
+                      Công nghệ
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {skillTokens.map((sk) => (
+                        <span
+                          key={sk}
+                          className="px-2.5 py-1 rounded-full bg-[#F8FAFC] dark:bg-slate-800 border border-[#E2E8F0] dark:border-slate-700 text-[12px] font-medium text-[#1D202A] dark:text-slate-200"
+                        >
+                          {sk}
+                        </span>
+                      ))}
+                    </div>
                   </div>
+                )}
+              </div>
+            </div>
 
-                  {/* Gmail / Email */}
-                  <div>
-                    <label className="text-[10px] text-slate-600 uppercase font-bold tracking-wider block mb-1 flex items-center gap-1">
-                      <Mail className="w-3 h-3 text-purple-600" /> Gmail / Email
-                    </label>
-                    <input
-                      type="email"
-                      value={userEmail}
-                      onChange={(e) => setUserEmail(e.target.value)}
-                      placeholder="email@example.com..."
-                      className="w-full bg-white border border-purple-300 rounded-xl px-3 py-2 text-xs text-slate-800 font-semibold focus:outline-none focus:border-purple-600 focus:ring-2 focus:ring-purple-200 shadow-2xs transition"
-                    />
-                  </div>
-
-                  {/* Account Telegram */}
-                  <div>
-                    <label className="text-[10px] text-slate-600 uppercase font-bold tracking-wider block mb-1 flex items-center gap-1">
-                      <Send className="w-3 h-3 text-sky-600" /> Account Telegram
-                    </label>
-                    <input
-                      type="text"
-                      value={userTelegramAccount}
-                      onChange={(e) => setUserTelegramAccount(e.target.value)}
-                      placeholder="VD: @lichbich"
-                      className="w-full bg-white border border-purple-300 rounded-xl px-3 py-2 text-xs text-slate-800 font-mono font-semibold focus:outline-none focus:border-purple-600 focus:ring-2 focus:ring-purple-200 shadow-2xs transition"
-                    />
-                  </div>
-
-                  {/* Số Căn Cước (CCCD) */}
-                  <div>
-                    <label className="text-[10px] text-slate-600 uppercase font-bold tracking-wider block mb-1 flex items-center gap-1">
-                      <FileText className="w-3 h-3 text-purple-600" /> Số Căn Cước (CCCD)
-                    </label>
-                    <input
-                      type="text"
-                      value={userCccd}
-                      onChange={(e) => setUserCccd(e.target.value)}
-                      placeholder="012345678901..."
-                      className="w-full bg-white border border-purple-300 rounded-xl px-3 py-2 text-xs text-slate-800 font-mono font-semibold focus:outline-none focus:border-purple-600 focus:ring-2 focus:ring-purple-200 shadow-2xs transition"
-                    />
-                  </div>
-
-                  {/* Năm Sinh */}
-                  <div>
-                    <label className="text-[10px] text-slate-600 uppercase font-bold tracking-wider block mb-1 flex items-center gap-1">
-                      <Calendar className="w-3 h-3 text-purple-600" /> Năm Sinh
-                    </label>
-                    <input
-                      type="text"
-                      value={userBirthDate}
-                      onChange={(e) => setUserBirthDate(e.target.value)}
-                      placeholder="YYYY (ví dụ: 1998, 2000)..."
-                      className="w-full bg-white border border-purple-300 rounded-xl px-3 py-2 text-xs text-slate-800 font-mono font-semibold focus:outline-none focus:border-purple-600 focus:ring-2 focus:ring-purple-200 shadow-2xs transition"
-                    />
-                  </div>
-
-                  {/* Tài Khoản Ngân Hàng (Tk Bank) */}
-                  <div className="sm:col-span-2">
-                    <label className="text-[10px] text-slate-600 uppercase font-bold tracking-wider block mb-1 flex items-center gap-1">
-                      <CreditCard className="w-3 h-3 text-purple-600" /> Tài Khoản Ngân Hàng (Tk Bank)
-                    </label>
-                    <input
-                      type="text"
-                      value={userBankAccount}
-                      onChange={(e) => setUserBankAccount(e.target.value)}
-                      placeholder="STK - Tên Ngân Hàng - Tên Chủ TK..."
-                      className="w-full bg-white border border-purple-300 rounded-xl px-3 py-2 text-xs text-slate-800 font-mono font-semibold focus:outline-none focus:border-purple-600 focus:ring-2 focus:ring-purple-200 shadow-2xs transition"
-                    />
-                  </div>
-
-                  {/* Kỹ Năng / Công Nghệ (Technology) */}
-                  <div className="sm:col-span-2">
-                    <label className="text-[10px] text-purple-700 uppercase font-bold tracking-wider block mb-1 flex items-center gap-1">
-                      <Cpu className="w-3 h-3 text-purple-600" /> Kỹ Năng / Công Nghệ (Technology)
-                    </label>
-                    <input
-                      type="text"
-                      value={userTechnologies}
-                      onChange={(e) => setUserTechnologies(e.target.value)}
-                      placeholder="Angular, ReactJS, Java Spring, Python, DevOps..."
-                      className="w-full bg-white border border-purple-300 rounded-xl px-3 py-2 text-xs text-slate-800 font-semibold focus:outline-none focus:border-purple-600 focus:ring-2 focus:ring-purple-200 shadow-2xs transition"
-                    />
-                  </div>
+            {userArchivedHistory.some((i) => i.award.isTopEffort) && (
+              <div className="rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-3">
+                <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                  Thành tích &amp; Ghi nhận
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {userArchivedHistory
+                    .filter((i) => i.award.isTopEffort)
+                    .slice(0, 6)
+                    .map((item) => (
+                      <div
+                        key={`award-${item.year}-${item.weekNumber}`}
+                        className="flex items-center gap-3 p-3 rounded-[12px] bg-[#F8FAFC] dark:bg-slate-800/70 border border-[#EEF2F6] dark:border-slate-700/70"
+                      >
+                        <div className="w-9 h-9 rounded-[10px] bg-[#FFF7E6] dark:bg-amber-950/50 text-[#FA8C16] flex items-center justify-center shrink-0">
+                          <Trophy className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-semibold text-[#1D202A] dark:text-slate-100 truncate">
+                            Top {item.award.topEffortRank || 1} Effort · Tuần {item.weekNumber}
+                          </div>
+                          <div className="text-[11px] text-[#838899] dark:text-slate-400">
+                            {Math.round((Number(item.award.totalEffort) || 0) * 10) / 10}h ·{' '}
+                            {item.year}
+                            {item.award.bonusAmount
+                              ? ` · +${item.award.bonusAmount.toLocaleString('vi-VN')}đ`
+                              : ''}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
                 </div>
               </div>
             )}
+          </div>
+        )}
+
+        {/* TAB 4: PERMISSIONS & ROLE MATRIX */}
+        {activeTab === 'PERMISSIONS' && (
+          <div className="rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-4">
+            <div className="flex items-center justify-between border-b border-[#F1F5F9] dark:border-slate-800 pb-3">
+              <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100 flex items-center gap-2">
+                <Shield className="w-4 h-4 text-[#1890FF]" />
+                {isAdmin
+                  ? 'Quản lý phân quyền & vai trò chuyên môn'
+                  : 'Phân quyền & vị trí chuyên môn'}
+              </h3>
+              {isAdmin && (
+                <span className="text-[11px] font-semibold text-[#1890FF] bg-[#E6F7FF] dark:bg-sky-950/50 px-2.5 py-0.5 rounded-full">
+                  Admin Only
+                </span>
+              )}
             </div>
-          </form>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="text-[12px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1.5">
+                  Cấp phân quyền tổng thể (System Level)
+                </label>
+                {isAdmin ? (
+                  <Dropdown
+                    value={userRole}
+                    onChange={(newRole) => handleUserRoleChange(newRole as UserRole)}
+                    options={[
+                      { value: 'Leader', label: 'Leader (Trưởng nhóm)' },
+                      { value: 'Advisor', label: 'Advisor (Cố vấn)' },
+                      { value: 'Member', label: 'Member (Thành viên)' },
+                      { value: 'Admin', label: 'Admin (Quản trị)' },
+                    ]}
+                    className="w-full"
+                    buttonClassName="h-[38px] px-3 text-[13px] bg-[#F8FAFC] dark:bg-slate-800 border-[#E2E8F0] dark:border-slate-700 font-semibold text-[#1D202A] dark:text-slate-100 rounded-[10px]"
+                  />
+                ) : (
+                  <div className="h-[38px] px-3 bg-[#F8FAFC] dark:bg-slate-800 border border-[#E2E8F0] dark:border-slate-700 rounded-[10px] text-[13px] font-semibold text-[#1D202A] dark:text-slate-100 flex items-center">
+                    {userRole}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="text-[12px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1.5">
+                  Staff Code (Username)
+                </label>
+                <div className="h-[38px] px-3 bg-[#F8FAFC] dark:bg-slate-800 border border-[#E2E8F0] dark:border-slate-700 rounded-[10px] text-[13px] font-mono font-semibold text-[#1890FF] flex items-center">
+                  @{liveUser.account}
+                </div>
+              </div>
+
+              <div className="sm:col-span-2 space-y-2 pt-1">
+                <label className="text-[12px] font-semibold text-[#5B6070] dark:text-slate-300 block">
+                  Vị trí chuyên môn kiêm nhiệm
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  {roles.map((r) => {
+                    const isChecked = selectedSpecs.includes(r.code);
+                    return (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => toggleSpec(r.code)}
+                        disabled={!isAdmin}
+                        className={`px-3 py-1.5 rounded-[10px] border text-[12px] font-semibold transition flex items-center gap-1.5 ${
+                          isChecked
+                            ? 'bg-[#1890FF] text-white border-[#1890FF] shadow-xs'
+                            : 'bg-[#F8FAFC] dark:bg-slate-800 text-[#5B6070] dark:text-slate-300 border-[#E2E8F0] dark:border-slate-700 hover:border-[#1890FF]'
+                        } ${!isAdmin ? 'cursor-default opacity-85' : 'cursor-pointer active:scale-95'}`}
+                      >
+                        {isChecked ? (
+                          <CheckSquare className="w-3.5 h-3.5" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 opacity-60" />
+                        )}
+                        <span>
+                          {r.name && r.name.trim().toLowerCase() !== r.code.trim().toLowerCase()
+                            ? `${r.code} (${r.name})`
+                            : r.code}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {selectedSpecs.length > 0 && userRole !== 'Admin' && (
+                <div className="sm:col-span-2 pt-3 space-y-2.5 border-t border-[#F1F5F9] dark:border-slate-800">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                    <label className="text-[12.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                      Vai trò riêng cho từng nghiệp vụ chuyên môn
+                    </label>
+                    <span className="text-[11px] text-[#838899] dark:text-slate-400">
+                      Team mới thêm mặc định là Member
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {selectedSpecs.map((spec) => {
+                      const currentSpecRole = specRoles[spec] || userRole || 'Member';
+                      const rObj = roles.find((r) => r.code === spec);
+                      return (
+                        <div
+                          key={spec}
+                          className="bg-[#F8FAFC] dark:bg-slate-800/70 border border-[#E2E8F0] dark:border-slate-700 rounded-[12px] p-3 space-y-2.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[12.5px] text-[#1D202A] dark:text-slate-100 flex items-center gap-1.5 min-w-0">
+                              <span className="font-mono text-[#096DD9] dark:text-sky-300 bg-[#E6F7FF] dark:bg-sky-950/60 px-2 py-0.5 rounded text-[11.5px] font-bold shrink-0">
+                                {spec}
+                              </span>
+                              {rObj?.name && rObj.name !== spec && (
+                                <span className="text-[11px] text-[#838899] truncate">
+                                  ({rObj.name})
+                                </span>
+                              )}
+                            </span>
+                            <span
+                              className={`text-[10.5px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${getRoleBadgeClasses(
+                                currentSpecRole
+                              )}`}
+                            >
+                              {currentSpecRole}
+                            </span>
+                          </div>
+
+                          {isAdmin && (
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {(['Leader', 'Advisor', 'Member'] as UserRole[]).map((rOption) => {
+                                const isSelected = currentSpecRole === rOption;
+                                return (
+                                  <button
+                                    key={rOption}
+                                    type="button"
+                                    onClick={() => handleSpecRoleChange(spec, rOption)}
+                                    className={`py-1.5 px-2 rounded-[8px] text-[11.5px] border font-semibold transition cursor-pointer ${
+                                      isSelected
+                                        ? rOption === 'Leader'
+                                          ? 'bg-[#FA8C16] text-white border-[#FA8C16]'
+                                          : rOption === 'Advisor'
+                                          ? 'bg-[#0AB185] text-white border-[#0AB185]'
+                                          : 'bg-[#1890FF] text-white border-[#1890FF]'
+                                        : 'bg-white dark:bg-slate-900 text-[#5B6070] dark:text-slate-300 border-[#E2E8F0] dark:border-slate-700 hover:border-[#1890FF]'
+                                    }`}
+                                  >
+                                    {rOption}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </form>
     </Modal>
   );
 };

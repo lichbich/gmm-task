@@ -17,6 +17,7 @@ import {
 } from '../lib/taskEffortHelper';
 import { INITIAL_PROJECT_RESOURCES } from '../lib/mockData';
 import { database, ref, onValue, set, update, remove, get, DB_ROOT_NODE } from '../lib/firebase';
+import { readCachedWeeklyArchives, writeCachedWeeklyArchives } from '../lib/weeklyArchivesCache';
 import { hashPassword, verifyPassword, generateTemporaryPassword } from '../lib/crypto';
 import { ConfirmModal, ConfirmDialogOptions } from '../components/ConfirmModal';
 import { AppNotification } from '../types/notification';
@@ -1025,12 +1026,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     try {
-      const rootRef = ref(database, DB_ROOT_NODE);
-      const unsubscribe = onValue(rootRef, (snapshot) => {
+      // Split listeners per branch instead of subscribing to the entire multi-MB DB_ROOT_NODE.
+      // Heavy/cold branches (`weeklyArchives` with `tasksSnapshot`, `taskAuditLogs`, and global
+      // `notifications`) are excluded from the root listener so editing a task/user or sending a
+      // notification never re-downloads multi-MB history trees across all clients.
+      const branchData: Record<string, any> = {
+        users: null,
+        milestones: null,
+        roles: null,
+        tasks: null,
+        tickets: null,
+        resources: null,
+        aiPermissions: null,
+        systemPermissions: null,
+        deletedTasks: null,
+        weeklyArchives: null,
+        taskAuditLogs: null,
+      };
+      const receivedBranches = new Set<string>();
+      let hasCheckedSeed = false;
+      let processTimer: ReturnType<typeof setTimeout> | null = null;
+      let activeArchivesRequestId = 0;
+
+      const REQUIRED_INITIAL_BRANCHES = [
+        'users',
+        'milestones',
+        'roles',
+        'tasks',
+        'tickets',
+        'resources',
+        'aiPermissions',
+        'systemPermissions',
+        'deletedTasks',
+        'weeklyArchives',
+      ];
+
+      const scheduleApply = () => {
+        if (isCancelled) return;
+        const allReady = REQUIRED_INITIAL_BRANCHES.every((k) => receivedBranches.has(k));
+        if (!allReady) return;
+        if (processTimer) return;
+        processTimer = setTimeout(() => {
+          processTimer = null;
+          if (isCancelled) return;
+          applySnapshotData(branchData);
+        }, 40);
+      };
+
+      const applySnapshotData = (data: Record<string, any>) => {
+        // Only treat DB as completely empty after core branches arrived
+        if (
+          !hasCheckedSeed &&
+          receivedBranches.has('users') &&
+          receivedBranches.has('tasks') &&
+          receivedBranches.has('milestones')
+        ) {
+          hasCheckedSeed = true;
+          if (!data.users && !data.tasks && !data.milestones) {
+            seedFirebaseMockData();
+            return;
+          }
+        }
         hasRootSnapshotRef.current = true;
         setIsFirebaseConnected(true);
-        if (snapshot.exists()) {
-          const data = snapshot.val();
+        if (true) {
           if (data.users) {
             const userList = Object.values(data.users) as User[];
             // Ensure specializations array format
@@ -1084,15 +1143,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
             deduplicatedArchives = Array.from(uniqueMap.values()).sort((a, b) => a.weekNumber - b.weekNumber);
             setWeeklyArchives(deduplicatedArchives);
-
-            if (deduplicatedArchives.length < archivesList.length) {
-              const obj: Record<string, WeeklyHistoryArchive> = {};
-              deduplicatedArchives.forEach((a) => {
-                obj[a.id] = sanitizeForFirebase(a);
-              });
-              set(ref(database, `${DB_ROOT_NODE}/weeklyArchives`), obj).catch(console.error);
-            }
-          } else {
+          } else if (receivedBranches.has('weeklyArchives')) {
             setWeeklyArchives([]);
           }
 
@@ -1453,16 +1504,142 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           } else {
             setSystemPermissions(getDefaultPermissionsMatrix());
           }
-        } else {
-          seedFirebaseMockData();
         }
-      }, (error) => {
-        console.warn('Firebase listener warning:', error);
-      });
+      };
+
+      const unsubs: Array<() => void> = [];
+      const subscribeBranch = (branchKey: string) => {
+        const unsub = onValue(
+          ref(database, `${DB_ROOT_NODE}/${branchKey}`),
+          (snap) => {
+            branchData[branchKey] = snap.exists() ? snap.val() : null;
+            receivedBranches.add(branchKey);
+            scheduleApply();
+          },
+          (error) => {
+            console.warn(`Firebase branch listener warning (${branchKey}):`, error);
+          }
+        );
+        unsubs.push(unsub);
+      };
+
+      // Subscribe only to compact, actively changing branches (excludes weeklyArchives, taskAuditLogs & global notifications)
+      [
+        'users',
+        'milestones',
+        'roles',
+        'tasks',
+        'tickets',
+        'resources',
+        'aiPermissions',
+        'systemPermissions',
+        'deletedTasks',
+      ].forEach(subscribeBranch);
+
+      // Load append-only audit vault ONCE per page session (avoids re-downloading on every root mutation)
+      get(ref(database, `${DB_ROOT_NODE}/taskAuditLogs`))
+        .then((snap) => {
+          if (isCancelled) return;
+          branchData.taskAuditLogs = snap.exists() ? snap.val() : null;
+          receivedBranches.add('taskAuditLogs');
+          scheduleApply();
+        })
+        .catch(() => {
+          receivedBranches.add('taskAuditLogs');
+        });
+
+      // Listen ONLY to the 13-byte `meta/weeklyArchivesVersion` stamp instead of the multi-MB `weeklyArchives` tree.
+      // When unchanged -> load directly from IndexedDB (0 KB downloaded!).
+      // When Admin finalizes a week or edits an old week -> version bumps -> all clients auto-refresh!
+      const unsubArchiveVersion = onValue(
+        ref(database, `${DB_ROOT_NODE}/meta/weeklyArchivesVersion`),
+        async (verSnap) => {
+          const reqId = ++activeArchivesRequestId;
+          const rawVer = verSnap.exists() ? Number(verSnap.val()) : 0;
+          const remoteVersion = Number.isFinite(rawVer) && rawVer > 0 ? rawVer : 0;
+
+          try {
+            const cached = await readCachedWeeklyArchives(DB_ROOT_NODE);
+            if (isCancelled || reqId !== activeArchivesRequestId) return;
+
+            if (remoteVersion > 0 && cached && cached.version === remoteVersion) {
+              const obj: Record<string, WeeklyHistoryArchive> = {};
+              cached.archives.forEach((a) => {
+                obj[a.id] = a;
+              });
+              branchData.weeklyArchives = obj;
+              receivedBranches.add('weeklyArchives');
+              scheduleApply();
+              return;
+            }
+
+            const archSnap = await get(ref(database, `${DB_ROOT_NODE}/weeklyArchives`));
+            if (isCancelled || reqId !== activeArchivesRequestId) return;
+
+            const rawArchives = archSnap.exists() ? archSnap.val() : null;
+            const archivesList = rawArchives
+              ? (Object.values(rawArchives) as WeeklyHistoryArchive[])
+              : [];
+            const uniqueMap = new Map<string, WeeklyHistoryArchive>();
+            archivesList.forEach((a) => {
+              const key = `${a.weekNumber}_${a.year || 2026}`;
+              const existing = uniqueMap.get(key);
+              if (
+                !existing ||
+                (a.archivedAt &&
+                  existing.archivedAt &&
+                  new Date(a.archivedAt).getTime() > new Date(existing.archivedAt).getTime())
+              ) {
+                uniqueMap.set(key, a);
+              }
+            });
+            const deduplicated = Array.from(uniqueMap.values()).sort(
+              (a, b) => a.weekNumber - b.weekNumber
+            );
+
+            const cleanObj: Record<string, WeeklyHistoryArchive> = {};
+            deduplicated.forEach((a) => {
+              cleanObj[a.id] = a;
+            });
+            branchData.weeklyArchives = deduplicated.length > 0 ? cleanObj : null;
+            receivedBranches.add('weeklyArchives');
+
+            const nextVersion = remoteVersion > 0 ? remoteVersion : Date.now();
+            await writeCachedWeeklyArchives(DB_ROOT_NODE, nextVersion, deduplicated);
+
+            // Seed version stamp once for legacy databases, or persist dedup cleanup atomically with bumped version
+            if (deduplicated.length < archivesList.length) {
+              const sanitizedObj: Record<string, WeeklyHistoryArchive> = {};
+              deduplicated.forEach((a) => {
+                sanitizedObj[a.id] = sanitizeForFirebase(a);
+              });
+              const bumpVer = Date.now();
+              await writeCachedWeeklyArchives(DB_ROOT_NODE, bumpVer, deduplicated);
+              update(ref(database), {
+                [`${DB_ROOT_NODE}/weeklyArchives`]: sanitizedObj,
+                [`${DB_ROOT_NODE}/meta/weeklyArchivesVersion`]: bumpVer,
+              }).catch(console.error);
+            } else if (remoteVersion === 0) {
+              set(ref(database, `${DB_ROOT_NODE}/meta/weeklyArchivesVersion`), nextVersion).catch(
+                console.error
+              );
+            }
+
+            scheduleApply();
+          } catch (err) {
+            console.warn('Weekly archives version sync warning:', err);
+          }
+        },
+        (error) => {
+          console.warn('Firebase archive version listener warning:', error);
+        }
+      );
+      unsubs.push(unsubArchiveVersion);
 
       return () => {
         isCancelled = true;
-        unsubscribe();
+        if (processTimer) clearTimeout(processTimer);
+        unsubs.forEach((fn) => fn());
       };
     } catch (e) {
       console.error('Error connecting to Firebase RTDB', e);
@@ -2226,8 +2403,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const syncArchivesToFirebase = async (archives: WeeklyHistoryArchive[]) => {
     const obj: Record<string, WeeklyHistoryArchive> = {};
-    archives.forEach((a) => { obj[a.id] = sanitizeForFirebase(a); });
-    await set(ref(database, `${DB_ROOT_NODE}/weeklyArchives`), obj);
+    archives.forEach((a) => {
+      obj[a.id] = sanitizeForFirebase(a);
+    });
+    const nextVersion = Date.now();
+    await update(ref(database), {
+      [`${DB_ROOT_NODE}/weeklyArchives`]: obj,
+      [`${DB_ROOT_NODE}/meta/weeklyArchivesVersion`]: nextVersion,
+    });
+    await writeCachedWeeklyArchives(DB_ROOT_NODE, nextVersion, archives);
   };
 
   const syncRolesToFirebase = async (newRoles: RoleItem[]) => {

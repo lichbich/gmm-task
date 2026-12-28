@@ -1,3 +1,5 @@
+'use client';
+
 import React, { useState, useRef, useCallback, useMemo, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { useSyncModalUrl } from '../lib/sahoUrl';
@@ -17,18 +19,37 @@ import {
   Layers,
   Tag,
   ShieldCheck,
-  Shield,
-  Clock,
   Edit2,
   Save,
   Camera,
   Loader2,
   Trash2,
+  MoreHorizontal,
+  Mail,
+  Phone,
+  Send,
+  Calendar,
+  TrendingUp,
+  Trophy,
+  Clock,
+  CreditCard,
+  IdCard,
+  Sparkles,
+  Check,
+  ArrowRight,
 } from 'lucide-react';
 import { Modal } from './common/Modal';
 import { UserAvatar } from './common/UserAvatar';
+import { ActionMenu, type ActionMenuItem } from './common/ActionMenu';
+import { SahoTooltip } from './common/SahoTooltip';
 import { uploadImageToCatbox } from '../lib/imageUploadHelper';
-import { buildNormalizedSpecRoles } from '../types/task';
+import {
+  buildNormalizedSpecRoles,
+  getUserRoleInSpec,
+  isUserDisabled,
+  type Task,
+  type WeeklyAwardSummary,
+} from '../types/task';
 
 interface UserProfileModalProps {
   isOpen: boolean;
@@ -36,6 +57,291 @@ interface UserProfileModalProps {
   targetAccount?: string | null;
   onSwitchAccount?: (account: string | null) => void;
 }
+
+type ProfileTab = 'OVERVIEW' | 'PERSONAL' | 'JOB' | 'SECURITY';
+
+interface TrendPoint {
+  label: string;
+  fullLabel: string;
+  effort: number;
+  isCurrent?: boolean;
+  isTopEffort?: boolean;
+  isLate?: boolean;
+}
+
+interface ArchivedWeekItem {
+  weekNumber: number;
+  year: number;
+  archivedAt: string;
+  award: WeeklyAwardSummary;
+}
+
+function formatShortDate(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+function parseSkillTokens(raw?: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  return raw
+    .split(/[,;/|\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Figma-styled circular progress gauge for Overview -> Performance & Effort card.
+ */
+const EffortArcGauge: React.FC<{
+  percent: number;
+  primaryValue: string;
+  subLabel: string;
+}> = ({ percent, primaryValue, subLabel }) => {
+  const clamped = Math.max(0, Math.min(100, percent));
+  const size = 112;
+  const strokeWidth = 11;
+  const radius = (size - strokeWidth) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = circumference - (clamped / 100) * circumference;
+
+  return (
+    <div className="relative shrink-0" style={{ width: size, height: size }}>
+      <svg
+        width={size}
+        height={size}
+        viewBox={`0 0 ${size} ${size}`}
+        className="-rotate-90"
+        aria-hidden="true"
+      >
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          className="stroke-[#EBF1F8] dark:stroke-slate-700/80"
+          strokeWidth={strokeWidth}
+        />
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          stroke="url(#sahoProfileGaugeGrad)"
+          strokeWidth={strokeWidth}
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={dashOffset}
+          className="transition-all duration-500 ease-out"
+        />
+        <defs>
+          <linearGradient id="sahoProfileGaugeGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stopColor="#1890FF" />
+            <stop offset="100%" stopColor="#40A9FF" />
+          </linearGradient>
+        </defs>
+      </svg>
+      <div className="absolute inset-0 flex flex-col items-center justify-center text-center leading-tight">
+        <span className="text-[20px] font-bold text-[#1890FF] tabular-nums tracking-tight">
+          {primaryValue}
+        </span>
+        <span className="text-[10.5px] font-medium text-[#838899] dark:text-slate-400">
+          {subLabel}
+        </span>
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Figma-styled smooth blue area line chart for real Weekly Effort trend.
+ */
+const WeeklyEffortTrendChart: React.FC<{ points: TrendPoint[] }> = ({ points }) => {
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+
+  if (points.length === 0) {
+    return (
+      <div className="h-[150px] flex items-center justify-center text-[12px] text-[#838899] dark:text-slate-400">
+        Chưa có dữ liệu Effort theo tuần.
+      </div>
+    );
+  }
+
+  const width = 520;
+  const height = 160;
+  const padLeft = 36;
+  const padRight = 18;
+  const padTop = 26;
+  const padBottom = 26;
+  const innerW = width - padLeft - padRight;
+  const innerH = height - padTop - padBottom;
+
+  const maxRaw = Math.max(...points.map((p) => p.effort), 10);
+  const yMax = Math.ceil(maxRaw / 5) * 5;
+  const yTicks = [0, Math.round(yMax / 2), yMax];
+
+  const coords = points.map((p, i) => {
+    const x =
+      points.length === 1
+        ? padLeft + innerW / 2
+        : padLeft + (i / (points.length - 1)) * innerW;
+    const y = padTop + innerH - (p.effort / yMax) * innerH;
+    return { x, y, point: p };
+  });
+
+  // Build smooth cubic Bezier path
+  let linePath = `M ${coords[0].x} ${coords[0].y}`;
+  for (let i = 1; i < coords.length; i++) {
+    const prev = coords[i - 1];
+    const curr = coords[i];
+    const cpX = (prev.x + curr.x) / 2;
+    linePath += ` C ${cpX} ${prev.y}, ${cpX} ${curr.y}, ${curr.x} ${curr.y}`;
+  }
+
+  const areaPath =
+    coords.length > 1
+      ? `${linePath} L ${coords[coords.length - 1].x} ${padTop + innerH} L ${coords[0].x} ${padTop + innerH} Z`
+      : '';
+
+  const activeIdx =
+    hoveredIdx !== null ? hoveredIdx : coords.length > 1 ? Math.floor(coords.length - 1) : 0;
+  const activeCoord = coords[activeIdx];
+
+  return (
+    <div className="relative w-full h-[160px] select-none">
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="w-full h-full overflow-visible"
+        preserveAspectRatio="none"
+      >
+        <defs>
+          <linearGradient id="sahoTrendAreaGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#1890FF" stopOpacity="0.24" />
+            <stop offset="100%" stopColor="#1890FF" stopOpacity="0.01" />
+          </linearGradient>
+        </defs>
+
+        {/* Horizontal dashed grid lines */}
+        {yTicks.map((tick) => {
+          const y = padTop + innerH - (tick / yMax) * innerH;
+          return (
+            <g key={tick}>
+              <line
+                x1={padLeft}
+                y1={y}
+                x2={width - padRight}
+                y2={y}
+                strokeDasharray="3 4"
+                className="stroke-[#E8EDF4] dark:stroke-slate-700/80"
+                strokeWidth="1"
+              />
+              <text
+                x={padLeft - 8}
+                y={y + 3.5}
+                textAnchor="end"
+                className="fill-[#9AA0AE] dark:fill-slate-400 text-[10px] font-medium"
+              >
+                {tick}h
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Area fill */}
+        {areaPath && <path d={areaPath} fill="url(#sahoTrendAreaGrad)" />}
+
+        {/* Smooth trend line */}
+        {coords.length > 1 && (
+          <path
+            d={linePath}
+            fill="none"
+            stroke="#1890FF"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        )}
+
+        {/* Vertical guide for active point */}
+        {activeCoord && (
+          <line
+            x1={activeCoord.x}
+            y1={activeCoord.y}
+            x2={activeCoord.x}
+            y2={padTop + innerH}
+            stroke="#1890FF"
+            strokeOpacity="0.28"
+            strokeDasharray="2 3"
+            strokeWidth="1"
+          />
+        )}
+
+        {/* Interactive dots & x labels */}
+        {coords.map((c, idx) => {
+          const isActive = idx === activeIdx;
+          return (
+            <g
+              key={`${c.point.label}-${idx}`}
+              onMouseEnter={() => setHoveredIdx(idx)}
+              onMouseLeave={() => setHoveredIdx(null)}
+              className="cursor-pointer"
+            >
+              <rect
+                x={c.x - 18}
+                y={padTop}
+                width={36}
+                height={innerH + padBottom}
+                fill="transparent"
+              />
+              <circle
+                cx={c.x}
+                cy={c.y}
+                r={isActive ? 5 : 3.2}
+                className={
+                  c.point.isLate
+                    ? 'fill-[#FF4D4F] stroke-white dark:stroke-slate-900'
+                    : c.point.isTopEffort
+                    ? 'fill-[#0AB185] stroke-white dark:stroke-slate-900'
+                    : 'fill-[#1890FF] stroke-white dark:stroke-slate-900'
+                }
+                strokeWidth="2"
+              />
+              <text
+                x={c.x}
+                y={height - 6}
+                textAnchor="middle"
+                className={`text-[10px] ${
+                  isActive
+                    ? 'fill-[#1D202A] dark:fill-slate-100 font-semibold'
+                    : 'fill-[#9AA0AE] dark:fill-slate-400 font-medium'
+                }`}
+              >
+                {c.point.label}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+
+      {/* Floating pill tooltip matching Figma dark pill */}
+      {activeCoord && (
+        <div
+          className="pointer-events-none absolute px-2 py-0.5 rounded-[6px] bg-[#2C3545] dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold shadow-sm whitespace-nowrap transition-all duration-150 -translate-x-1/2 -translate-y-full"
+          style={{
+            left: `${(activeCoord.x / width) * 100}%`,
+            top: `${Math.max(10, ((activeCoord.y - 10) / height) * 100)}%`,
+          }}
+        >
+          {activeCoord.point.fullLabel}: {activeCoord.point.effort}h
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   isOpen,
@@ -60,7 +366,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     appVersion,
   } = useApp();
 
-  const [activeTab, setActiveTab] = useState<'INFO' | 'PASSWORD'>('INFO');
+  const [activeTab, setActiveTab] = useState<ProfileTab>('OVERVIEW');
 
   // Info editing states
   const [isEditingInfo, setIsEditingInfo] = useState(false);
@@ -81,6 +387,16 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const [showCurrentPassword, setShowCurrentPassword] = useState(false);
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+
+  const [errorMsg, setErrorMsg] = useState('');
+  const [successMsg, setSuccessMsg] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isSavingInfo, setIsSavingInfo] = useState(false);
+  const [isSavedPassword, setIsSavedPassword] = useState(false);
+
+  // Avatar upload
+  const avatarFileInputRef = useRef<HTMLInputElement>(null);
+  const [isUploadingAvatar, setIsUploadingAvatar] = useState(false);
 
   // Determine whether viewing own profile or another team member's profile (`/profile/:account`)
   const isSelf =
@@ -103,9 +419,9 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     return users.find((u) => u.account.toLowerCase() === cleanTarget) || null;
   }, [isSelf, targetAccount, users, currentUser]);
 
-  // Reset edit/password tabs whenever switching viewed profile
+  // Reset tabs/states whenever switching viewed profile
   useEffect(() => {
-    setActiveTab('INFO');
+    setActiveTab('OVERVIEW');
     setIsEditingInfo(false);
     setErrorMsg('');
     setSuccessMsg('');
@@ -113,7 +429,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   const checkDirtyAndConfirmClose = useCallback((): boolean => {
     let isDirty = false;
-    if (activeTab === 'INFO' && isEditingInfo) {
+    if (isEditingInfo) {
       isDirty =
         editName.trim() !== (userRecord?.name || '') ||
         editCccd.trim() !== (userRecord?.cccd || '') ||
@@ -123,14 +439,18 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
         editTelegramAccount.trim().replace(/^@+/, '') !== (userRecord?.telegramAccount || '') ||
         editTechnologies.trim() !== (userRecord?.technologies || '') ||
         editBirthDate.trim() !== (userRecord?.birthDate ? String(userRecord.birthDate) : '');
-    } else if (activeTab === 'PASSWORD') {
-      isDirty = currentPassword.trim() !== '' || newPassword.trim() !== '' || confirmPassword.trim() !== '';
+    } else if (activeTab === 'SECURITY') {
+      isDirty =
+        currentPassword.trim() !== '' ||
+        newPassword.trim() !== '' ||
+        confirmPassword.trim() !== '';
     }
 
     if (isDirty) {
       confirmDialog({
         title: 'Thông tin chưa được lưu',
-        message: 'Bạn đang nhập dở thông tin cá nhân / mật khẩu. Bạn có chắc chắn muốn hủy và đóng không?',
+        message:
+          'Bạn đang nhập dở thông tin cá nhân / mật khẩu. Bạn có chắc chắn muốn hủy và đóng không?',
         confirmText: 'Rời khỏi',
         cancelText: 'Tiếp tục sửa',
         type: 'warning',
@@ -140,8 +460,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     }
     return true;
   }, [
-    activeTab,
     isEditingInfo,
+    activeTab,
     editName,
     editCccd,
     editBankAccount,
@@ -183,17 +503,6 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     }
   );
 
-  const [errorMsg, setErrorMsg] = useState('');
-  const [successMsg, setSuccessMsg] = useState('');
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isSavingInfo, setIsSavingInfo] = useState(false);
-  const [isSavedInfo, setIsSavedInfo] = useState(false);
-  const [isSavedPassword, setIsSavedPassword] = useState(false);
-
-  // Avatar upload
-  const avatarFileInputRef = useRef<HTMLInputElement>(null);
-  const [isUploadingAvatar, setIsUploadingAvatar] = useState(false);
-
   const userEffortStats = useMemo(
     () =>
       calculateUserCumulativeEffortStats({
@@ -204,8 +513,149 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
         selectedYear,
         getWeeklyAwardsForWeek,
       }),
-    [userRecord?.account, tasks, weeklyArchives, selectedWeek, selectedYear, getWeeklyAwardsForWeek]
+    [
+      userRecord?.account,
+      tasks,
+      weeklyArchives,
+      selectedWeek,
+      selectedYear,
+      getWeeklyAwardsForWeek,
+    ]
   );
+
+  // Real weekly archive history for this user (sorted newest -> oldest)
+  const userArchivedHistory = useMemo<ArchivedWeekItem[]>(() => {
+    const accLower = (userRecord?.account || '').trim().toLowerCase();
+    if (!accLower) return [];
+    const list: ArchivedWeekItem[] = [];
+    weeklyArchives.forEach((arch) => {
+      const award = (arch.awards || []).find(
+        (a) => a.account?.trim().toLowerCase() === accLower
+      );
+      if (award) {
+        list.push({
+          weekNumber: arch.weekNumber,
+          year: arch.year,
+          archivedAt: arch.archivedAt,
+          award,
+        });
+      }
+    });
+    return list.sort((a, b) => {
+      if (a.year !== b.year) return b.year - a.year;
+      return b.weekNumber - a.weekNumber;
+    });
+  }, [weeklyArchives, userRecord?.account]);
+
+  // Real weekly effort trend points (up to 7 latest archived weeks + current week)
+  const trendPoints = useMemo<TrendPoint[]>(() => {
+    const latestArchived = [...userArchivedHistory].slice(0, 7).reverse();
+    const pts: TrendPoint[] = latestArchived.map((item) => ({
+      label: `T${item.weekNumber}`,
+      fullLabel: `Tuần ${item.weekNumber}/${item.year}`,
+      effort: Math.round((Number(item.award.totalEffort) || 0) * 10) / 10,
+      isTopEffort: Boolean(item.award.isTopEffort),
+      isLate: Boolean(item.award.isLate),
+    }));
+
+    const hasCurrentArchived = latestArchived.some(
+      (i) => i.weekNumber === selectedWeek && i.year === selectedYear
+    );
+    if (!hasCurrentArchived) {
+      pts.push({
+        label: `T${selectedWeek}`,
+        fullLabel: `Tuần ${selectedWeek} (hiện tại)`,
+        effort: Math.round((Number(userEffortStats.currentWeekEffort) || 0) * 10) / 10,
+        isCurrent: true,
+      });
+    }
+    return pts;
+  }, [userArchivedHistory, selectedWeek, selectedYear, userEffortStats.currentWeekEffort]);
+
+  // Real tasks belonging to this user (assignee or supporter)
+  const userRelatedTasks = useMemo<Task[]>(() => {
+    const accLower = (userRecord?.account || '').trim().toLowerCase();
+    if (!accLower) return [];
+    return tasks.filter((t) => {
+      if (t.isParentTask) return false;
+      const isPrimary = (t.assigneeAccount || '').trim().toLowerCase() === accLower;
+      const isSupporter = (t.supporterAccounts || []).some(
+        (s) => s.trim().toLowerCase() === accLower
+      );
+      return isPrimary || isSupporter;
+    });
+  }, [tasks, userRecord?.account]);
+
+  // Real "Needs attention" items
+  const attentionItems = useMemo(() => {
+    const items: { id: string; text: string; tone: 'warning' | 'danger' | 'info' }[] = [];
+    const todayStr = new Date().toISOString().slice(0, 10);
+
+    const isWeekFinalized = weeklyArchives.some(
+      (a) => a.weekNumber === selectedWeek && a.year === selectedYear
+    );
+    const currentAward = weeklyAwards.find(
+      (w) => w.account?.toLowerCase() === userRecord?.account?.toLowerCase()
+    );
+    if (isWeekFinalized && currentAward?.isLate) {
+      items.push({
+        id: 'late-report',
+        text: currentAward.penaltyReason || `Có báo cáo nộp sau 22:00 Chủ Nhật (Tuần ${selectedWeek}).`,
+        tone: 'danger',
+      });
+    }
+
+    const overdueTasks = userRelatedTasks.filter(
+      (t) =>
+        t.status !== 'Done' &&
+        (t.completionPercentage || 0) < 100 &&
+        Boolean(t.endDate) &&
+        String(t.endDate).slice(0, 10) < todayStr
+    );
+    if (overdueTasks.length > 0) {
+      items.push({
+        id: 'overdue-tasks',
+        text: `${overdueTasks.length} task đã quá hạn deadline (${overdueTasks[0].code || overdueTasks[0].title}).`,
+        tone: 'warning',
+      });
+    }
+
+    const pendingClaims = userRelatedTasks.filter(
+      (t) =>
+        t.assignmentRequestStatus === 'PENDING' &&
+        (t.assignmentRequestedBy || '').trim().toLowerCase() ===
+          (userRecord?.account || '').trim().toLowerCase()
+    );
+    if (pendingClaims.length > 0) {
+      items.push({
+        id: 'pending-claims',
+        text: `${pendingClaims.length} yêu cầu nhận task đang chờ Leader duyệt.`,
+        tone: 'info',
+      });
+    }
+
+    return items;
+  }, [weeklyArchives, selectedWeek, selectedYear, weeklyAwards, userRecord?.account, userRelatedTasks]);
+
+  // Real recent activity list
+  const recentActivityTasks = useMemo(() => {
+    return [...userRelatedTasks]
+      .sort((a, b) => {
+        const ta = new Date(a.updatedAt || a.lastSubmittedAt || a.createdAt || 0).getTime();
+        const tb = new Date(b.updatedAt || b.lastSubmittedAt || b.createdAt || 0).getTime();
+        return tb - ta;
+      })
+      .slice(0, 4);
+  }, [userRelatedTasks]);
+
+  // Real achievement / weekly report summary
+  const jobSummaryStats = useMemo(() => {
+    const totalWeeks = userArchivedHistory.length;
+    const lateWeeks = userArchivedHistory.filter((i) => i.award.isLate).length;
+    const onTimeWeeks = Math.max(0, totalWeeks - lateWeeks);
+    const topWeeks = userArchivedHistory.filter((i) => i.award.isTopEffort).length;
+    return { totalWeeks, onTimeWeeks, topWeeks, lateWeeks };
+  }, [userArchivedHistory]);
 
   if (!currentUser || !userRecord) return null;
 
@@ -217,6 +667,10 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     archivedWeeksCount,
   } = userEffortStats;
 
+  const totalTasksCount = activeTasksCount + completedTasksCount;
+  const completionRate =
+    totalTasksCount > 0 ? Math.round((completedTasksCount / totalTasksCount) * 100) : 0;
+
   const isWeekFinalized = weeklyArchives.some(
     (a) => a.weekNumber === selectedWeek && a.year === selectedYear
   );
@@ -225,6 +679,22 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   );
   const isTopEffort = isWeekFinalized && (userAward?.isTopEffort || false);
   const isLate = isWeekFinalized && (userAward?.isLate || false);
+  const disabledAccount = isUserDisabled(userRecord);
+
+  const skillTokens = parseSkillTokens(userRecord.technologies);
+  const userSpecs =
+    userRecord.specializations && userRecord.specializations.length > 0
+      ? userRecord.specializations
+      : ['BA'];
+
+  const subtitleText = userSpecs
+    .map((spec) => {
+      const matched = roles.find((r) => r.code === spec);
+      return matched?.name && matched.name.trim().toLowerCase() !== spec.trim().toLowerCase()
+        ? matched.name
+        : spec;
+    })
+    .join(' · ');
 
   const startEditInfo = () => {
     setEditName(userRecord.name || '');
@@ -235,11 +705,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     setEditTelegramAccount(userRecord.telegramAccount || '');
     setEditTechnologies(userRecord.technologies || '');
     setEditBirthDate(userRecord.birthDate ? String(userRecord.birthDate) : '');
-    setEditSpecializations(
-      userRecord.specializations && userRecord.specializations.length > 0
-        ? userRecord.specializations
-        : ['BA']
-    );
+    setEditSpecializations(userSpecs);
+    setActiveTab('PERSONAL');
     setIsEditingInfo(true);
     setErrorMsg('');
     setSuccessMsg('');
@@ -283,13 +750,9 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       });
 
       setIsSavingInfo(false);
-      setIsSavedInfo(true);
       setIsEditingInfo(false);
       setSuccessMsg('Cập nhật thông tin cá nhân thành công!');
-      setTimeout(() => {
-        setIsSavedInfo(false);
-        setSuccessMsg('');
-      }, 4000);
+      setTimeout(() => setSuccessMsg(''), 4000);
     }, 300);
   };
 
@@ -332,41 +795,6 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     setSuccessMsg('Đã gỡ ảnh đại diện.');
     setTimeout(() => setSuccessMsg(''), 3000);
   };
-
-  const getRoleTheme = (role: string) => {
-    switch (role) {
-      case 'Admin':
-        return {
-          badge: 'bg-purple-100 text-purple-700 border-purple-300',
-          gradient: 'from-purple-600 to-indigo-600',
-          glow: 'shadow-purple-500/25',
-          icon: <ShieldCheck className="w-3.5 h-3.5 text-purple-600" />,
-        };
-      case 'Leader':
-        return {
-          badge: 'bg-amber-100 text-amber-700 border-amber-300',
-          gradient: 'from-amber-500 to-orange-600',
-          glow: 'shadow-amber-500/25',
-          icon: <Award className="w-3.5 h-3.5 text-amber-600" />,
-        };
-      case 'Advisor':
-        return {
-          badge: 'bg-emerald-100 text-emerald-700 border-emerald-300',
-          gradient: 'from-emerald-600 to-teal-600',
-          glow: 'shadow-emerald-500/25',
-          icon: <Award className="w-3.5 h-3.5 text-emerald-600" />,
-        };
-      default:
-        return {
-          badge: 'bg-blue-100 text-blue-700 border-blue-300',
-          gradient: 'from-indigo-600 to-blue-500',
-          glow: 'shadow-indigo-500/25',
-          icon: <Briefcase className="w-3.5 h-3.5 text-blue-600" />,
-        };
-    }
-  };
-
-  const roleTheme = getRoleTheme(userRecord.role);
 
   const handleChangePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -416,44 +844,105 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     }
   };
 
+  const getRoleBadgeClasses = (role: string) => {
+    switch (role) {
+      case 'Admin':
+        return 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/50 dark:text-purple-300 dark:border-purple-800';
+      case 'Leader':
+        return 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800';
+      case 'Advisor':
+        return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800';
+      default:
+        return 'bg-[#E6F7FF] text-[#1890FF] border-[#BAE0FF] dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800';
+    }
+  };
+
+  const heroMenuItems: ActionMenuItem[] = isSelf
+    ? [
+        {
+          key: 'edit-profile',
+          label: 'Chỉnh sửa hồ sơ',
+          icon: <Edit2 className="w-3.5 h-3.5" />,
+          onClick: startEditInfo,
+        },
+        {
+          key: 'change-password',
+          label: 'Đổi mật khẩu',
+          icon: <Key className="w-3.5 h-3.5" />,
+          onClick: () => {
+            setIsEditingInfo(false);
+            setActiveTab('SECURITY');
+          },
+        },
+        {
+          key: 'logout',
+          label: 'Đăng xuất',
+          icon: <LogOut className="w-3.5 h-3.5" />,
+          danger: true,
+          dividerBefore: true,
+          onClick: () => {
+            if (checkDirtyAndConfirmClose()) {
+              onClose();
+              setTimeout(() => logout(), 200);
+            }
+          },
+        },
+      ]
+    : [];
+
+  const tabItems: { id: ProfileTab; label: string }[] = [
+    { id: 'OVERVIEW', label: 'Tổng quan' },
+    { id: 'PERSONAL', label: 'Cá nhân' },
+    { id: 'JOB', label: 'Công việc & Thành tích' },
+    ...(isSelf ? [{ id: 'SECURITY' as ProfileTab, label: 'Bảo mật' }] : []),
+  ];
+
+  const inputBaseClass =
+    'w-full h-[38px] bg-[#F8FAFC] dark:bg-slate-800/80 border border-[#E2E8F0] dark:border-slate-700 rounded-[10px] px-3 text-[13px] text-[#1D202A] dark:text-slate-100 focus:outline-none focus:border-[#1890FF] focus:bg-white dark:focus:bg-slate-900 focus:ring-2 focus:ring-[#1890FF]/15 transition';
+
   return (
     <Modal
       isOpen={isOpen}
       onClose={onClose}
       onRequestClose={checkDirtyAndConfirmClose}
-      size="lg"
+      size="5xl"
       icon={<UserIcon className="w-4 h-4 text-[#1890FF]" />}
-      title={isSelf ? 'Hồ Sơ & Bảo Mật Nhân Viên' : `Hồ Sơ Thành Viên — ${userRecord.name}`}
-      bodyClassName="space-y-4 sm:space-y-5"
+      title={
+        <div className="flex items-center gap-1.5 text-[13.5px] min-w-0">
+          <span className="text-[#838899] dark:text-slate-400 font-medium hidden sm:inline">
+            Hồ sơ nhân viên
+          </span>
+          <span className="text-[#CBD5E1] dark:text-slate-600 hidden sm:inline">/</span>
+          <span className="text-[#1D202A] dark:text-slate-100 font-semibold truncate">
+            {userRecord.name}
+          </span>
+        </div>
+      }
+      bodyClassName="bg-[#F6F8FB] dark:bg-[#141414] space-y-4 p-4 sm:p-5"
       footer={
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div>
             {isSelf && (
               <button
                 type="button"
                 onClick={() => {
                   if (checkDirtyAndConfirmClose()) {
                     onClose();
-                    setTimeout(() => {
-                      logout();
-                    }, 200);
+                    setTimeout(() => logout(), 200);
                   }
                 }}
                 className="px-3.5 h-[36px] text-[#FF4D4F] hover:bg-red-50 dark:hover:bg-red-950/40 border border-red-200/80 dark:border-red-900/60 rounded-[8px] text-xs font-semibold transition flex items-center gap-1.5 active:scale-95 cursor-pointer"
-                title="Đăng xuất khỏi phiên làm việc"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 Đăng xuất
               </button>
             )}
           </div>
-
           <div className="flex items-center gap-2 text-[11px] text-slate-400 font-mono">
-            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-200/60 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-sans font-medium text-[10px]">
+            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-200/60 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-sans font-medium text-[10.5px]">
               <Tag className="w-3 h-3 text-[#1890FF]" />
               v{appVersion || '3.0.4'}
             </span>
-
             <button
               type="button"
               onClick={handleRequestClose}
@@ -465,658 +954,1166 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
         </div>
       }
     >
-      {/* User Profile Header (Sleek Dark Gradient Card) */}
-          <div className="flex items-center justify-between bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white border border-slate-800 rounded-2xl p-4 shadow-md">
-            <div className="flex items-center gap-3.5">
-              {/* Avatar with Camera Button & Hover overlay */}
-              <div className="relative shrink-0 group/avatar">
-                <input
-                  type="file"
-                  ref={avatarFileInputRef}
-                  accept="image/*"
-                  className="hidden"
-                  onChange={handleAvatarFileChange}
-                />
-
-                <div
-                  className={`relative rounded-2xl overflow-hidden ${isSelf ? 'cursor-pointer' : ''}`}
-                  onClick={isSelf ? () => avatarFileInputRef.current?.click() : undefined}
-                  title={isSelf ? 'Bấm để thay đổi ảnh đại diện' : userRecord.name}
-                >
-                  <UserAvatar
-                    user={userRecord}
-                    size="xl"
-                    showStatus
-                    isOnline={Boolean(userRecord.password && userRecord.password.trim() !== '')}
-                  />
-
-                  {/* Hover Overlay with Camera Icon (self only) */}
-                  {isSelf && (
-                    <div className="absolute inset-0 bg-slate-950/65 opacity-0 group-hover/avatar:opacity-100 transition-opacity flex flex-col items-center justify-center text-white rounded-2xl z-10">
-                      <Camera className="w-5 h-5 mb-0.5 text-indigo-300" />
-                      <span className="text-[9px] font-bold">Đổi ảnh</span>
-                    </div>
-                  )}
-
-                  {/* Uploading Spinner */}
-                  {isSelf && isUploadingAvatar && (
-                    <div className="absolute inset-0 bg-slate-950/85 flex flex-col items-center justify-center text-white rounded-2xl z-20">
-                      <Loader2 className="w-5 h-5 animate-spin text-indigo-400 mb-0.5" />
-                      <span className="text-[8px] font-bold">Đang tải...</span>
-                    </div>
-                  )}
+      {/* FIGMA HERO BANNER CARD */}
+      <div className="rounded-[16px] border border-[#E1ECF7] dark:border-slate-700/80 bg-gradient-to-r from-[#EBF5FF] via-[#F7FBFF] to-[#F3FAFF] dark:from-[#1B2638] dark:via-[#1E2430] dark:to-[#18222F] p-4 sm:p-5 shadow-[0_1px_4px_rgba(24,144,255,0.06)]">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-5">
+          {/* Portrait Avatar */}
+          <div className="relative shrink-0 self-start group/avatar">
+            <input
+              type="file"
+              ref={avatarFileInputRef}
+              accept="image/*"
+              className="hidden"
+              onChange={handleAvatarFileChange}
+            />
+            <div
+              className={`relative w-[84px] h-[84px] sm:w-[96px] sm:h-[96px] rounded-[16px] overflow-hidden ring-2 ring-white dark:ring-slate-700 shadow-sm bg-white dark:bg-slate-800 flex items-center justify-center ${
+                isSelf ? 'cursor-pointer' : ''
+              }`}
+              onClick={isSelf ? () => avatarFileInputRef.current?.click() : undefined}
+              title={isSelf ? 'Bấm để thay đổi ảnh đại diện' : userRecord.name}
+            >
+              <UserAvatar
+                user={userRecord}
+                size="xl"
+                className="!w-full !h-full !rounded-[16px]"
+                isOnline={!disabledAccount && Boolean(userRecord.password && userRecord.password.trim() !== '')}
+              />
+              {isSelf && (
+                <div className="absolute inset-0 bg-slate-950/60 opacity-0 group-hover/avatar:opacity-100 transition-opacity flex flex-col items-center justify-center text-white z-10">
+                  <Camera className="w-5 h-5 mb-0.5 text-sky-300" />
+                  <span className="text-[10px] font-semibold">Đổi ảnh</span>
                 </div>
+              )}
+              {isSelf && isUploadingAvatar && (
+                <div className="absolute inset-0 bg-slate-950/80 flex flex-col items-center justify-center text-white z-20">
+                  <Loader2 className="w-5 h-5 animate-spin text-sky-400 mb-0.5" />
+                  <span className="text-[9px] font-semibold">Đang tải...</span>
+                </div>
+              )}
+            </div>
+            {isSelf && userRecord.avatarUrl && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleRemoveAvatar();
+                }}
+                className="absolute -top-1.5 -right-1.5 w-6 h-6 rounded-full bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center opacity-0 group-hover/avatar:opacity-100 transition shadow-md cursor-pointer active:scale-90 z-30"
+                title="Gỡ ảnh đại diện"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+            )}
+          </div>
 
-                {/* Remove Avatar button if user already has an avatar (self only) */}
-                {isSelf && userRecord.avatarUrl && (
+          {/* Right side: Name + Actions + Metadata Row */}
+          <div className="flex-1 min-w-0 flex flex-col gap-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h2 className="text-[20px] sm:text-[22px] font-bold text-[#1D202A] dark:text-white leading-tight truncate">
+                    {userRecord.name}
+                  </h2>
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                      disabledAccount
+                        ? 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
+                        : 'bg-[#E6FCF5] text-[#088E6A] border-[#96F2D7] dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        disabledAccount ? 'bg-slate-400' : 'bg-[#0AB185]'
+                      }`}
+                    />
+                    {disabledAccount ? 'Đã khóa' : 'Đang hoạt động'}
+                  </span>
+                </div>
+                <p className="text-[13px] text-[#5B6070] dark:text-slate-300 mt-0.5 truncate">
+                  {subtitleText}
+                </p>
+              </div>
+
+              {isSelf && (
+                <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleRemoveAvatar();
-                    }}
-                    className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center opacity-0 group-hover/avatar:opacity-100 transition shadow-md cursor-pointer active:scale-90 z-30"
-                    title="Gỡ ảnh đại diện"
+                    onClick={startEditInfo}
+                    className="h-[34px] px-3.5 rounded-[9px] bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[12.5px] font-semibold inline-flex items-center gap-1.5 shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition cursor-pointer active:scale-95"
                   >
-                    <Trash2 className="w-3 h-3" />
+                    <Edit2 className="w-3.5 h-3.5" />
+                    <span>Chỉnh sửa hồ sơ</span>
+                  </button>
+                  <ActionMenu
+                    items={heroMenuItems}
+                    ariaLabel="Thao tác khác"
+                    triggerIcon={<MoreHorizontal className="w-4 h-4" />}
+                    buttonClassName="w-[34px] h-[34px] rounded-[9px] bg-white dark:bg-slate-800 border border-[#E2E8F0] dark:border-slate-700 text-[#5B6070] dark:text-slate-300 hover:border-[#1890FF] hover:text-[#1890FF] flex items-center justify-center transition cursor-pointer"
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Metadata Row (only real Saho Task fields!) */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 pt-2 border-t border-[#DCE8F5]/80 dark:border-slate-700/70">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                  Mã nhân viên
+                </div>
+                <div className="text-[13px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono truncate">
+                  @{userRecord.account}
+                </div>
+              </div>
+
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                  Vai trò
+                </div>
+                <div className="mt-0.5">
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${getRoleBadgeClasses(
+                      userRecord.role
+                    )}`}
+                  >
+                    {userRecord.role === 'Admin' ? (
+                      <ShieldCheck className="w-3 h-3" />
+                    ) : userRecord.role === 'Leader' || userRecord.role === 'Advisor' ? (
+                      <Award className="w-3 h-3" />
+                    ) : (
+                      <Briefcase className="w-3 h-3" />
+                    )}
+                    {userRecord.role}
+                  </span>
+                </div>
+              </div>
+
+              {userRecord.email && (
+                <div className="min-w-0 col-span-2 sm:col-span-1">
+                  <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                    Email
+                  </div>
+                  <a
+                    href={`mailto:${userRecord.email}`}
+                    className="text-[13px] font-medium text-[#1890FF] hover:underline truncate block"
+                    title={userRecord.email}
+                  >
+                    {userRecord.email}
+                  </a>
+                </div>
+              )}
+
+              {canViewPrivateInfo && userRecord.phone && (
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                    Số điện thoại
+                  </div>
+                  <div className="text-[13px] font-semibold text-[#1890FF] font-mono truncate">
+                    {userRecord.phone}
+                  </div>
+                </div>
+              )}
+
+              {userRecord.telegramAccount && (
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                    Telegram
+                  </div>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[13px] font-semibold text-[#1890FF] font-mono truncate">
+                      @{userRecord.telegramAccount.replace(/^@+/, '')}
+                    </span>
+                    {userRecord.telegramUserId && (
+                      <SahoTooltip content="Đã liên kết nhận thông báo Telegram" placement="top">
+                        <span className="w-4 h-4 rounded-full bg-[#E6FCF5] text-[#0AB185] flex items-center justify-center shrink-0">
+                          <Check className="w-2.5 h-2.5" strokeWidth={3} />
+                        </span>
+                      </SahoTooltip>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Feedback banners */}
+      {errorMsg && (
+        <div className="px-3.5 py-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-[12px] text-[12.5px] text-red-600 dark:text-red-300 font-medium flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+      {successMsg && (
+        <div className="px-3.5 py-2.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 rounded-[12px] text-[12.5px] text-emerald-700 dark:text-emerald-300 font-semibold flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{successMsg}</span>
+        </div>
+      )}
+
+      {/* FIGMA UNDERLINE TAB BAR */}
+      <div className="flex items-center gap-6 border-b border-[#E8E9EF] dark:border-slate-800 px-1 overflow-x-auto no-scrollbar">
+        {tabItems.map((tab) => {
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setActiveTab(tab.id);
+                if (tab.id !== 'PERSONAL') setIsEditingInfo(false);
+                setErrorMsg('');
+                setSuccessMsg('');
+              }}
+              className={`relative pb-2.5 text-[13.5px] whitespace-nowrap transition cursor-pointer ${
+                active
+                  ? 'text-[#1890FF] font-semibold'
+                  : 'text-[#5B6070] dark:text-slate-400 hover:text-[#1D202A] dark:hover:text-slate-200 font-medium'
+              }`}
+            >
+              {tab.label}
+              {active && (
+                <span className="absolute bottom-0 left-0 right-0 h-[2.5px] rounded-full bg-[#1890FF]" />
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* TAB 1: OVERVIEW (Figma Layout adapted to REAL Saho Task data) */}
+      {activeTab === 'OVERVIEW' && (
+        <div className="space-y-4">
+          {/* Row 1: Performance & Effort Gauge (4 cols) + Weekly Effort Trend Chart (8 cols) */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-5 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] flex flex-col justify-between gap-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                  Hiệu suất &amp; Effort
+                </h3>
+                <span className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-[#1890FF] bg-[#E6F7FF] dark:bg-sky-950/50 px-2.5 py-0.5 rounded-full">
+                  Tuần {selectedWeek}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-5">
+                <EffortArcGauge
+                  percent={totalTasksCount > 0 ? completionRate : Math.min(100, currentWeekEffort * 5)}
+                  primaryValue={`${completionRate}%`}
+                  subLabel="hoàn thành"
+                />
+
+                <div className="flex-1 min-w-0 space-y-2.5 text-[12.5px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-2 text-[#5B6070] dark:text-slate-300">
+                      <span className="w-2 h-2 rounded-full bg-[#1890FF] shrink-0" />
+                      Effort lũy kế
+                    </span>
+                    <span className="font-bold text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                      {totalEffortCumulative}h
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-2 text-[#5B6070] dark:text-slate-300">
+                      <span className="w-2 h-2 rounded-full bg-[#FAAD14] shrink-0" />
+                      Effort tuần {selectedWeek}
+                    </span>
+                    <span className="font-bold text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                      {currentWeekEffort}h
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-2 text-[#5B6070] dark:text-slate-300">
+                      <span className="w-2 h-2 rounded-full bg-[#0AB185] shrink-0" />
+                      Đã xong / Đang làm
+                    </span>
+                    <span className="font-bold text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                      {completedTasksCount} / {activeTasksCount}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-[#F1F5F9] dark:border-slate-800 flex items-center justify-between text-[12px]">
+                {isTopEffort ? (
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#0AB185]">
+                    <Trophy className="w-3.5 h-3.5" />
+                    Top Effort tuần {selectedWeek}
+                  </span>
+                ) : isLate ? (
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#FF4D4F]">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Có báo cáo nộp muộn tuần {selectedWeek}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[#5B6070] dark:text-slate-400">
+                    <Sparkles className="w-3.5 h-3.5 text-[#1890FF]" />
+                    Tổng hợp từ {archivedWeeksCount} tuần đã chốt
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="lg:col-span-7 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                    Xu hướng Effort theo tuần
+                  </h3>
+                  <TrendingUp className="w-4 h-4 text-[#1890FF]" />
+                </div>
+                <span className="text-[11.5px] font-medium text-[#1890FF]">
+                  {trendPoints.length > 0
+                    ? `${trendPoints[0].label} – ${trendPoints[trendPoints.length - 1].label} · ${selectedYear}`
+                    : `${selectedYear}`}
+                </span>
+              </div>
+              <WeeklyEffortTrendChart points={trendPoints} />
+            </div>
+          </div>
+
+          {/* Row 2: Needs attention + Recent activity */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-5 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                  Cần chú ý
+                </h3>
+                <span className="text-[11px] font-semibold text-[#838899] dark:text-slate-400">
+                  {attentionItems.length} mục
+                </span>
+              </div>
+
+              {attentionItems.length === 0 ? (
+                <div className="flex items-center gap-2 text-[12.5px] text-[#088E6A] dark:text-emerald-300 bg-[#E6FCF5] dark:bg-emerald-950/40 border border-[#96F2D7] dark:border-emerald-800 rounded-[10px] px-3 py-2.5">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>Không có mục nào cần chú ý lúc này.</span>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {attentionItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className={`text-[12.5px] font-medium px-3 py-2 rounded-[10px] border flex items-start gap-2 ${
+                        item.tone === 'danger'
+                          ? 'text-[#CF1322] dark:text-red-300 bg-[#FFF1F0] dark:bg-red-950/40 border-[#FFA39E] dark:border-red-900/60'
+                          : item.tone === 'warning'
+                          ? 'text-[#D46B08] dark:text-amber-300 bg-[#FFF7E6] dark:bg-amber-950/40 border-[#FFD591] dark:border-amber-900/60'
+                          : 'text-[#096DD9] dark:text-sky-300 bg-[#E6F7FF] dark:bg-sky-950/40 border-[#91CAFF] dark:border-sky-900/60'
+                      }`}
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                      <span>{item.text}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="lg:col-span-7 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                  Hoạt động gần đây
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('JOB')}
+                  className="text-[12px] font-medium text-[#1890FF] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                >
+                  Xem lịch sử
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+              </div>
+
+              {recentActivityTasks.length === 0 ? (
+                <div className="text-[12.5px] text-[#838899] dark:text-slate-400 py-3">
+                  Chưa có hoạt động task nào được ghi nhận.
+                </div>
+              ) : (
+                <div className="divide-y divide-[#F1F5F9] dark:divide-slate-800">
+                  {recentActivityTasks.map((t) => (
+                    <div
+                      key={t.id}
+                      className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-3 text-[12.5px]"
+                    >
+                      <div className="min-w-0 flex items-center gap-2">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            t.status === 'Done' || (t.completionPercentage || 0) >= 100
+                              ? 'bg-[#0AB185]'
+                              : 'bg-[#1890FF]'
+                          }`}
+                        />
+                        <span className="text-[#1D202A] dark:text-slate-200 font-medium truncate">
+                          {t.code ? `${t.code} · ` : ''}
+                          {t.title}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="text-[11px] font-semibold text-[#5B6070] dark:text-slate-400 tabular-nums">
+                          {t.completionPercentage || 0}%
+                        </span>
+                        <span className="text-[11.5px] text-[#838899] dark:text-slate-400 font-mono tabular-nums">
+                          {formatShortDate(t.updatedAt || t.lastSubmittedAt || t.createdAt)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: PERSONAL (Figma 2-column Personal Info + Edit Form) */}
+      {activeTab === 'PERSONAL' && !isEditingInfo && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Personal Information Card */}
+            <div className="rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                  Thông tin cá nhân
+                </h3>
+                {isSelf && (
+                  <button
+                    type="button"
+                    onClick={startEditInfo}
+                    className="text-[12px] font-medium text-[#1890FF] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Edit2 className="w-3 h-3" />
+                    Chỉnh sửa
                   </button>
                 )}
               </div>
 
-              {/* Name & Account Details */}
-              <div className="space-y-1">
-                <h3 className="text-base sm:text-lg font-bold text-white leading-tight">
-                  {userRecord.name}
-                </h3>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-mono text-indigo-200 bg-white/10 px-2 py-0.5 rounded-md border border-white/15">
-                    Mã NV: @{userRecord.account}
-                  </span>
-                  <span className={`inline-flex items-center gap-1 text-[11px] font-extrabold px-2 py-0.5 rounded-md border ${roleTheme.badge}`}>
-                    {roleTheme.icon}
-                    {userRecord.role}
-                  </span>
-                  {(userRecord.specializations && userRecord.specializations.length > 0) && (
-                    <div className="flex items-center gap-1">
-                      {userRecord.specializations.map((spec) => (
-                        <span
-                          key={spec}
-                          className="px-2 py-0.5 bg-indigo-500/25 text-indigo-200 border border-indigo-400/40 rounded-md text-[10px] font-bold font-mono"
-                        >
-                          {spec}
-                        </span>
-                      ))}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5">
+                    Họ và tên
+                  </div>
+                  <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                    {userRecord.name}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5">
+                    Mã nhân viên
+                  </div>
+                  <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono">
+                    @{userRecord.account}
+                  </div>
+                </div>
+
+                {userRecord.birthDate && (
+                  <div>
+                    <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                      <Calendar className="w-3 h-3" /> Năm sinh
                     </div>
-                  )}
+                    <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                      {userRecord.birthDate}
+                    </div>
+                  </div>
+                )}
+
+                {userRecord.email && (
+                  <div className="min-w-0">
+                    <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                      <Mail className="w-3 h-3" /> Email
+                    </div>
+                    <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 truncate">
+                      {userRecord.email}
+                    </div>
+                  </div>
+                )}
+
+                {canViewPrivateInfo && userRecord.phone && (
+                  <div>
+                    <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                      <Phone className="w-3 h-3" /> Số điện thoại
+                    </div>
+                    <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono">
+                      {userRecord.phone}
+                    </div>
+                  </div>
+                )}
+
+                {userRecord.telegramAccount && (
+                  <div>
+                    <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                      <Send className="w-3 h-3 text-[#1890FF]" /> Telegram
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[13.5px] font-semibold text-[#1890FF] font-mono">
+                        @{userRecord.telegramAccount.replace(/^@+/, '')}
+                      </span>
+                      {userRecord.telegramUserId && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#E6FCF5] text-[#088E6A] font-semibold border border-[#96F2D7]">
+                          Đã gắn ID
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Specializations & Skills Card */}
+            <div className="rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-4">
+              <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                Vị trí chuyên môn &amp; Kỹ năng
+              </h3>
+
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] text-[#838899] dark:text-slate-400">
+                  Team / Chuyên môn
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {userSpecs.map((spec) => {
+                    const matched = roles.find((r) => r.code === spec);
+                    const specRole = getUserRoleInSpec(userRecord, spec);
+                    return (
+                      <span
+                        key={spec}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[9px] bg-[#F0F7FF] dark:bg-sky-950/40 border border-[#BAE0FF] dark:border-sky-800/70 text-[12px] font-semibold text-[#096DD9] dark:text-sky-300"
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                        <span>
+                          {spec}
+                          {matched?.name && matched.name.trim().toLowerCase() !== spec.trim().toLowerCase()
+                            ? ` (${matched.name})`
+                            : ''}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-800 text-[#5B6070] dark:text-slate-300 font-medium">
+                          {specRole}
+                        </span>
+                      </span>
+                    );
+                  })}
                 </div>
               </div>
+
+              {skillTokens.length > 0 && (
+                <div className="space-y-1.5 pt-2 border-t border-[#F1F5F9] dark:border-slate-800">
+                  <div className="text-[11.5px] text-[#838899] dark:text-slate-400">
+                    Công nghệ &amp; Kỹ năng thế mạnh
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {skillTokens.map((sk) => (
+                      <span
+                        key={sk}
+                        className="px-2.5 py-1 rounded-full bg-[#F8FAFC] dark:bg-slate-800 border border-[#E2E8F0] dark:border-slate-700 text-[12px] font-medium text-[#1D202A] dark:text-slate-200"
+                      >
+                        {sk}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Messages */}
-          {errorMsg && (
-            <div className="p-3 bg-red-50 border border-red-200 rounded-2xl text-xs text-red-600 font-medium flex items-center gap-2 animate-in fade-in">
-              <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
-              <span>{errorMsg}</span>
+          {/* Private ID & Bank Card (only when canViewPrivateInfo and at least one field exists) */}
+          {canViewPrivateInfo && (userRecord.cccd || userRecord.bankAccount) && (
+            <div className="rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-3">
+              <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                Định danh &amp; Thanh toán
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {userRecord.cccd && (
+                  <div>
+                    <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                      <IdCard className="w-3.5 h-3.5" /> Số căn cước (CCCD)
+                    </div>
+                    <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono">
+                      {userRecord.cccd}
+                    </div>
+                  </div>
+                )}
+                {userRecord.bankAccount && (
+                  <div>
+                    <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                      <CreditCard className="w-3.5 h-3.5" /> Tài khoản ngân hàng thụ hưởng
+                    </div>
+                    <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono">
+                      {userRecord.bankAccount}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
+        </div>
+      )}
 
-          {successMsg && (
-            <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-2xl text-xs text-emerald-700 font-semibold flex items-center gap-2 animate-in fade-in">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>{successMsg}</span>
+      {/* EDIT PROFILE FORM (inside Personal tab) */}
+      {activeTab === 'PERSONAL' && isEditingInfo && (
+        <form
+          onSubmit={handleSaveProfileInfo}
+          className="rounded-[16px] bg-white dark:bg-slate-900 border border-[#BAE0FF] dark:border-sky-800/70 p-4 sm:p-5 shadow-sm space-y-4"
+        >
+          <div className="flex items-center justify-between pb-3 border-b border-[#F1F5F9] dark:border-slate-800">
+            <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100 flex items-center gap-2">
+              <Edit2 className="w-4 h-4 text-[#1890FF]" />
+              Chỉnh sửa thông tin cá nhân
+            </h3>
+            <span className="text-[11.5px] text-[#838899] font-mono">@{userRecord.account}</span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                Họ &amp; Tên nhân viên <span className="text-red-500">*</span>
+              </label>
+              <input
+                type="text"
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                className={inputBaseClass}
+                required
+              />
             </div>
-          )}
 
-          {/* Tab Navigation Controls (Saho Tabs — Password tab shown for self only) */}
-          {isSelf && (
-            <div className="flex items-center bg-[#F8FAFB] dark:bg-slate-800 p-1 rounded-[8px] border border-[#E8E9EF] dark:border-slate-700 gap-1">
-              <button
-                onClick={() => setActiveTab('INFO')}
-                className={`flex-1 h-[32px] px-3 rounded-[6px] text-xs font-medium transition-all duration-150 flex items-center justify-center gap-2 cursor-pointer ${
-                  activeTab === 'INFO'
-                    ? 'bg-[#1890FF] text-white shadow-xs'
-                    : 'text-[#838899] hover:text-[#1890FF] hover:bg-white/60'
-                }`}
-              >
-                <UserIcon className="w-3.5 h-3.5" />
-                Thông Tin Chi Tiết
-              </button>
-              <button
-                onClick={() => setActiveTab('PASSWORD')}
-                className={`flex-1 h-[32px] px-3 rounded-[6px] text-xs font-medium transition-all duration-150 flex items-center justify-center gap-2 cursor-pointer ${
-                  activeTab === 'PASSWORD'
-                    ? 'bg-[#1890FF] text-white shadow-xs'
-                    : 'text-[#838899] hover:text-[#1890FF] hover:bg-white/60'
-                }`}
-              >
-                <Key className="w-3.5 h-3.5" />
-                Đổi Mật Khẩu
-              </button>
+            <div>
+              <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                Số căn cước (CCCD)
+              </label>
+              <input
+                type="text"
+                value={editCccd}
+                onChange={(e) => setEditCccd(e.target.value)}
+                className={`${inputBaseClass} font-mono`}
+              />
             </div>
-          )}
 
-          {/* TAB 1: USER INFO & STATS */}
-          {activeTab === 'INFO' && (
-            <div className="space-y-4 animate-in fade-in duration-200">
-              {/* 4 Stats Cards Grid Including Total Effort */}
+            <div>
+              <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                Năm sinh
+              </label>
+              <input
+                type="text"
+                value={editBirthDate}
+                onChange={(e) => setEditBirthDate(e.target.value)}
+                className={`${inputBaseClass} font-mono`}
+              />
+            </div>
+
+            <div>
+              <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                Số điện thoại
+              </label>
+              <input
+                type="text"
+                value={editPhone}
+                onChange={(e) => setEditPhone(e.target.value)}
+                className={`${inputBaseClass} font-mono`}
+              />
+            </div>
+
+            <div>
+              <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                Gmail / Email
+              </label>
+              <input
+                type="email"
+                value={editEmail}
+                onChange={(e) => setEditEmail(e.target.value)}
+                className={inputBaseClass}
+              />
+            </div>
+
+            <div>
+              <label className="text-[11.5px] font-semibold text-[#1890FF] block mb-1">
+                Account Telegram
+              </label>
+              <input
+                type="text"
+                value={editTelegramAccount}
+                onChange={(e) => setEditTelegramAccount(e.target.value)}
+                placeholder="VD: @lichbich"
+                className={`${inputBaseClass} font-mono`}
+              />
+            </div>
+
+            <div className="sm:col-span-2 space-y-1.5 pt-2 border-t border-[#F1F5F9] dark:border-slate-800">
+              <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block">
+                Vị trí chuyên môn kiêm nhiệm
+              </label>
+              {(() => {
+                const previewRoles = buildNormalizedSpecRoles(
+                  userRecord,
+                  editSpecializations
+                ).specializationRoles;
+                return (
+                  <>
+                    <div className="flex flex-wrap gap-2">
+                      {roles.map((r) => {
+                        const isChecked = editSpecializations.includes(r.code);
+                        const effectiveTeamRole = isChecked
+                          ? previewRoles[r.code] || 'Member'
+                          : null;
+                        return (
+                          <button
+                            key={r.id}
+                            type="button"
+                            onClick={() => {
+                              if (isChecked) {
+                                if (editSpecializations.length === 1) return;
+                                setEditSpecializations(
+                                  editSpecializations.filter((s) => s !== r.code)
+                                );
+                              } else {
+                                setEditSpecializations([...editSpecializations, r.code]);
+                              }
+                            }}
+                            className={`px-3 py-1.5 rounded-[10px] border text-[12px] font-semibold transition flex items-center gap-1.5 cursor-pointer ${
+                              isChecked
+                                ? 'bg-[#E6F7FF] text-[#096DD9] border-[#91CAFF] dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-700'
+                                : 'bg-[#F8FAFC] text-[#5B6070] border-[#E2E8F0] hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
+                            }`}
+                          >
+                            {isChecked ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-[#1890FF]" />
+                            ) : (
+                              <span className="w-3.5 h-3.5 rounded border border-slate-300 bg-white dark:bg-slate-900 dark:border-slate-600" />
+                            )}
+                            <span>{r.code}</span>
+                            {effectiveTeamRole && userRecord.role !== 'Admin' && (
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded-full font-semibold ${
+                                  effectiveTeamRole === 'Leader'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : effectiveTeamRole === 'Advisor'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-slate-200/80 text-slate-600 dark:bg-slate-700 dark:text-slate-300'
+                                }`}
+                              >
+                                {effectiveTeamRole}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {userRecord.role !== 'Admin' && (
+                      <p className="text-[11px] text-[#838899] pt-0.5">
+                        Team mới chọn sẽ mặc định là{' '}
+                        <span className="font-semibold text-[#5B6070] dark:text-slate-300">
+                          Member
+                        </span>
+                        . Chỉ Admin mới có quyền cấp vai trò Leader/Advisor cho từng team.
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                Tài khoản ngân hàng thụ hưởng
+              </label>
+              <input
+                type="text"
+                value={editBankAccount}
+                onChange={(e) => setEditBankAccount(e.target.value)}
+                className={`${inputBaseClass} font-mono`}
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                Công nghệ / Kỹ năng thế mạnh (cách nhau bằng dấu phẩy)
+              </label>
+              <input
+                type="text"
+                value={editTechnologies}
+                onChange={(e) => setEditTechnologies(e.target.value)}
+                placeholder="VD: React, Next.js, Figma, BA"
+                className={inputBaseClass}
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end items-center gap-2 pt-3 border-t border-[#F1F5F9] dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => {
+                const isInfoDirty =
+                  editName.trim() !== (userRecord?.name || '') ||
+                  editCccd.trim() !== (userRecord?.cccd || '') ||
+                  editBankAccount.trim() !== (userRecord?.bankAccount || '') ||
+                  editEmail.trim() !== (userRecord?.email || '') ||
+                  editPhone.trim() !== (userRecord?.phone || '') ||
+                  editTechnologies.trim() !== (userRecord?.technologies || '') ||
+                  editBirthDate.trim() !==
+                    (userRecord?.birthDate ? String(userRecord.birthDate) : '');
+
+                if (isInfoDirty) {
+                  confirmDialog({
+                    title: 'Hủy chỉnh sửa thông tin',
+                    message:
+                      'Các thông tin bạn vừa nhập sẽ không được lưu. Bạn có chắc chắn muốn hủy không?',
+                    confirmText: 'Hủy thay đổi',
+                    cancelText: 'Tiếp tục sửa',
+                    type: 'warning',
+                    onConfirm: () => setIsEditingInfo(false),
+                  });
+                } else {
+                  setIsEditingInfo(false);
+                }
+              }}
+              className="h-[36px] px-4 rounded-[9px] bg-[#F1F5F9] hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-[#5B6070] dark:text-slate-300 text-[12.5px] font-semibold transition cursor-pointer"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              disabled={isSavingInfo}
+              className="h-[36px] px-4 rounded-[9px] bg-[#1890FF] hover:bg-[#40A9FF] text-white text-[12.5px] font-semibold shadow-[0_2px_8px_rgba(24,144,255,0.28)] transition flex items-center gap-1.5 cursor-pointer disabled:opacity-70"
+            >
+              {isSavingInfo ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Đang lưu...</span>
+                </>
+              ) : (
+                <>
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Lưu thay đổi</span>
+                </>
+              )}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* TAB 3: JOB & ACHIEVEMENTS (Figma Check-in history + Skills + Achievements adapted to real Weekly Archives) */}
+      {activeTab === 'JOB' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Weekly Report History Card (matches Figma Check-in history) */}
+            <div className="lg:col-span-7 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                  Lịch sử chốt tuần
+                </h3>
+                <span className="text-[11.5px] font-medium text-[#838899] dark:text-slate-400">
+                  {jobSummaryStats.totalWeeks} tuần
+                </span>
+              </div>
+
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                <div
-                  className="bg-[rgba(24,144,255,0.08)] border border-[#1890FF]/20 rounded-[8px] p-3 text-center space-y-0.5"
-                  title={`Tổng hợp từ ${archivedWeeksCount} tuần đã chốt và Tuần ${selectedWeek} (đã tách Collab, không tính trùng Main task)`}
-                >
-                  <div className="text-[10px] text-[#1890FF] font-bold uppercase tracking-wider">Tổng Effort Lũy Kế</div>
-                  <div className="text-base sm:text-lg font-bold text-[#096DD9] dark:text-sky-300 font-mono">
-                    {totalEffortCumulative}h
+                <div className="rounded-[12px] bg-[#F8FAFC] dark:bg-slate-800/70 border border-[#EEF2F6] dark:border-slate-700/70 p-3">
+                  <div className="text-[18px] font-bold text-[#1D202A] dark:text-slate-100 tabular-nums">
+                    {jobSummaryStats.totalWeeks}
+                  </div>
+                  <div className="text-[11px] text-[#838899] dark:text-slate-400 font-medium">
+                    Tuần đã chốt
                   </div>
                 </div>
-
-                <div className="bg-amber-50/80 border border-amber-200/80 rounded-2xl p-3 text-center space-y-0.5">
-                  <div className="text-[10px] text-amber-600 font-extrabold uppercase tracking-wider">Effort Tuần {selectedWeek}</div>
-                  <div className="text-base sm:text-lg font-black text-amber-700 font-mono">
-                    {currentWeekEffort}h
+                <div className="rounded-[12px] bg-[#F8FAFC] dark:bg-slate-800/70 border border-[#EEF2F6] dark:border-slate-700/70 p-3">
+                  <div className="text-[18px] font-bold text-[#0AB185] tabular-nums">
+                    {jobSummaryStats.onTimeWeeks}
+                  </div>
+                  <div className="text-[11px] text-[#838899] dark:text-slate-400 font-medium">
+                    Đúng hạn
                   </div>
                 </div>
-
-                <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3 text-center space-y-0.5">
-                  <div className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">Task Đang Làm</div>
-                  <div className="text-base sm:text-lg font-black text-indigo-600 font-mono">
-                    {activeTasksCount}
+                <div className="rounded-[12px] bg-[#F8FAFC] dark:bg-slate-800/70 border border-[#EEF2F6] dark:border-slate-700/70 p-3">
+                  <div className="text-[18px] font-bold text-[#1890FF] tabular-nums">
+                    {jobSummaryStats.topWeeks}
+                  </div>
+                  <div className="text-[11px] text-[#838899] dark:text-slate-400 font-medium">
+                    Top Effort
                   </div>
                 </div>
-
-                <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3 text-center space-y-0.5">
-                  <div className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">Đã Hoàn Thành</div>
-                  <div className="text-base sm:text-lg font-black text-emerald-600 font-mono">
-                    {completedTasksCount}
+                <div className="rounded-[12px] bg-[#F8FAFC] dark:bg-slate-800/70 border border-[#EEF2F6] dark:border-slate-700/70 p-3">
+                  <div className="text-[18px] font-bold text-[#FF4D4F] tabular-nums">
+                    {jobSummaryStats.lateWeeks}
+                  </div>
+                  <div className="text-[11px] text-[#838899] dark:text-slate-400 font-medium">
+                    Báo cáo trễ
                   </div>
                 </div>
               </div>
 
-              {/* Status & Alerts in Current Week */}
-              {(isTopEffort || isLate) && (
-                <div className="p-3 rounded-2xl border flex items-center gap-2.5 text-xs">
-                  {isTopEffort && (
-                    <div className="flex items-center gap-2 text-emerald-700 bg-emerald-50 border-emerald-200 p-2.5 rounded-xl w-full">
-                      <Award className="w-4 h-4 text-emerald-600 shrink-0" />
-                      <div>
-                        <strong>Thưởng Tuần Này:</strong> Bạn đang có tổng giờ nỗ lực cao nhất hệ thống!
-                      </div>
-                    </div>
-                  )}
-                  {isLate && (
-                    <div className="flex items-center gap-2 text-red-700 bg-red-50 border-red-200 p-2.5 rounded-xl w-full">
-                      <AlertTriangle className="w-4 h-4 text-red-500 shrink-0" />
-                      <div>
-                        <strong>Phạt:</strong> Có báo cáo nộp sau 22h tối Chủ Nhật cần lưu ý.
-                      </div>
-                    </div>
-                  )}
+              {userArchivedHistory.length === 0 ? (
+                <div className="text-[12.5px] text-[#838899] dark:text-slate-400 py-2">
+                  Chưa có dữ liệu chốt tuần cho thành viên này.
                 </div>
-              )}
-
-              {/* VIEW MODE vs EDIT MODE */}
-              {!isEditingInfo ? (
-                <div className="border border-slate-200/80 rounded-2xl bg-white overflow-hidden text-xs shadow-2xs">
-                  <div className="px-4 py-2.5 bg-slate-50/80 font-bold text-slate-700 flex items-center justify-between border-b border-slate-100">
-                    <span className="flex items-center gap-1.5">
-                      <UserIcon className="w-3.5 h-3.5 text-indigo-600" />
-                      Hồ Sơ Lý Lịch & Chuyên Môn
-                    </span>
-                    {isSelf && (
-                      <button
-                        onClick={startEditInfo}
-                        className="flex items-center gap-1 px-3 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-bold rounded-lg border border-indigo-200 transition active:scale-95 shadow-2xs cursor-pointer"
-                        title="Chỉnh sửa thông tin cá nhân"
-                      >
-                        <Edit2 className="w-3 h-3 text-indigo-600" /> Chỉnh Sửa Thông Tin
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4">
-                    <div className="space-y-0.5">
-                      <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Họ & Tên Nhân Viên</span>
-                      <div className="font-bold text-slate-800 text-xs">{userRecord.name}</div>
-                    </div>
-
-                    {canViewPrivateInfo && (
-                      <div className="space-y-0.5">
-                        <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Số Căn Cước (CCCD)</span>
-                        <div className="font-mono font-bold text-slate-800">{userRecord.cccd || '—'}</div>
+              ) : (
+                <div className="divide-y divide-[#F1F5F9] dark:divide-slate-800 max-h-[240px] overflow-y-auto pr-1">
+                  {userArchivedHistory.slice(0, 8).map((item) => (
+                    <div
+                      key={`${item.year}-${item.weekNumber}`}
+                      className="py-2.5 flex items-center justify-between gap-3 text-[12.5px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[#1D202A] dark:text-slate-100">
+                          Tuần {item.weekNumber} / {item.year}
+                        </div>
+                        <div className="text-[11px] text-[#838899] dark:text-slate-400 flex items-center gap-1.5">
+                          <Clock className="w-3 h-3" />
+                          Chốt ngày {formatShortDate(item.archivedAt)}
+                        </div>
                       </div>
-                    )}
-
-                    <div className="space-y-0.5">
-                      <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Năm Sinh</span>
-                      <div className="font-bold text-slate-800">{userRecord.birthDate || '—'}</div>
-                    </div>
-
-                    {canViewPrivateInfo && (
-                      <div className="space-y-0.5">
-                        <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Số Điện Thoại</span>
-                        <div className="font-mono font-bold text-slate-800">{userRecord.phone || '—'}</div>
-                      </div>
-                    )}
-
-                    <div className="space-y-0.5">
-                      <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Gmail / Email</span>
-                      <div className="font-semibold text-slate-800 truncate" title={userRecord.email}>{userRecord.email || '—'}</div>
-                    </div>
-
-                    <div className="space-y-0.5">
-                      <span className="text-[10px] text-sky-500 uppercase font-bold tracking-wider">Account Telegram</span>
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="font-mono font-bold text-sky-700">
-                          {userRecord.telegramAccount ? `@${userRecord.telegramAccount.replace(/^@+/, '')}` : '—'}
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="font-mono font-bold text-[#1D202A] dark:text-slate-100 tabular-nums">
+                          {Math.round((Number(item.award.totalEffort) || 0) * 10) / 10}h
                         </span>
-                        {userRecord.telegramUserId && (
-                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-semibold border border-emerald-200">
-                            Đã gắn ID
+                        {item.award.isLate ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#FF4D4F] bg-[#FFF1F0] dark:bg-red-950/40 px-2 py-0.5 rounded-full">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#FF4D4F]" />
+                            Trễ hạn
+                          </span>
+                        ) : item.award.isTopEffort ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1890FF] bg-[#E6F7FF] dark:bg-sky-950/40 px-2 py-0.5 rounded-full">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#1890FF]" />
+                            Top {item.award.topEffortRank || 1}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0AB185] bg-[#E6FCF5] dark:bg-emerald-950/40 px-2 py-0.5 rounded-full">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#0AB185]" />
+                            Đúng hạn
                           </span>
                         )}
                       </div>
                     </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
-                    <div className="sm:col-span-2 space-y-1 pt-2 border-t border-slate-100">
-                      <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Vị Trí Chuyên Môn (Role / Specialization)</span>
-                      <div className="flex flex-wrap gap-1.5 pt-0.5">
-                        {(userRecord.specializations && userRecord.specializations.length > 0 ? userRecord.specializations : ['BA']).map((spec) => {
-                          const matched = roles.find((r) => r.code === spec);
-                          return (
-                            <span
-                              key={spec}
-                              className="px-2.5 py-1 bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold text-xs rounded-lg shadow-2xs flex items-center gap-1"
-                            >
-                              <Layers className="w-3 h-3 text-indigo-500" />
-                              {spec} {matched && matched.name && matched.name.trim().toLowerCase() !== spec.trim().toLowerCase() ? `(${matched.name})` : ''}
-                            </span>
-                          );
-                        })}
+            {/* Skills & Roles Card (matches Figma Skills card) */}
+            <div className="lg:col-span-5 rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                  Chuyên môn &amp; Kỹ năng
+                </h3>
+                {isSelf && (
+                  <button
+                    type="button"
+                    onClick={startEditInfo}
+                    className="text-[12px] font-medium text-[#1890FF] hover:underline cursor-pointer"
+                  >
+                    Sửa
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-2.5">
+                {userSpecs.map((spec) => {
+                  const matched = roles.find((r) => r.code === spec);
+                  const specRole = getUserRoleInSpec(userRecord, spec);
+                  const levelPct =
+                    specRole === 'Admin' || specRole === 'Leader'
+                      ? 100
+                      : specRole === 'Advisor'
+                      ? 85
+                      : 65;
+                  return (
+                    <div key={spec} className="space-y-1">
+                      <div className="flex items-center justify-between text-[12.5px]">
+                        <span className="font-semibold text-[#1D202A] dark:text-slate-100">
+                          {spec}
+                          {matched?.name && matched.name.trim().toLowerCase() !== spec.trim().toLowerCase()
+                            ? ` · ${matched.name}`
+                            : ''}
+                        </span>
+                        <span className="text-[11px] font-semibold text-[#1890FF]">
+                          {specRole}
+                        </span>
+                      </div>
+                      <div className="h-[6px] rounded-full bg-[#EEF2F6] dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[#1890FF] transition-all duration-300"
+                          style={{ width: `${levelPct}%` }}
+                        />
                       </div>
                     </div>
+                  );
+                })}
+              </div>
 
-                    {canViewPrivateInfo && (
-                      <div className="sm:col-span-2 space-y-0.5 pt-2 border-t border-slate-100">
-                        <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Tài Khoản Ngân Hàng Thụ Hưởng</span>
-                        <div className="font-mono font-bold text-slate-800 text-[11px] bg-slate-50 p-2 rounded-xl border border-slate-200/70">
-                          {userRecord.bankAccount || '—'}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="sm:col-span-2 space-y-0.5">
-                      <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Công Nghệ / Kỹ Năng Thế Mạnh</span>
-                      <div className="font-semibold text-indigo-700 bg-indigo-50/70 p-2 rounded-xl border border-indigo-100 text-[11px]">
-                        {userRecord.technologies || '—'}
-                      </div>
-                    </div>
+              {skillTokens.length > 0 && (
+                <div className="pt-3 border-t border-[#F1F5F9] dark:border-slate-800 space-y-2">
+                  <div className="text-[11.5px] font-medium text-[#838899] dark:text-slate-400">
+                    Công nghệ
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {skillTokens.map((sk) => (
+                      <span
+                        key={sk}
+                        className="px-2.5 py-1 rounded-full bg-[#F8FAFC] dark:bg-slate-800 border border-[#E2E8F0] dark:border-slate-700 text-[12px] font-medium text-[#1D202A] dark:text-slate-200"
+                      >
+                        {sk}
+                      </span>
+                    ))}
                   </div>
                 </div>
-              ) : (
-                <form onSubmit={handleSaveProfileInfo} className="border border-indigo-200 rounded-2xl bg-white overflow-hidden text-xs p-4 space-y-3 shadow-sm animate-in fade-in">
-                  <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-                    <span className="font-bold text-indigo-900 text-xs flex items-center gap-1.5">
-                      <Edit2 className="w-3.5 h-3.5 text-indigo-600" />
-                      Chỉnh Sửa Thông Tin Cá Nhân
-                    </span>
-                    <span className="text-[10px] text-slate-400 font-mono">
-                      Staff Code: @{userRecord.account}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
-                        Họ & Tên Nhân Viên: <span className="text-red-500">*</span>
-                      </label>
-                      <input
-                        type="text"
-                        value={editName}
-                        onChange={(e) => setEditName(e.target.value)}
-                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-1.5 text-xs text-slate-800 font-semibold focus:outline-none focus:border-indigo-500 focus:bg-white"
-                        required
-                      />
-                    </div>
-
-                    <div>
-                      <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
-                        Số Căn Cước (CCCD):
-                      </label>
-                      <input
-                        type="text"
-                        value={editCccd}
-                        onChange={(e) => setEditCccd(e.target.value)}
-                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-1.5 text-xs text-slate-800 font-mono focus:outline-none focus:border-indigo-500 focus:bg-white"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
-                        Năm Sinh (BirthDate):
-                      </label>
-                      <input
-                        type="text"
-                        value={editBirthDate}
-                        onChange={(e) => setEditBirthDate(e.target.value)}
-                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-1.5 text-xs text-slate-800 font-mono focus:outline-none focus:border-indigo-500 focus:bg-white"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
-                        Số Điện Thoại (Phone):
-                      </label>
-                      <input
-                        type="text"
-                        value={editPhone}
-                        onChange={(e) => setEditPhone(e.target.value)}
-                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-1.5 text-xs text-slate-800 font-mono focus:outline-none focus:border-indigo-500 focus:bg-white"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
-                        Gmail / Email:
-                      </label>
-                      <input
-                        type="email"
-                        value={editEmail}
-                        onChange={(e) => setEditEmail(e.target.value)}
-                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-1.5 text-xs text-slate-800 focus:outline-none focus:border-indigo-500 focus:bg-white"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="text-[10px] font-bold text-sky-600 uppercase block mb-1">
-                        Account Telegram:
-                      </label>
-                      <input
-                        type="text"
-                        value={editTelegramAccount}
-                        onChange={(e) => setEditTelegramAccount(e.target.value)}
-                        placeholder="VD: @lichbich"
-                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-1.5 text-xs text-slate-800 font-mono focus:outline-none focus:border-indigo-500 focus:bg-white"
-                      />
-                    </div>
-
-                    {/* SPECIALIZATION / ROLE SELECTION IN EDIT MODE */}
-                    <div className="sm:col-span-2 space-y-1 pt-1 border-t border-slate-100">
-                      <label className="text-[10px] font-bold text-slate-600 uppercase block">
-                        Vị Trí Chuyên Môn Kiêm Nhiệm (Role):
-                      </label>
-                      {(() => {
-                        const previewRoles = buildNormalizedSpecRoles(
-                          userRecord,
-                          editSpecializations
-                        ).specializationRoles;
-                        return (
-                          <>
-                            <div className="flex flex-wrap gap-1.5 pt-0.5">
-                              {roles.map((r) => {
-                                const isChecked = editSpecializations.includes(r.code);
-                                const effectiveTeamRole = isChecked
-                                  ? previewRoles[r.code] || 'Member'
-                                  : null;
-                                return (
-                                  <button
-                                    key={r.id}
-                                    type="button"
-                                    onClick={() => {
-                                      if (isChecked) {
-                                        if (editSpecializations.length === 1) return;
-                                        setEditSpecializations(
-                                          editSpecializations.filter((s) => s !== r.code)
-                                        );
-                                      } else {
-                                        setEditSpecializations([...editSpecializations, r.code]);
-                                      }
-                                    }}
-                                    className={`px-3 py-1.5 rounded-xl border text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer ${
-                                      isChecked
-                                        ? 'bg-indigo-50 text-indigo-700 border-indigo-300 shadow-2xs font-bold'
-                                        : 'bg-slate-50 text-slate-500 border-slate-300 hover:bg-slate-100'
-                                    }`}
-                                  >
-                                    {isChecked ? (
-                                      <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600" />
-                                    ) : (
-                                      <div className="w-3.5 h-3.5 rounded border border-slate-300 bg-white" />
-                                    )}
-                                    <span>{r.code}</span>
-                                    {effectiveTeamRole && userRecord.role !== 'Admin' && (
-                                      <span
-                                        className={`text-[10px] px-1.5 py-0.2 rounded-full font-semibold ${
-                                          effectiveTeamRole === 'Leader'
-                                            ? 'bg-amber-100 text-amber-800'
-                                            : effectiveTeamRole === 'Advisor'
-                                              ? 'bg-emerald-100 text-emerald-800'
-                                              : 'bg-slate-200/80 text-slate-600'
-                                        }`}
-                                      >
-                                        {effectiveTeamRole}
-                                      </span>
-                                    )}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                            {userRecord.role !== 'Admin' && (
-                              <p className="text-[11px] text-slate-400 pt-0.5">
-                                Team mới chọn sẽ mặc định là <span className="font-semibold text-slate-600">Member</span>. Chỉ Admin mới có quyền cấp vai trò Leader/Advisor cho từng team.
-                              </p>
-                            )}
-                          </>
-                        );
-                      })()}
-                    </div>
-
-                    <div className="sm:col-span-2">
-                      <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
-                        Tài Khoản Ngân Hàng Thụ Hưởng (Tk Bank):
-                      </label>
-                      <input
-                        type="text"
-                        value={editBankAccount}
-                        onChange={(e) => setEditBankAccount(e.target.value)}
-                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-1.5 text-xs text-slate-800 focus:outline-none focus:border-indigo-500 focus:bg-white font-mono"
-                      />
-                    </div>
-
-                    <div className="sm:col-span-2">
-                      <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
-                        Công Nghệ / Kỹ Năng Thế Mạnh (Technology):
-                      </label>
-                      <input
-                        type="text"
-                        value={editTechnologies}
-                        onChange={(e) => setEditTechnologies(e.target.value)}
-                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-1.5 text-xs text-slate-800 focus:outline-none focus:border-indigo-500 focus:bg-white font-semibold"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex justify-end items-center gap-2 pt-2 border-t border-slate-100">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const isInfoDirty =
-                          editName.trim() !== (userRecord?.name || '') ||
-                          editCccd.trim() !== (userRecord?.cccd || '') ||
-                          editBankAccount.trim() !== (userRecord?.bankAccount || '') ||
-                          editEmail.trim() !== (userRecord?.email || '') ||
-                          editPhone.trim() !== (userRecord?.phone || '') ||
-                          editTechnologies.trim() !== (userRecord?.technologies || '') ||
-                          editBirthDate.trim() !== (userRecord?.birthDate ? String(userRecord.birthDate) : '');
-
-                        if (isInfoDirty) {
-                          confirmDialog({
-                            title: 'Hủy chỉnh sửa thông tin',
-                            message: 'Các thông tin bạn vừa nhập sẽ không được lưu. Bạn có chắc chắn muốn hủy không?',
-                            confirmText: 'Hủy thay đổi',
-                            cancelText: 'Tiếp tục sửa',
-                            type: 'warning',
-                            onConfirm: () => setIsEditingInfo(false),
-                          });
-                        } else {
-                          setIsEditingInfo(false);
-                        }
-                      }}
-                      className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold rounded-xl transition cursor-pointer"
-                    >
-                      Hủy
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={isSavingInfo}
-                      className={`px-4 py-1.5 text-white text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-1.5 active:scale-95 ${
-                        isSavingInfo
-                          ? 'bg-indigo-500 opacity-80 cursor-wait'
-                          : 'bg-indigo-600 hover:bg-indigo-500 shadow-indigo-600/20'
-                      }`}
-                    >
-                      {isSavingInfo ? (
-                        <>
-                          <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                          <span>Đang lưu...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Save className="w-3.5 h-3.5" />
-                          <span>Lưu Thay Đổi</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </form>
               )}
+            </div>
+          </div>
+
+          {/* Achievements Card (only rendered when there are real Top Effort awards!) */}
+          {userArchivedHistory.some((i) => i.award.isTopEffort) && (
+            <div className="rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-3">
+              <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100">
+                Thành tích &amp; Ghi nhận
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {userArchivedHistory
+                  .filter((i) => i.award.isTopEffort)
+                  .slice(0, 6)
+                  .map((item) => (
+                    <div
+                      key={`award-${item.year}-${item.weekNumber}`}
+                      className="flex items-center gap-3 p-3 rounded-[12px] bg-[#F8FAFC] dark:bg-slate-800/70 border border-[#EEF2F6] dark:border-slate-700/70"
+                    >
+                      <div className="w-9 h-9 rounded-[10px] bg-[#FFF7E6] dark:bg-amber-950/50 text-[#FA8C16] flex items-center justify-center shrink-0">
+                        <Trophy className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-semibold text-[#1D202A] dark:text-slate-100 truncate">
+                          Top {item.award.topEffortRank || 1} Effort · Tuần {item.weekNumber}
+                        </div>
+                        <div className="text-[11px] text-[#838899] dark:text-slate-400">
+                          {Math.round((Number(item.award.totalEffort) || 0) * 10) / 10}h ·{' '}
+                          {item.year}
+                          {item.award.bonusAmount
+                            ? ` · +${item.award.bonusAmount.toLocaleString('vi-VN')}đ`
+                            : ''}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: SECURITY (Change Password — self only) */}
+      {activeTab === 'SECURITY' && isSelf && (
+        <form
+          onSubmit={handleChangePasswordSubmit}
+          className="max-w-xl rounded-[16px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 p-4 sm:p-5 shadow-[0_1px_3px_rgba(29,32,42,0.03)] space-y-4"
+        >
+          <div className="pb-2 border-b border-[#F1F5F9] dark:border-slate-800">
+            <h3 className="text-[14.5px] font-semibold text-[#1D202A] dark:text-slate-100 flex items-center gap-2">
+              <Key className="w-4 h-4 text-[#1890FF]" />
+              Đổi mật khẩu tài khoản
+            </h3>
+            <p className="text-[12px] text-[#838899] dark:text-slate-400 mt-0.5">
+              Mật khẩu mới được mã hóa an toàn khi lưu trên hệ thống.
+            </p>
+          </div>
+
+          {currentUser.password && (
+            <div>
+              <label className="text-[12px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                Mật khẩu hiện tại <span className="text-red-500">*</span>
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-[#9AA0AE] absolute left-3 top-2.5" />
+                <input
+                  type={showCurrentPassword ? 'text' : 'password'}
+                  placeholder="Nhập mật khẩu bạn đang sử dụng..."
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  className={`${inputBaseClass} pl-9 pr-10`}
+                  required
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCurrentPassword(!showCurrentPassword)}
+                  className="absolute right-2.5 top-2 text-[#9AA0AE] hover:text-[#1D202A] dark:hover:text-slate-200 p-1 cursor-pointer"
+                >
+                  {showCurrentPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
           )}
 
-          {/* TAB 2: CHANGE PASSWORD */}
-          {activeTab === 'PASSWORD' && (
-            <form onSubmit={handleChangePasswordSubmit} className="space-y-4 animate-in fade-in duration-200">
-              {errorMsg && (
-                <div className="p-3 bg-red-50 border border-red-200 rounded-2xl text-xs text-red-600 font-medium flex items-center gap-2 animate-in fade-in">
-                  <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
-                  <span>{errorMsg}</span>
-                </div>
-              )}
+          <div>
+            <label className="text-[12px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+              Mật khẩu mới <span className="text-red-500">*</span>
+            </label>
+            <div className="relative">
+              <Key className="w-4 h-4 text-[#9AA0AE] absolute left-3 top-2.5" />
+              <input
+                type={showNewPassword ? 'text' : 'password'}
+                placeholder="Nhập mật khẩu mới (tối thiểu 4 ký tự)..."
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                className={`${inputBaseClass} pl-9 pr-10`}
+                required
+              />
+              <button
+                type="button"
+                onClick={() => setShowNewPassword(!showNewPassword)}
+                className="absolute right-2.5 top-2 text-[#9AA0AE] hover:text-[#1D202A] dark:hover:text-slate-200 p-1 cursor-pointer"
+              >
+                {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
 
-              {successMsg && (
-                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-2xl text-xs text-emerald-700 font-semibold flex items-center gap-2 animate-in fade-in">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>{successMsg}</span>
-                </div>
-              )}
+          <div>
+            <label className="text-[12px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+              Xác nhận mật khẩu mới <span className="text-red-500">*</span>
+            </label>
+            <div className="relative">
+              <CheckCircle2 className="w-4 h-4 text-[#9AA0AE] absolute left-3 top-2.5" />
+              <input
+                type={showConfirmPassword ? 'text' : 'password'}
+                placeholder="Nhập lại mật khẩu mới..."
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                className={`${inputBaseClass} pl-9 pr-10`}
+                required
+              />
+              <button
+                type="button"
+                onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                className="absolute right-2.5 top-2 text-[#9AA0AE] hover:text-[#1D202A] dark:hover:text-slate-200 p-1 cursor-pointer"
+              >
+                {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
 
-              {/* Current Password Field */}
-              {currentUser.password && (
-                <div>
-                  <label className="text-xs font-semibold text-slate-700 block mb-1">
-                    Mật khẩu hiện tại: <span className="text-red-500">*</span>
-                  </label>
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-2.5" />
-                    <input
-                      type={showCurrentPassword ? 'text' : 'password'}
-                      placeholder="Nhập mật khẩu bạn đang sử dụng..."
-                      value={currentPassword}
-                      onChange={(e) => setCurrentPassword(e.target.value)}
-                      className="w-full bg-slate-50 border border-slate-300/90 rounded-xl pl-9 pr-10 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-500 focus:bg-white focus:ring-2 focus:ring-indigo-100 transition"
-                      required
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowCurrentPassword(!showCurrentPassword)}
-                      className="absolute right-3 top-2 text-slate-400 hover:text-slate-600 p-1"
-                    >
-                      {showCurrentPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* New Password Field */}
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">
-                  Mật khẩu mới: <span className="text-red-500">*</span>
-                </label>
-                <div className="relative">
-                  <Key className="w-4 h-4 text-slate-400 absolute left-3.5 top-2.5" />
-                  <input
-                    type={showNewPassword ? 'text' : 'password'}
-                    placeholder="Nhập mật khẩu mới (tối thiểu 4 ký tự)..."
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300/90 rounded-xl pl-9 pr-10 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-500 focus:bg-white focus:ring-2 focus:ring-indigo-100 transition"
-                    required
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowNewPassword(!showNewPassword)}
-                    className="absolute right-3 top-2 text-slate-400 hover:text-slate-600 p-1"
-                  >
-                    {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              {/* Confirm New Password Field */}
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">
-                  Xác nhận mật khẩu mới: <span className="text-red-500">*</span>
-                </label>
-                <div className="relative">
-                  <CheckCircle2 className="w-4 h-4 text-slate-400 absolute left-3.5 top-2.5" />
-                  <input
-                    type={showConfirmPassword ? 'text' : 'password'}
-                    placeholder="Nhập lại mật khẩu mới..."
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300/90 rounded-xl pl-9 pr-10 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-500 focus:bg-white focus:ring-2 focus:ring-indigo-100 transition"
-                    required
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                    className="absolute right-3 top-2 text-slate-400 hover:text-slate-600 p-1"
-                  >
-                    {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="pt-2">
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className={`w-full py-2.5 font-semibold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-2 disabled:opacity-50 active:scale-[0.98] ${
-                    isSavedPassword
-                      ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/25'
-                      : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-indigo-600/25'
-                  }`}
-                >
-                  {isSubmitting ? (
-                    <>
-                      <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                      <span>Đang mã hoá & cập nhật...</span>
-                    </>
-                  ) : isSavedPassword ? (
-                    <>
-                      <CheckCircle2 className="w-4 h-4 text-white" />
-                      <span>Đã Cập Nhật Mật Khẩu Thành Công!</span>
-                    </>
-                  ) : (
-                    <>
-                      <Key className="w-4 h-4" />
-                      <span>Cập Nhật Mật Khẩu Mới</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </form>
-          )}
+          <button
+            type="submit"
+            disabled={isSubmitting}
+            className={`w-full h-[38px] font-semibold text-[13px] rounded-[10px] shadow-sm transition-all flex items-center justify-center gap-2 disabled:opacity-60 active:scale-[0.99] cursor-pointer ${
+              isSavedPassword
+                ? 'bg-[#0AB185] hover:bg-[#099c75] text-white'
+                : 'bg-[#1890FF] hover:bg-[#40A9FF] text-white shadow-[0_2px_8px_rgba(24,144,255,0.28)]'
+            }`}
+          >
+            {isSubmitting ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Đang mã hóa &amp; cập nhật...</span>
+              </>
+            ) : isSavedPassword ? (
+              <>
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Đã cập nhật mật khẩu thành công!</span>
+              </>
+            ) : (
+              <>
+                <Key className="w-4 h-4" />
+                <span>Cập nhật mật khẩu mới</span>
+              </>
+            )}
+          </button>
+        </form>
+      )}
     </Modal>
   );
 };
