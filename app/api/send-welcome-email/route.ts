@@ -329,8 +329,12 @@ export async function POST(req: NextRequest) {
       process.env.NEXT_PUBLIC_SITE_URL ||
       'https://www.sahotask.site';
 
-    const rawSenderName = process.env.SMTP_FROM_NAME || 'Admin Saho Task';
-    const senderName = rawSenderName.replace(/[\r\n"]/g, '').trim() || 'Admin Saho Task';
+    const rawSenderName = process.env.SMTP_FROM_NAME || 'Saho Task';
+    const senderName = rawSenderName.replace(/[\r\n"]/g, '').trim() || 'Saho Task';
+    const fromEmail =
+      process.env.SMTP_ACCOUNT_FROM_EMAIL?.trim() ||
+      process.env.SMTP_FROM_EMAIL?.trim() ||
+      smtpUser;
 
     const { subject, html, text } = buildWelcomeEmailContent(
       {
@@ -354,12 +358,16 @@ export async function POST(req: NextRequest) {
 
     const transporter = createMailTransporter(smtpUser, smtpPass);
     const info = await transporter.sendMail({
-      from: `"${senderName}" <${smtpUser}>`,
-      replyTo: smtpUser,
+      from: `"${senderName}" <${fromEmail}>`,
+      replyTo: fromEmail,
       to: email,
       subject,
       text,
       html,
+      headers: {
+        'Auto-Submitted': 'auto-generated',
+        'X-Auto-Response-Suppress': 'OOF, AutoReply',
+      },
     });
 
     return NextResponse.json({

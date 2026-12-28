@@ -130,7 +130,6 @@ export async function POST(req: NextRequest) {
       String(body.organizerName || '').trim() ||
       (process.env.SMTP_FROM_NAME || 'Saho Task').replace(/[\r\n"]/g, '').trim() ||
       'Saho Task';
-    const senderDisplayName = `${organizerName.replace(/[\r\n"]/g, '')} (Saho Task)`;
 
     // Primary path (Cách B): Google Calendar API v3 using 1 shared Google account
     if (isGoogleCalendarConfigured()) {
@@ -196,6 +195,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const smtpFromEmail =
+      process.env.SMTP_MEETING_FROM_EMAIL?.trim() ||
+      process.env.SMTP_FROM_EMAIL?.trim() ||
+      smtpUser;
+    const smtpFromName =
+      (process.env.SMTP_FROM_NAME || 'Saho Task').replace(/[\r\n"]/g, '').trim() ||
+      'Saho Task';
+
     const icsContent = buildMeetingIcsContent({
       scheduleId: body.scheduleId,
       topic: body.topic.trim(),
@@ -207,7 +214,7 @@ export async function POST(req: NextRequest) {
       roomTitle: body.roomTitle || body.roomId,
       description: body.description,
       organizerName,
-      organizerEmail: smtpUser,
+      organizerEmail: smtpFromEmail,
       attendees: validAttendees,
       siteUrl: appUrl,
       sequence: Number.isFinite(body.sequence) ? Number(body.sequence) : 0,
@@ -302,12 +309,16 @@ export async function POST(req: NextRequest) {
 
     const transporter = createMailTransporter(smtpUser, smtpPass);
     const info = await transporter.sendMail({
-      from: `"${senderDisplayName}" <${smtpUser}>`,
-      replyTo: smtpUser,
+      from: `"${smtpFromName}" <${smtpFromEmail}>`,
+      replyTo: smtpFromEmail,
       to: validAttendees.map((a) => a.email).join(', '),
       subject,
       text,
       html,
+      headers: {
+        'Auto-Submitted': 'auto-generated',
+        'X-Auto-Response-Suppress': 'OOF, AutoReply',
+      },
       icalEvent: {
         filename: 'invite.ics',
         method,
