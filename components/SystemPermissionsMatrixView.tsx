@@ -913,8 +913,8 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 flex-wrap">
-            {!isTargetAdmin && overrideStats.total > 0 && canEditPermissions && (
+          {!isTargetAdmin && overrideStats.total > 0 && canEditPermissions && (
+            <div className="flex items-center gap-2 shrink-0 flex-wrap">
               <button
                 type="button"
                 onClick={() => clearAllMemberOverrides(member)}
@@ -923,21 +923,8 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Khôi phục kế thừa</span>
               </button>
-            )}
-            <button
-              type="button"
-              disabled={!isDirty || isSaving}
-              onClick={handleSave}
-              className={`h-[32px] px-3.5 rounded-[8px] text-[12px] font-semibold inline-flex items-center gap-1.5 transition ${
-                isDirty && !isSaving
-                  ? 'bg-[#1890FF] hover:bg-[#40A9FF] text-white cursor-pointer shadow-xs'
-                  : 'bg-[#E8E9EF] dark:bg-slate-800 text-[#A2A6B4] cursor-not-allowed'
-              }`}
-            >
-              <Save className="w-3.5 h-3.5" />
-              <span>{isSaving ? 'Đang lưu...' : 'Lưu thay đổi'}</span>
-            </button>
-          </div>
+            </div>
+          )}
         </div>
 
         {/* Module filter chips */}
@@ -1148,9 +1135,9 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
 
   return (
     <div className="space-y-4">
-      {/* Top Figma Underline Tabs */}
-      <div className="flex items-center justify-between gap-3 border-b border-[#E8E9EF] dark:border-slate-800 px-1 overflow-x-auto no-scrollbar">
-        <div className="flex items-center gap-6">
+      {/* Top Figma Underline Tabs (Sticky below Header for quick tab switching & saving) */}
+      <div className="sticky top-[57px] z-[15] -mx-3 sm:-mx-5 lg:-mx-6 px-3 sm:px-5 lg:px-6 pt-2 bg-[#F3F4F7]/95 dark:bg-[#141414]/95 backdrop-blur-md flex items-center justify-between gap-3 border-b border-[#E8E9EF] dark:border-slate-800">
+        <div className="flex items-center gap-5 sm:gap-6 min-w-0 overflow-x-auto no-scrollbar">
           <button
             type="button"
             onClick={() => {
@@ -1209,14 +1196,14 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
           </button>
         </div>
 
-        <div className="flex items-center gap-2.5 pb-1.5 shrink-0">
+        <div className="flex items-center gap-2 pb-1.5 shrink-0">
           {isDirty && (
-            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[rgba(255,77,79,0.14)] text-[#FF4D4F] animate-pulse whitespace-nowrap">
+            <span className="hidden sm:inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[rgba(255,77,79,0.14)] text-[#FF4D4F] animate-pulse whitespace-nowrap">
               Chưa lưu
             </span>
           )}
           {matrixState.updatedAt && (
-            <span className="hidden lg:inline text-[11.5px] text-[#838899] dark:text-slate-400 whitespace-nowrap">
+            <span className="hidden xl:inline text-[11.5px] text-[#838899] dark:text-slate-400 whitespace-nowrap mr-1">
               Cập nhật: {formatDateTimeVi(matrixState.updatedAt)}
               {matrixState.updatedBy ? ` · @${matrixState.updatedBy}` : ''}
             </span>
@@ -1226,10 +1213,23 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
             disabled={isSaving}
             onClick={() => setShowDefaultsModal(true)}
             title="Xem bảng phân quyền mặc định chuẩn của hệ thống"
-            className="h-[28px] px-2.5 rounded-[7px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#F8FAFB] dark:hover:bg-slate-700 text-[11.5px] font-medium text-[#5B6070] dark:text-slate-300 inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            className="h-[30px] px-2.5 rounded-[7px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#F8FAFB] dark:hover:bg-slate-700 text-[11.5px] font-medium text-[#5B6070] dark:text-slate-300 inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
-            <Table2 className="w-3 h-3" />
-            <span className="hidden sm:inline">Mặc định chuẩn</span>
+            <Table2 className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Mặc định chuẩn</span>
+          </button>
+          <button
+            type="button"
+            disabled={!isDirty || isSaving || !canEditPermissions}
+            onClick={handleSave}
+            className={`h-[30px] px-3 rounded-[7px] text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap ${
+              isDirty && !isSaving && canEditPermissions
+                ? 'bg-[#1890FF] hover:bg-[#40A9FF] text-white cursor-pointer shadow-[0_2px_6px_rgba(24,144,255,0.28)]'
+                : 'bg-[#E8E9EF] dark:bg-slate-800 text-[#A2A6B4] cursor-not-allowed'
+            }`}
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{isSaving ? 'Đang lưu...' : 'Lưu thay đổi'}</span>
           </button>
         </div>
       </div>
@@ -1250,7 +1250,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
       {topTab === 'MATRIX' && (
         <div className="grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] gap-4 items-start">
           {/* LEFT SIDEBAR: HIERARCHY TREE */}
-          <div className="rounded-[12px] bg-[#F8FAFB] dark:bg-slate-900/70 border border-[#E8E9EF] dark:border-slate-800 p-3.5 space-y-3 lg:sticky lg:top-4 max-h-[calc(100vh-180px)] overflow-y-auto">
+          <div className="rounded-[12px] bg-[#F8FAFB] dark:bg-slate-900/70 border border-[#E8E9EF] dark:border-slate-800 p-3.5 space-y-3 lg:sticky lg:top-[116px] max-h-[calc(100vh-132px)] overflow-y-auto">
             <div className="flex items-center justify-between">
               <span className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100">
                 Cấp bậc &amp; Team · {1 + NON_ADMIN_LEVELS.length + sortedRoles.length}
@@ -1555,20 +1555,6 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                     >
                       <Users className="w-3.5 h-3.5" />
                       <span>Thành viên ({selectedTargetMembers.length})</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={!isDirty || isSaving || !canEditPermissions}
-                      onClick={handleSave}
-                      className={`h-[34px] px-3.5 rounded-[8px] text-[12px] font-semibold inline-flex items-center gap-1.5 transition ${
-                        isDirty && !isSaving && canEditPermissions
-                          ? 'bg-[#1890FF] hover:bg-[#40A9FF] text-white cursor-pointer shadow-xs'
-                          : 'bg-[#E8E9EF] dark:bg-slate-800 text-[#A2A6B4] cursor-not-allowed'
-                      }`}
-                    >
-                      <Save className="w-3.5 h-3.5" />
-                      <span>{isSaving ? 'Đang lưu...' : 'Lưu thay đổi'}</span>
                     </button>
                   </div>
                 </div>
