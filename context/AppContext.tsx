@@ -7027,11 +7027,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateSystemPermissions = async (matrix: SystemPermissionsMatrix) => {
     try {
-      const cleanMatrix: SystemPermissionsMatrix = {
-        ...matrix,
+      const cleanMatrix = sanitizeForFirebase<SystemPermissionsMatrix>({
+        rolePermissions: matrix.rolePermissions || {},
+        teamOverrides: matrix.teamOverrides || {},
+        teamRoleOverrides: matrix.teamRoleOverrides || {},
+        userOverrides: matrix.userOverrides || {},
+        auditLogs: (matrix.auditLogs || []).slice(0, 100),
         updatedAt: Date.now(),
         updatedBy: authSession?.account || 'admin',
-      };
+      });
       await set(ref(database, `${DB_ROOT_NODE}/systemPermissions`), cleanMatrix);
       setSystemPermissions(cleanMatrix);
 

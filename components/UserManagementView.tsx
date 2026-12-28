@@ -1585,7 +1585,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Section Header Banner (Sub-tabs are placed in the Sidebar under "Hệ Thống") */}
+      {/* Section Header Banner (hidden on PERMISSIONS to match Figma directly) */}
+      {activeSubTab !== 'PERMISSIONS' && (
       <div className="saho-hero-card border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] p-4 sm:p-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 md:gap-4">
           <div>
@@ -1596,11 +1597,6 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                     <Shield className="w-5 h-5 sm:w-6 sm:h-6 text-[#1890FF]" />
                     <span>Danh Mục Role & Chuyên Môn ({roles.length})</span>
                   </>
-                ) : activeSubTab === 'PERMISSIONS' && canManagePermissions ? (
-                  <>
-                    <ShieldCheck className="w-5 h-5 sm:w-6 sm:h-6 text-[#1890FF]" />
-                    <span>Phân Quyền Hệ Thống</span>
-                  </>
                 ) : (
                   <>
                     <Users className="w-5 h-5 sm:w-6 sm:h-6 text-[#1890FF]" />
@@ -1608,18 +1604,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                   </>
                 )}
               </h2>
-              {activeSubTab === 'PERMISSIONS' && canManagePermissions ? (
-                <>
-                  <span className="text-xs font-medium px-2.5 py-0.5 rounded-[12px] bg-[rgba(179,127,235,0.16)] text-[#9254DE]">
-                    Admin &amp; PO
-                  </span>
-                  {permState.isDirty && (
-                    <span className="px-2.5 py-0.5 rounded-[12px] text-[11px] font-medium bg-[rgba(255,77,79,0.16)] text-[#FF4D4F] animate-pulse">
-                      Có thay đổi chưa lưu
-                    </span>
-                  )}
-                </>
-              ) : isAdmin ? (
+              {isAdmin ? (
                 <span className="text-xs font-medium px-2.5 py-0.5 rounded-[12px] bg-[rgba(179,127,235,0.16)] text-[#9254DE]">
                   Admin Only
                 </span>
@@ -1632,44 +1617,15 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
             <p className="text-xs text-[#838899] dark:text-slate-400 mt-1">
               {activeSubTab === 'ROLES' && isAdmin
                 ? 'Quản lý danh mục các Role/Chuyên môn, mô tả và thứ tự hiển thị trên toàn hệ thống.'
-                : activeSubTab === 'PERMISSIONS' && canManagePermissions
-                ? 'Cấu hình quyền truy cập chức năng theo từng Vai trò (Role) và tùy biến quyền riêng cho từng Thành viên.'
                 : isAdmin
                 ? 'Admin tạo, sửa, khóa tài khoản thành viên và cấp mật khẩu khởi tạo trong toàn hệ thống.'
                 : 'Xem danh sách thành viên, vai trò (role), level và kỹ năng chuyên môn của các nhân sự trong dự án.'}
             </p>
           </div>
 
-          {(isAdmin || (activeSubTab === 'PERMISSIONS' && canManagePermissions)) && (
+          {isAdmin && (
             <div className="shrink-0 flex items-center gap-2 flex-wrap">
-              {activeSubTab === 'PERMISSIONS' ? (
-                <>
-                  <button
-                    type="button"
-                    disabled={permState.isSaving}
-                    onClick={() => permActionsRef.current?.resetToDefaults()}
-                    className="flex items-center gap-1.5 h-[34px] px-3 text-xs font-medium text-[#1D202A] dark:text-slate-300 bg-white dark:bg-slate-800 hover:bg-[#F8FAFB] dark:hover:bg-slate-700 border border-[#E8E9EF] dark:border-slate-700 rounded-[8px] transition active:scale-95 disabled:opacity-50 cursor-pointer"
-                    title="Khôi phục ma trận phân quyền về chuẩn mặc định"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Mặc Định Chuẩn</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={permState.isSaving || !permState.isDirty}
-                    onClick={() => permActionsRef.current?.save()}
-                    className={`flex items-center gap-1.5 h-[34px] px-4 rounded-[8px] text-xs font-medium transition-all active:scale-95 ${
-                      permState.isDirty
-                        ? 'bg-[#1890FF] hover:bg-[#40A9FF] text-white shadow-[0_2px_8px_rgba(24,144,255,0.28)] cursor-pointer'
-                        : 'bg-[#E8E9EF] dark:bg-slate-800 text-[#A2A6B4] cursor-not-allowed'
-                    }`}
-                  >
-                    <Save className="w-3.5 h-3.5" />
-                    <span>{permState.isSaving ? 'Đang lưu...' : 'Lưu Thay Đổi'}</span>
-                  </button>
-                </>
-              ) : activeSubTab === 'USERS' ? (
+              {activeSubTab === 'USERS' ? (
                 <>
                   {currentUser?.account?.trim().toLowerCase() === 'admin' && (
                     <button
@@ -1727,6 +1683,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
           )}
         </div>
       </div>
+      )}
 
       {/* ========================================================================= */}
       {/* SUB-TAB 1: USERS MANAGEMENT                                              */}
