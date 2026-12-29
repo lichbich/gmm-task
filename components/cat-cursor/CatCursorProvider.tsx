@@ -144,6 +144,7 @@ const DEFAULT_PREFS: CatCursorPrefs = {
   scale: 0.6,
 };
 const TILE_PX = 176; // Logical tile size matching CC_TILE in Shared/CatCore.h
+const CANVAS_SIZE = 256; // Compact GPU-composited mini canvas (fits TILE_PX * 1.4 = 246.4px)
 
 function sanitizePrefs(raw: unknown): CatCursorPrefs | null {
   if (!raw || typeof raw !== "object") return null;
@@ -274,9 +275,11 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dotRef = useRef<HTMLDivElement | null>(null);
+  const rippleLayerRef = useRef<HTMLDivElement | null>(null);
   const atlasRef = useRef<Atlas | null>(null);
   const imagesRef = useRef<Partial<Record<Coat, HTMLImageElement[]>>>({});
   const loopAudioRef = useRef<HTMLAudioElement | null>(null);
+  const loopSoundKindRef = useRef<"sleep" | "purr" | null>(null);
   const activeAccountRef = useRef<string>(accountKey);
   const localMutationAtRef = useRef<number>(0);
   const fbSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -476,6 +479,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       a.currentTime = 0;
       loopAudioRef.current = null;
     }
+    loopSoundKindRef.current = null;
   }, []);
 
   // Stop any playing loop sound immediately when sound/cat/permission is turned off
@@ -488,17 +492,36 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
   const playSound = useCallback(
     (kind: keyof typeof SOUND_FILES, force = false, isLoop = false) => {
       if (!force && !settingsRef.current.soundEnabled) return;
+      if (isLoop && (kind === "sleep" || kind === "purr")) {
+        if (loopAudioRef.current && loopSoundKindRef.current === kind) return;
+        stopLoopSound();
+      }
       const list = SOUND_FILES[kind];
       const src = list[Math.floor(Math.random() * list.length)];
       try {
         const audio = new Audio(src);
         audio.volume = kind === "sleep" || kind === "purr" ? 0.28 : 0.45;
-        if (isLoop) {
-          stopLoopSound();
+        if (isLoop && (kind === "sleep" || kind === "purr")) {
           audio.loop = true;
           loopAudioRef.current = audio;
+          loopSoundKindRef.current = kind;
         }
-        void audio.play().catch(() => {});
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.then === "function") {
+          playPromise
+            .then(() => {
+              if (isLoop && loopAudioRef.current !== audio) {
+                audio.pause();
+                audio.currentTime = 0;
+              }
+            })
+            .catch(() => {
+              if (isLoop && loopAudioRef.current === audio) {
+                loopAudioRef.current = null;
+                loopSoundKindRef.current = null;
+              }
+            });
+        }
       } catch {
         // ignore autoplay block
       }
@@ -536,47 +559,52 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [canUseCatCursor, setDotMode]);
 
-  // Preload atlas + sprite sheets
+  // Lazy-load atlas once + ONLY the active coat's sprite pages (halves VRAM & initial download)
   useEffect(() => {
-    if (!isFinePointer || !canUseCatCursor) return;
-    if (atlasRef.current && imagesRef.current.black && imagesRef.current.ginger) {
+    if (!isFinePointer || !canUseCatCursor || !enabled) return;
+    if (atlasRef.current && imagesRef.current[coat]) {
       setLoaded(true);
       return;
     }
     let cancelled = false;
+    setLoaded(false);
 
     async function load() {
       try {
-        const res = await fetch("/cat-cursor/atlas.json");
-        if (!res.ok) return;
-        const atlas: Atlas = await res.json();
+        let atlas = atlasRef.current;
+        if (!atlas) {
+          const res = await fetch("/cat-cursor/atlas.json");
+          if (!res.ok) return;
+          atlas = (await res.json()) as Atlas;
+          if (cancelled) return;
+          atlasRef.current = atlas;
+        }
+
+        const pages: HTMLImageElement[] = [];
+        await Promise.all(
+          Array.from({ length: atlas.pages }, (_, pageIdx) =>
+            new Promise<void>((resolve) => {
+              const img = new Image();
+              img.src = `/cat-cursor/${coat}-${pageIdx}.png`;
+              img.onload = () => {
+                pages[pageIdx] = img;
+                if (typeof img.decode === "function") {
+                  img.decode().catch(() => {}).finally(resolve);
+                } else {
+                  resolve();
+                }
+              };
+              img.onerror = () => resolve();
+            }),
+          ),
+        );
+
         if (cancelled) return;
-        atlasRef.current = atlas;
-
-        const loadCoat = async (c: Coat) => {
-          const pages: HTMLImageElement[] = [];
-          await Promise.all(
-            Array.from({ length: atlas.pages }, (_, pageIdx) =>
-              new Promise<void>((resolve) => {
-                const img = new Image();
-                img.src = `/cat-cursor/${c}-${pageIdx}.png`;
-                img.onload = () => {
-                  pages[pageIdx] = img;
-                  if (typeof img.decode === "function") {
-                    img.decode().catch(() => {}).finally(resolve);
-                  } else {
-                    resolve();
-                  }
-                };
-                img.onerror = () => resolve();
-              }),
-            ),
-          );
-          imagesRef.current[c] = pages;
-        };
-
-        await Promise.all([loadCoat("black"), loadCoat("ginger")]);
-        if (!cancelled) setLoaded(true);
+        imagesRef.current[coat] = pages;
+        // Release the inactive coat so unused ~124MB decoded textures can be GC'd
+        const inactiveCoat: Coat = coat === "ginger" ? "black" : "ginger";
+        delete imagesRef.current[inactiveCoat];
+        setLoaded(true);
       } catch {
         // ignore load failure
       }
@@ -586,11 +614,11 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
     return () => {
       cancelled = true;
     };
-  }, [isFinePointer, canUseCatCursor]);
+  }, [isFinePointer, canUseCatCursor, enabled, coat]);
 
-  // Main animation loop faithful to Shared/Motion.c
+  // Main animation loop faithful to Shared/Motion.c using a compact 256x256 GPU-composited canvas
   useEffect(() => {
-    if (!isFinePointer || !canUseCatCursor) return;
+    if (!isFinePointer || !canUseCatCursor || !enabled) return;
 
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -601,32 +629,80 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
     let vw = window.innerWidth;
     let vh = window.innerHeight;
+    let lastDrawKey = "";
+    let lastCanvasVisible = false;
+    let lastCanvasTx = Number.NaN;
+    let lastCanvasTy = Number.NaN;
+    let lastDotVisible = false;
+    let lastDotDown = false;
 
-    const resize = () => {
-      dpr = Math.min(window.devicePixelRatio || 1, 2);
-      vw = window.innerWidth;
-      vh = window.innerHeight;
-      canvas.width = Math.round(vw * dpr);
-      canvas.height = Math.round(vh * dpr);
-      canvas.style.width = `${vw}px`;
-      canvas.style.height = `${vh}px`;
+    const configureCanvas = () => {
+      canvas.width = Math.round(CANVAS_SIZE * dpr);
+      canvas.height = Math.round(CANVAS_SIZE * dpr);
+      canvas.style.width = `${CANVAS_SIZE}px`;
+      canvas.style.height = `${CANVAS_SIZE}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
+      ctx.imageSmoothingQuality = "medium";
+      lastDrawKey = "";
     };
-    resize();
+    configureCanvas();
+
+    const resize = () => {
+      vw = window.innerWidth;
+      vh = window.innerHeight;
+      const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (nextDpr !== dpr) {
+        dpr = nextDpr;
+        configureCanvas();
+      }
+    };
     window.addEventListener("resize", resize);
+
+    const setCanvasVisible = (visible: boolean) => {
+      if (lastCanvasVisible === visible) return;
+      lastCanvasVisible = visible;
+      canvas.style.opacity = visible ? "1" : "0";
+    };
+
+    const spawnRipple = (rx: number, ry: number, hitScale: number) => {
+      const layer = rippleLayerRef.current;
+      if (!layer || hitScale <= 0) return;
+      while (layer.childElementCount >= 5) {
+        layer.firstElementChild?.remove();
+      }
+      const el = document.createElement("span");
+      el.className = "cat-cursor-ripple";
+      const size = Math.round(hitScale * 0.8 * 42 * 2);
+      el.style.left = `${Math.round(rx)}px`;
+      el.style.top = `${Math.round(ry)}px`;
+      el.style.width = `${size}px`;
+      el.style.height = `${size}px`;
+      let removed = false;
+      const cleanup = () => {
+        if (removed) return;
+        removed = true;
+        el.remove();
+      };
+      el.addEventListener("animationend", cleanup, { once: true });
+      window.setTimeout(cleanup, 600);
+      layer.appendChild(el);
+    };
 
     const updateDotDOM = (x: number, y: number, visible: boolean, down: boolean) => {
       const dot = dotRef.current;
       if (!dot) return;
-      if (!visible || !settingsRef.current.enabled || !settingsRef.current.dotMode) {
-        dot.style.opacity = "0";
-        return;
+      const show = visible && settingsRef.current.enabled && settingsRef.current.dotMode;
+      if (lastDotVisible !== show) {
+        lastDotVisible = show;
+        dot.style.opacity = show ? "1" : "0";
       }
-      dot.style.opacity = "1";
+      if (!show) return;
       dot.style.transform = `translate3d(${x}px, ${y}px, 0)${down ? " scale(0.84)" : ""}`;
-      dot.classList.toggle("cat-cursor-dot--down", down);
+      if (lastDotDown !== down) {
+        lastDotDown = down;
+        dot.classList.toggle("cat-cursor-dot--down", down);
+      }
     };
 
     const buttonBit = (btn: number) =>
@@ -672,33 +748,33 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
 
     const onPointerLeave = () => {
       stateRef.current.pointerVisible = false;
+      stopLoopSound();
       updateDotDOM(0, 0, false, false);
+      setCanvasVisible(false);
     };
 
     const onBlur = () => {
       inputRef.current.held = 0;
     };
 
-    window.addEventListener("pointermove", onPointerMove, { passive: true, capture: true });
-    window.addEventListener("pointerdown", onPointerDown, { passive: true, capture: true });
-    window.addEventListener("pointerup", onPointerUp, { passive: true, capture: true });
-    window.addEventListener("wheel", onWheel, { passive: true, capture: true });
-    window.addEventListener("blur", onBlur);
-    document.addEventListener("mouseleave", onPointerLeave);
-
     let rafId = 0;
 
     const tick = () => {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
       rafId = window.requestAnimationFrame(tick);
       const now = performance.now() / 1000;
       const { enabled: isOn, coat: activeCoat, scale: userScale } = settingsRef.current;
 
-      ctx.clearRect(0, 0, vw, vh);
-
       const atlas = atlasRef.current;
       const pages = imagesRef.current[activeCoat];
       const s = stateRef.current;
-      if (!isOn || !atlas || !pages || pages.length === 0 || !s.pointerVisible) return;
+      if (!isOn || !atlas || !pages || pages.length === 0 || !s.pointerVisible) {
+        setCanvasVisible(false);
+        return;
+      }
 
       const inp = inputRef.current;
       const x = inp.x;
@@ -722,6 +798,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
 
       // Reset stale state (same as cc_step)
       if (!s.ready || now - s.lastTime > 2 || now < s.lastTime) {
+        stopLoopSound();
         const carry = !s.ready && s.dragging && (held & CC_BUTTON_LEFT) !== 0;
         const fresh = initialMotion();
         fresh.pointerVisible = s.pointerVisible;
@@ -953,33 +1030,33 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
             (hit.paw & CC_BUTTON_MIDDLE) !== 0 ||
             ((hit.paw & CC_BUTTON_LEFT) !== 0 && (hit.paw & CC_BUTTON_RIGHT) !== 0);
           playSound(both ? "pats" : "pat");
+          if (hit.scale > 0) spawnRipple(hit.x, hit.y, hit.scale);
         }
-        alive.push(hit);
+        if (!hit.delivered) alive.push(hit);
       }
       s.impacts = alive;
 
-      // Dispatch sounds
-      if (pendingSound === "stop") stopLoopSound();
-      else if (pendingSound === "sleep") playSound("sleep", false, true);
-      else if (pendingSound === "purr") playSound("purr", false, true);
-      else if (pendingSound) playSound(pendingSound);
+      // Enforce airtight loop-sound lifecycle: never let sleep/purr keep playing outside sleep/purr
+      if (action !== "sleep" && action !== "purr" && loopAudioRef.current) {
+        stopLoopSound();
+      }
+      if (action === "sleep") {
+        if (loopSoundKindRef.current !== "sleep" && settingsRef.current.soundEnabled) {
+          playSound("sleep", false, true);
+        }
+      } else if (action === "purr" && pendingSound === "purr") {
+        if (loopSoundKindRef.current !== "purr" && settingsRef.current.soundEnabled) {
+          playSound("purr", false, true);
+        }
+      }
 
-      // Draw elliptical ripples matching cc_paint_ripple() in Shared/Drawing.c
-      for (const hit of s.impacts) {
-        if (!hit.delivered || hit.scale <= 0) continue;
-        const t = (now - hit.start) / 0.5;
-        if (t < 0 || t >= 1) continue;
-        const fade = 1 - t;
-        const radius = hit.scale * 0.8 * (8 + 34 * (1 - fade * fade * fade));
-        ctx.save();
-        ctx.beginPath();
-        ctx.ellipse(hit.x, hit.y, radius, radius * 0.375, 0, 0, CIRCLE);
-        ctx.fillStyle = `rgba(6, 16, 35, ${(fade * 0.07).toFixed(3)})`;
-        ctx.fill();
-        ctx.strokeStyle = `rgba(255, 255, 255, ${(fade * 0.72).toFixed(3)})`;
-        ctx.lineWidth = Math.max(0.55, 0.55 + 0.45 * fade);
-        ctx.stroke();
-        ctx.restore();
+      if (
+        pendingSound &&
+        pendingSound !== "stop" &&
+        pendingSound !== "sleep" &&
+        pendingSound !== "purr"
+      ) {
+        playSound(pendingSound);
       }
 
       // Sample sprite matching sample_index() in Shared/CatArt.c
@@ -1017,21 +1094,34 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       const localIdx = cellIdx % atlas.perPage;
       const pageImg = pages[pageIdx];
       if (pageImg) {
-        const col = localIdx % atlas.cols;
-        const row = Math.floor(localIdx / atlas.cols);
-        const drawSide = TILE_PX * sc;
+        const drawKey = `${activeCoat}:${cellIdx}:${sc}`;
+        if (drawKey !== lastDrawKey) {
+          lastDrawKey = drawKey;
+          const col = localIdx % atlas.cols;
+          const row = Math.floor(localIdx / atlas.cols);
+          const drawSide = TILE_PX * sc;
+          ctx.clearRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
+          ctx.drawImage(
+            pageImg,
+            col * atlas.cell,
+            row * atlas.cell,
+            atlas.cell,
+            atlas.cell,
+            (CANVAS_SIZE - drawSide) * 0.5,
+            (CANVAS_SIZE - drawSide) * 0.5,
+            drawSide,
+            drawSide,
+          );
+        }
 
-        ctx.drawImage(
-          pageImg,
-          col * atlas.cell,
-          row * atlas.cell,
-          atlas.cell,
-          atlas.cell,
-          frameX - drawSide * 0.5,
-          frameY - drawSide * 0.5,
-          drawSide,
-          drawSide,
-        );
+        const tx = Math.round(frameX - CANVAS_SIZE * 0.5);
+        const ty = Math.round(frameY - CANVAS_SIZE * 0.5);
+        if (tx !== lastCanvasTx || ty !== lastCanvasTy) {
+          lastCanvasTx = tx;
+          lastCanvasTy = ty;
+          canvas.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+        }
+        setCanvasVisible(true);
       }
 
       s.ready = true;
@@ -1041,10 +1131,33 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       s.lastTime = now;
     };
 
-    rafId = window.requestAnimationFrame(tick);
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        stopLoopSound();
+        setCanvasVisible(false);
+      } else if (rafId === 0) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+
+    window.addEventListener("pointermove", onPointerMove, { passive: true, capture: true });
+    window.addEventListener("pointerdown", onPointerDown, { passive: true, capture: true });
+    window.addEventListener("pointerup", onPointerUp, { passive: true, capture: true });
+    window.addEventListener("wheel", onWheel, { passive: true, capture: true });
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("mouseleave", onPointerLeave);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    if (!document.hidden) {
+      rafId = window.requestAnimationFrame(tick);
+    }
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      if (rafId) window.cancelAnimationFrame(rafId);
       stopLoopSound();
       window.removeEventListener("resize", resize);
       window.removeEventListener("pointermove", onPointerMove, { capture: true });
@@ -1053,8 +1166,9 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       window.removeEventListener("wheel", onWheel, { capture: true });
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("mouseleave", onPointerLeave);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [isFinePointer, canUseCatCursor, playSound, stopLoopSound]);
+  }, [isFinePointer, canUseCatCursor, enabled, playSound, stopLoopSound]);
 
   const contextValue = useMemo<CatCursorContextValue>(
     () => ({
@@ -1094,13 +1208,19 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
   return (
     <CatCursorContext.Provider value={contextValue}>
       {children}
-      {isFinePointer && canUseCatCursor && (
+      {isFinePointer && canUseCatCursor && enabled && (
         <>
+          <div
+            ref={rippleLayerRef}
+            aria-hidden="true"
+            className="fixed inset-0 pointer-events-none overflow-hidden"
+            style={{ zIndex: 2147483644 }}
+          />
           <canvas
             ref={canvasRef}
             aria-hidden="true"
-            className="fixed inset-0 pointer-events-none"
-            style={{ zIndex: 2147483645 }}
+            className="fixed top-0 left-0 pointer-events-none"
+            style={{ zIndex: 2147483645, opacity: 0, willChange: "transform" }}
           />
           <div
             ref={dotRef}

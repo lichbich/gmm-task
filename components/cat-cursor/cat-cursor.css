@@ -38,3 +38,27 @@
 .cat-cursor-dot--down {
   transform-origin: center center;
 }
+
+/* Vòng sóng khi bấm chuột chạy thuần trên GPU compositor thay cho canvas toàn màn hình */
+.cat-cursor-ripple {
+  position: fixed;
+  left: 0;
+  top: 0;
+  border-radius: 9999px;
+  background: rgba(6, 16, 35, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: cat-cursor-ripple-anim 500ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes cat-cursor-ripple-anim {
+  0% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) scale(0.22, 0.0825);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1, 0.375);
+  }
+}
