@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { AppProvider, useApp } from '../context/AppContext';
 import { MeetingProvider } from '../context/MeetingContext';
+import { CatCursorProvider } from './cat-cursor/CatCursorProvider';
 import { isUserAdminOrPO } from '../types/task';
 import { Header, MainSectionType, UserSubTabType } from './Header';
 import { Sidebar } from './Sidebar';
@@ -1074,9 +1075,11 @@ export function MainAppClient() {
 
   return (
     <AppProvider>
-      <MeetingProvider>
-        <MainApp />
-      </MeetingProvider>
+      <CatCursorProvider>
+        <MeetingProvider>
+          <MainApp />
+        </MeetingProvider>
+      </CatCursorProvider>
     </AppProvider>
   );
 }

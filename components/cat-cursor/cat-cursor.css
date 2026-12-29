@@ -1,0 +1,40 @@
+/* Ẩn con trỏ hệ thống khi bật chế độ chấm tròn trên thiết bị có chuột */
+@media (pointer: fine) {
+  html.cat-dot-cursor,
+  html.cat-dot-cursor * {
+    cursor: none !important;
+  }
+
+  /* Vẫn giữ con trỏ văn bản khi người dùng gõ/bôi đen trong ô nhập liệu */
+  html.cat-dot-cursor input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),
+  html.cat-dot-cursor textarea,
+  html.cat-dot-cursor select,
+  html.cat-dot-cursor [contenteditable="true"],
+  html.cat-dot-cursor [contenteditable=""],
+  html.cat-dot-cursor [contenteditable="plaintext-only"] {
+    cursor: text !important;
+  }
+}
+
+/* Chấm tròn giống ảnh mẫu: lõi đen đặc viền trắng sắc nét */
+.cat-cursor-dot {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  margin-top: -5px;
+  border-radius: 9999px;
+  background-color: #171623;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+  z-index: 2147483647;
+  will-change: transform, opacity;
+  transition: opacity 0.1s ease;
+}
+
+.cat-cursor-dot--down {
+  transform-origin: center center;
+}

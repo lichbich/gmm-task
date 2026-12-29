@@ -378,6 +378,43 @@ async function extractEnc1FromPng(data: Uint8Array): Promise<Uint8Array | null> 
 const decryptedCache = new Map<string, string>();
 const pendingDecryptions = new Map<string, Promise<string>>();
 const cryptoKeyCache = new Map<string, Promise<CryptoKey>>();
+const decryptedListeners = new Map<string, Set<(blobUrl: string) => void>>();
+
+function notifyDecryptedListeners(url: string, blobUrl: string): void {
+  const listeners = decryptedListeners.get(url);
+  if (!listeners) return;
+  listeners.forEach((cb) => {
+    try {
+      cb(blobUrl);
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
+
+/**
+ * Subscribe to decryption completion for a given URL so all mounted DecryptedImage
+ * instances stay in sync when another view (e.g. ImageLightbox) finishes decrypting it.
+ */
+export function subscribeDecryptedImage(
+  url: string,
+  cb: (blobUrl: string) => void
+): () => void {
+  if (!url) return () => {};
+  let listeners = decryptedListeners.get(url);
+  if (!listeners) {
+    listeners = new Set();
+    decryptedListeners.set(url, listeners);
+  }
+  listeners.add(cb);
+  return () => {
+    const current = decryptedListeners.get(url);
+    if (current) {
+      current.delete(cb);
+      if (current.size === 0) decryptedListeners.delete(url);
+    }
+  };
+}
 
 const PERSISTENT_CACHE_NAME = 'saho-decrypted-images-v1';
 const DIRECT_FETCH_TIMEOUT_MS = 3_500;
@@ -403,6 +440,18 @@ function shouldUseProxyFirst(url: string): boolean {
   return false;
 }
 
+/**
+ * Returns true if the URL may carry Saho Task encrypted image bytes (ImgBB ENC2 PNG or legacy .enc).
+ * Components must NEVER pass an un-decrypted URL matching this check straight into <img src>.
+ */
+export function isEncryptedImageHost(url: string): boolean {
+  if (!url || typeof url !== 'string') return false;
+  if (url.startsWith('blob:') || url.startsWith('data:')) return false;
+  const cleanUrl = url.split(/[?#]/)[0].toLowerCase();
+  if (cleanUrl.endsWith('.enc')) return true;
+  return shouldUseProxyFirst(url);
+}
+
 function getPersistentCacheKey(url: string): string | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -424,6 +473,7 @@ async function readBlobFromPersistentCache(url: string): Promise<string | null> 
     if (!blob || blob.size === 0) return null;
     const blobUrl = URL.createObjectURL(blob);
     decryptedCache.set(url, blobUrl);
+    notifyDecryptedListeners(url, blobUrl);
     return blobUrl;
   } catch {
     return null;
@@ -696,29 +746,35 @@ export async function loadDecryptedImageUrl(
         try {
           const directRes = await fetchWithTimeout(
             url,
-            { mode: 'cors', cache: 'force-cache' },
+            { mode: 'cors', cache: 'default' },
             DIRECT_FETCH_TIMEOUT_MS
           );
           if (directRes.ok) {
-            buffer = await directRes.arrayBuffer();
-            contentType = directRes.headers.get('content-type') || 'image/png';
+            const buf = await directRes.arrayBuffer();
+            if (buf.byteLength > 0) {
+              buffer = buf;
+              contentType = directRes.headers.get('content-type') || 'image/png';
+            }
           }
         } catch {
           // Direct fetch timed out or failed (e.g. ISP block or missing CORS)
         }
       };
 
-      const tryProxyFetch = async () => {
+      const tryProxyFetch = async (bypassHttpCache = false) => {
         try {
           const proxyUrl = `/api/proxy-image?url=${encodeURIComponent(url)}`;
           const proxyRes = await fetchWithTimeout(
             proxyUrl,
-            { cache: 'force-cache' },
+            { cache: bypassHttpCache ? 'no-store' : 'default' },
             PROXY_FETCH_TIMEOUT_MS
           );
           if (proxyRes.ok) {
-            buffer = await proxyRes.arrayBuffer();
-            contentType = proxyRes.headers.get('content-type') || 'image/png';
+            const buf = await proxyRes.arrayBuffer();
+            if (buf.byteLength > 0) {
+              buffer = buf;
+              contentType = proxyRes.headers.get('content-type') || 'image/png';
+            }
           }
         } catch {
           // Proxy fetch failed
@@ -726,23 +782,30 @@ export async function loadDecryptedImageUrl(
       };
 
       // 4. Smart routing:
-      // - For hosts throttled/blocked by VN ISPs (i.ibb.co, files.catbox.moe), hit CDN-cached proxy FIRST
-      //   so we never hang 21+ seconds waiting on a dead direct TCP connection.
+      // - For hosts throttled/blocked by VN ISPs (i.ibb.co, files.catbox.moe), hit CDN-cached proxy FIRST,
+      //   retry once bypassing HTTP cache after a short pause, then fallback to direct CORS fetch.
       // - For all other hosts, try direct fetch with a strict 3.5s timeout first, then fallback to proxy.
       if (shouldUseProxyFirst(url)) {
-        await tryProxyFetch();
+        await tryProxyFetch(false);
+        if (!buffer) {
+          await new Promise((r) => setTimeout(r, 600));
+          await tryProxyFetch(true);
+        }
         if (!buffer) {
           await tryDirectFetch();
         }
       } else {
         await tryDirectFetch();
         if (!buffer) {
-          await tryProxyFetch();
+          await tryProxyFetch(false);
         }
       }
 
-      // If neither method could retrieve the binary buffer, return original URL as fallback
+      // Never return the raw encrypted URL on ImgBB/Catbox hosts — throw so UI retries or shows error cleanly
       if (!buffer) {
+        if (isEncryptedImageHost(url)) {
+          throw new Error('Không thể tải và giải mã ảnh từ máy chủ lưu trữ');
+        }
         return url;
       }
 
@@ -751,6 +814,7 @@ export async function loadDecryptedImageUrl(
       if (decrypted && decrypted.blobUrl) {
         decryptedCache.set(url, decrypted.blobUrl);
         saveBlobToPersistentCache(url, decrypted.blob, decrypted.mimeType);
+        notifyDecryptedListeners(url, decrypted.blobUrl);
         return decrypted.blobUrl;
       }
 
@@ -759,8 +823,12 @@ export async function loadDecryptedImageUrl(
       const plainBlobUrl = URL.createObjectURL(plainBlob);
       decryptedCache.set(url, plainBlobUrl);
       saveBlobToPersistentCache(url, plainBlob, contentType);
+      notifyDecryptedListeners(url, plainBlobUrl);
       return plainBlobUrl;
     } catch (err) {
+      if (isEncryptedImageHost(url)) {
+        throw err;
+      }
       console.warn('Could not decrypt image, using fallback URL:', err);
       return url;
     } finally {

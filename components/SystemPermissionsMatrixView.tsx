@@ -11,7 +11,6 @@ import {
   getUserRoleInSpec,
 } from '../types/task';
 import {
-  SYSTEM_FEATURES,
   SYSTEM_FEATURE_CATEGORIES,
   SystemFeatureDefinition,
   SystemPermissionsMatrix,
@@ -23,6 +22,10 @@ import {
   resolveUserFeaturePermission,
   checkUserSystemPermission,
   isAdminOnlyGovernanceFeature,
+  isRootAdminAccount,
+  isRootAdminOnlyFeature,
+  getVisibleSystemFeatures,
+  preserveRootAdminOnlyPermissions,
   computePermissionsDiffLogs,
 } from '../lib/permissionsHelper';
 import {
@@ -148,19 +151,25 @@ function formatDateTimeVi(ts?: number): string {
   return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function countNonEmptyOverrides(map?: Record<string, boolean>): number {
+function countNonEmptyOverrides(
+  map?: Record<string, boolean>,
+  allowedFeatureKeys?: Set<string>
+): number {
   if (!map) return 0;
-  return Object.values(map).filter((v) => v !== undefined).length;
+  return Object.entries(map).filter(
+    ([k, v]) => v !== undefined && (!allowedFeatureKeys || allowedFeatureKeys.has(k))
+  ).length;
 }
 
 function countTeamTotalOverrides(
   specCode: string,
-  matrix: SystemPermissionsMatrix
+  matrix: SystemPermissionsMatrix,
+  allowedFeatureKeys?: Set<string>
 ): { teamCount: number; levelCount: number; total: number } {
   const teamEntry = Object.entries(matrix.teamOverrides || {}).find(
     ([k]) => k.trim().toLowerCase() === specCode.trim().toLowerCase()
   )?.[1];
-  const teamCount = countNonEmptyOverrides(teamEntry);
+  const teamCount = countNonEmptyOverrides(teamEntry, allowedFeatureKeys);
 
   const teamRoleEntry = Object.entries(matrix.teamRoleOverrides || {}).find(
     ([k]) => k.trim().toLowerCase() === specCode.trim().toLowerCase()
@@ -168,7 +177,7 @@ function countTeamTotalOverrides(
   let levelCount = 0;
   if (teamRoleEntry) {
     NON_ADMIN_LEVELS.forEach((lvl) => {
-      levelCount += countNonEmptyOverrides(teamRoleEntry[lvl]);
+      levelCount += countNonEmptyOverrides(teamRoleEntry[lvl], allowedFeatureKeys);
     });
   }
   return { teamCount, levelCount, total: teamCount + levelCount };
@@ -176,7 +185,8 @@ function countTeamTotalOverrides(
 
 function getUserOverrideStats(
   account: string,
-  matrix: SystemPermissionsMatrix
+  matrix: SystemPermissionsMatrix,
+  allowedFeatureKeys?: Set<string>
 ): { granted: number; revoked: number; total: number } {
   const entry = Object.entries(matrix.userOverrides || {}).find(
     ([k]) => k.trim().toLowerCase() === account.trim().toLowerCase()
@@ -184,7 +194,8 @@ function getUserOverrideStats(
   if (!entry) return { granted: 0, revoked: 0, total: 0 };
   let granted = 0;
   let revoked = 0;
-  Object.values(entry).forEach((v) => {
+  Object.entries(entry).forEach(([k, v]) => {
+    if (allowedFeatureKeys && !allowedFeatureKeys.has(k)) return;
     if (v === true) granted++;
     else if (v === false) revoked++;
   });
@@ -221,9 +232,17 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
     confirmDialog,
   } = useApp();
 
+  const isRootAdmin = isRootAdminAccount(currentUser);
   const isStrictAdmin =
-    currentUser?.role === 'Admin' ||
-    currentUser?.account?.trim().toLowerCase() === 'admin';
+    currentUser?.role === 'Admin' || isRootAdmin;
+  const visibleFeatures = useMemo(
+    () => getVisibleSystemFeatures(currentUser),
+    [currentUser]
+  );
+  const visibleFeatureKeys = useMemo(
+    () => new Set(visibleFeatures.map((f) => f.key)),
+    [visibleFeatures]
+  );
   const canEditPermissions =
     isStrictAdmin ||
     isUserAdminOrPO(currentUser) ||
@@ -298,9 +317,10 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
         matrixState,
         currentUser,
         sortedRoles,
-        users
+        users,
+        visibleFeatures
       ),
-    [baseSavedMatrix, matrixState, currentUser, sortedRoles, users]
+    [baseSavedMatrix, matrixState, currentUser, sortedRoles, users, visibleFeatures]
   );
   const isDirty = pendingDiffLogs.length > 0;
 
@@ -311,10 +331,11 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
   const canModifyFeature = useCallback(
     (featureKey: string): boolean => {
       if (!canEditPermissions) return false;
+      if (isRootAdminOnlyFeature(featureKey)) return isRootAdmin;
       if (isStrictAdmin) return true;
       return !isAdminOnlyGovernanceFeature(featureKey);
     },
-    [canEditPermissions, isStrictAdmin]
+    [canEditPermissions, isRootAdmin, isStrictAdmin]
   );
 
   const getUsersForRole = useCallback(
@@ -411,6 +432,9 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
         setIsSaving(true);
         try {
           const fresh = getDefaultPermissionsMatrix();
+          const nextFresh = isRootAdmin
+            ? fresh
+            : preserveRootAdminOnlyPermissions(baseSavedMatrix, fresh);
           const resetLog: PermissionAuditLogEntry = {
             id: `perm-reset-${Date.now()}`,
             timestamp: Date.now(),
@@ -430,7 +454,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
             ],
           };
           const payload: SystemPermissionsMatrix = {
-            ...fresh,
+            ...nextFresh,
             auditLogs: [resetLog, ...(matrixState.auditLogs || [])].slice(0, 100),
           };
           await updateSystemPermissions(payload);
@@ -474,6 +498,14 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
 
       if (target.kind === 'role') {
         if (target.role === 'Admin') {
+          if (isRootAdminOnlyFeature(featureKey)) {
+            return {
+              allowed: true,
+              isOverridden: false,
+              sourceLabel: 'Chỉ @admin (Owner gốc)',
+              locked: true,
+            };
+          }
           return {
             allowed: true,
             isOverridden: false,
@@ -482,7 +514,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
           };
         }
         const allowed = getEffectiveRolePermission(target.role, featureKey, matrix);
-        const feat = SYSTEM_FEATURES.find((f) => f.key === featureKey);
+        const feat = visibleFeatures.find((f) => f.key === featureKey);
         const isDefault = feat ? feat.defaultRoles.includes(target.role) : false;
         return {
           allowed,
@@ -527,7 +559,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
         locked: !canEditPermissions || govLocked,
       };
     },
-    [isStrictAdmin, canEditPermissions]
+    [isStrictAdmin, canEditPermissions, visibleFeatures]
   );
 
   const setTargetFeatureValue = (
@@ -543,7 +575,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
       if (target.kind === 'role') {
         if (!next.rolePermissions[target.role]) next.rolePermissions[target.role] = {};
         if (nextVal === 'inherit') {
-          const feat = SYSTEM_FEATURES.find((f) => f.key === featureKey);
+          const feat = visibleFeatures.find((f) => f.key === featureKey);
           next.rolePermissions[target.role][featureKey] = feat
             ? feat.defaultRoles.includes(target.role)
             : false;
@@ -624,7 +656,10 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
     nextVal: boolean | 'inherit'
   ) => {
     if (!canModifyFeature(featureKey)) return;
-    if (user.role === 'Admin' || user.account.trim().toLowerCase() === 'admin') return;
+    const isTargetRootAdmin = isRootAdminAccount(user);
+    const isTargetAdmin = user.role === 'Admin' || isTargetRootAdmin;
+    if (isTargetRootAdmin) return;
+    if (isTargetAdmin && !isRootAdminOnlyFeature(featureKey)) return;
 
     setMatrixState((prev) => {
       const next = cloneMatrix(prev);
@@ -667,7 +702,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
 
   const clearAllMemberOverrides = (user: User) => {
     if (!canEditPermissions) return;
-    if (user.role === 'Admin' || user.account.trim().toLowerCase() === 'admin') return;
+    if (isRootAdminAccount(user)) return;
     setMatrixState((prev) => {
       const next = cloneMatrix(prev);
       const existingKey = Object.keys(next.userOverrides || {}).find(
@@ -692,9 +727,9 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
       (cat) => categoryFilter === 'ALL' || cat.key === categoryFilter
     ).map((cat) => ({
       ...cat,
-      features: SYSTEM_FEATURES.filter((f) => f.category === cat.key),
+      features: visibleFeatures.filter((f) => f.category === cat.key),
     }));
-  }, [categoryFilter]);
+  }, [categoryFilter, visibleFeatures]);
 
   const toggleCategoryExpand = (catKey: string) => {
     setExpandedCategories((prev) => {
@@ -742,7 +777,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
   const targetMeta = useMemo(() => {
     if (selectedTarget.kind === 'role') {
       const r = selectedTarget.role;
-      const grantedCount = SYSTEM_FEATURES.filter((f) =>
+      const grantedCount = visibleFeatures.filter((f) =>
         r === 'Admin' ? true : getEffectiveRolePermission(r, f.key, matrixState)
       ).length;
       return {
@@ -767,7 +802,8 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
       const rObj = sortedRoles.find((r) => r.code === selectedTarget.specCode);
       const { teamCount, levelCount } = countTeamTotalOverrides(
         selectedTarget.specCode,
-        matrixState
+        matrixState,
+        visibleFeatureKeys
       );
       return {
         badgeText: selectedTarget.specCode.slice(0, 3).toUpperCase(),
@@ -793,7 +829,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
     const entry = Object.entries(matrixState.teamRoleOverrides || {}).find(
       ([k]) => k.trim().toLowerCase() === selectedTarget.specCode.trim().toLowerCase()
     )?.[1]?.[selectedTarget.roleLevel];
-    const overrideCount = countNonEmptyOverrides(entry);
+    const overrideCount = countNonEmptyOverrides(entry, visibleFeatureKeys);
     return {
       badgeText: selectedTarget.specCode.slice(0, 2).toUpperCase(),
       accent: getLevelColorHex(selectedTarget.roleLevel),
@@ -824,7 +860,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
         if (!hasTeam) return false;
       }
       if (memberFilter === 'OVERRIDDEN') {
-        if (getUserOverrideStats(u.account, matrixState).total === 0) return false;
+        if (getUserOverrideStats(u.account, matrixState, visibleFeatureKeys).total === 0) return false;
       } else if (memberFilter === 'AI_ALLOWED') {
         if (!resolveUserFeaturePermission(u, 'ai_assistant', matrixState).allowed) return false;
       } else if (memberFilter === 'MEETING_ALLOWED') {
@@ -842,25 +878,34 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
   // Filtered audit logs (Tab 3)
   const filteredAuditLogs = useMemo(() => {
     const q = auditSearch.trim().toLowerCase();
-    return (matrixState.auditLogs || []).filter((log) => {
-      if (auditTypeFilter !== 'ALL' && log.targetType !== auditTypeFilter) return false;
-      if (!q) return true;
-      return (
-        log.actorName.toLowerCase().includes(q) ||
-        log.actorAccount.toLowerCase().includes(q) ||
-        log.targetLabel.toLowerCase().includes(q) ||
-        log.changes.some((c) => c.featureName.toLowerCase().includes(q))
-      );
-    });
-  }, [matrixState.auditLogs, auditTypeFilter, auditSearch]);
+    return (matrixState.auditLogs || [])
+      .map((log) => {
+        if (isRootAdmin) return log;
+        const filteredChanges = log.changes.filter(
+          (c) => !isRootAdminOnlyFeature(c.featureKey)
+        );
+        return { ...log, changes: filteredChanges };
+      })
+      .filter((log) => {
+        if (log.changes.length === 0) return false;
+        if (auditTypeFilter !== 'ALL' && log.targetType !== auditTypeFilter) return false;
+        if (!q) return true;
+        return (
+          log.actorName.toLowerCase().includes(q) ||
+          log.actorAccount.toLowerCase().includes(q) ||
+          log.targetLabel.toLowerCase().includes(q) ||
+          log.changes.some((c) => c.featureName.toLowerCase().includes(q))
+        );
+      });
+  }, [matrixState.auditLogs, auditTypeFilter, auditSearch, isRootAdmin]);
 
   // -------------------------------------------------------------------------
   // Shared Reusable Sub-View: Individual Member Permission Override Editor
   // -------------------------------------------------------------------------
   const renderMemberOverrideEditor = (member: User, onBack: () => void) => {
-    const isTargetAdmin =
-      member.role === 'Admin' || member.account.trim().toLowerCase() === 'admin';
-    const overrideStats = getUserOverrideStats(member.account, matrixState);
+    const isTargetRootAdmin = isRootAdminAccount(member);
+    const isTargetAdmin = member.role === 'Admin' || isTargetRootAdmin;
+    const overrideStats = getUserOverrideStats(member.account, matrixState, visibleFeatureKeys);
 
     return (
       <div className="space-y-4">
@@ -913,7 +958,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
             </div>
           </div>
 
-          {!isTargetAdmin && overrideStats.total > 0 && canEditPermissions && (
+          {!isTargetRootAdmin && overrideStats.total > 0 && canEditPermissions && (
             <div className="flex items-center gap-2 shrink-0 flex-wrap">
               <button
                 type="button"
@@ -939,10 +984,10 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                   : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#5B6070] dark:text-slate-300 hover:bg-[#E6F7FF] hover:text-[#1890FF]'
               }`}
             >
-              Tất cả ({SYSTEM_FEATURES.length})
+              Tất cả ({visibleFeatures.length})
             </button>
             {SYSTEM_FEATURE_CATEGORIES.map((cat) => {
-              const cnt = SYSTEM_FEATURES.filter((f) => f.category === cat.key).length;
+              const cnt = visibleFeatures.filter((f) => f.category === cat.key).length;
               return (
                 <button
                   key={cat.key}
@@ -1014,7 +1059,15 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                       const res = resolveUserFeaturePermission(member, feat.key, matrixState);
                       const govLocked =
                         !isStrictAdmin && isAdminOnlyGovernanceFeature(feat.key);
-                      const isLocked = isTargetAdmin || !canEditPermissions || govLocked;
+                      const isRootOnlyFeat = isRootAdminOnlyFeature(feat.key);
+                      const canRootAdminOverrideAdminTarget =
+                        isTargetAdmin && !isTargetRootAdmin && isRootAdmin && isRootOnlyFeat;
+                      const isLocked =
+                        isTargetRootAdmin ||
+                        (isTargetAdmin && !canRootAdminOverrideAdminTarget) ||
+                        !canEditPermissions ||
+                        govLocked ||
+                        (isRootOnlyFeat && !isRootAdmin);
                       const isOverridden = res.source === 'member-override';
 
                       return (
@@ -1037,6 +1090,12 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                                   Chỉ Admin
                                 </span>
                               )}
+                              {isRootOnlyFeat && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#FFF7E6] text-[#D46B08] border border-[#FFD591] dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800">
+                                  <Lock className="w-2.5 h-2.5" />
+                                  Chỉ @admin thấy &amp; cấp
+                                </span>
+                              )}
                             </div>
                             <p className="text-[11.5px] text-[#838899] dark:text-slate-400 mt-0.5 line-clamp-1">
                               {feat.description}
@@ -1044,7 +1103,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                           </div>
 
                           <div className="hidden sm:flex items-center gap-1.5 justify-end">
-                            {isTargetAdmin ? (
+                            {isTargetAdmin && !canRootAdminOverrideAdminTarget ? (
                               <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#FFF1F0] text-[#CF1322]">
                                 Owner · Toàn quyền
                               </span>
@@ -1073,6 +1132,10 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                                   </SahoTooltip>
                                 )}
                               </>
+                            ) : canRootAdminOverrideAdminTarget ? (
+                              <span className="text-[11px] text-[#838899] dark:text-slate-400 bg-[#F3F4F7] dark:bg-slate-800 px-2 py-0.5 rounded-full">
+                                Mặc định: Tắt (Chỉ @admin)
+                              </span>
                             ) : (
                               <span className="text-[11px] text-[#838899] dark:text-slate-400 bg-[#F3F4F7] dark:bg-slate-800 px-2 py-0.5 rounded-full">
                                 Kế thừa · {res.sourceDetail || member.role}
@@ -1084,10 +1147,12 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                             {isLocked ? (
                               <SahoTooltip
                                 content={
-                                  isTargetAdmin
+                                  isTargetRootAdmin || (isTargetAdmin && !isRootOnlyFeat)
                                     ? 'Admin luôn có toàn quyền'
                                     : govLocked
                                     ? 'Quyền quản trị cốt lõi chỉ Admin được cấp'
+                                    : isRootOnlyFeat
+                                    ? 'Chỉ @admin được quyền cấp'
                                     : 'Chỉ xem'
                                 }
                                 placement="left"
@@ -1316,7 +1381,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                 {filteredDefaultLevels.map((lvl) => {
                   const selected =
                     selectedTarget.kind === 'role' && selectedTarget.role === lvl;
-                  const grantedCount = SYSTEM_FEATURES.filter((f) =>
+                  const grantedCount = visibleFeatures.filter((f) =>
                     getEffectiveRolePermission(lvl, f.key, matrixState)
                   ).length;
                   const memberCnt = getUsersForRole(lvl).length;
@@ -1350,7 +1415,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                           </span>
                         </div>
                         <div className="text-[11px] text-[#838899] dark:text-slate-400 mt-0.5">
-                          {memberCnt} thành viên · {grantedCount}/{SYSTEM_FEATURES.length} quyền
+                          {memberCnt} thành viên · {grantedCount}/{visibleFeatures.length} quyền
                         </div>
                       </div>
                     </button>
@@ -1369,7 +1434,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                   selectedTarget.kind === 'team' && selectedTarget.specCode === r.code;
                 const isExpanded = expandedTeams.has(r.code);
                 const teamMembersCount = getUsersForTeam(r.code).length;
-                const ov = countTeamTotalOverrides(r.code, matrixState);
+                const ov = countTeamTotalOverrides(r.code, matrixState, visibleFeatureKeys);
 
                 return (
                   <div key={r.id} className="space-y-1">
@@ -1451,7 +1516,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                           ).find(
                             ([k]) => k.trim().toLowerCase() === r.code.trim().toLowerCase()
                           )?.[1]?.[lvl];
-                          const subOvCount = countNonEmptyOverrides(subEntry);
+                          const subOvCount = countNonEmptyOverrides(subEntry, visibleFeatureKeys);
 
                           return (
                             <button
@@ -1574,10 +1639,10 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                               : 'bg-[#F3F4F7] dark:bg-slate-800 text-[#5B6070] dark:text-slate-300 hover:bg-[#E6F7FF] hover:text-[#1890FF]'
                           }`}
                         >
-                          Tất cả ({SYSTEM_FEATURES.length})
+                          Tất cả ({visibleFeatures.length})
                         </button>
                         {SYSTEM_FEATURE_CATEGORIES.map((cat) => {
-                          const cnt = SYSTEM_FEATURES.filter(
+                          const cnt = visibleFeatures.filter(
                             (f) => f.category === cat.key
                           ).length;
                           return (
@@ -1693,6 +1758,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                                   const govLocked =
                                     !isStrictAdmin &&
                                     isAdminOnlyGovernanceFeature(feat.key);
+                                  const isRootOnlyFeat = isRootAdminOnlyFeature(feat.key);
 
                                   return (
                                     <div
@@ -1712,6 +1778,12 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                                             <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#FFF1F0] text-[#CF1322] border border-[#FFA39E]/60">
                                               <Lock className="w-2.5 h-2.5" />
                                               Chỉ Admin
+                                            </span>
+                                          )}
+                                          {isRootOnlyFeat && (
+                                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#FFF7E6] text-[#D46B08] border border-[#FFD591] dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800">
+                                              <Lock className="w-2.5 h-2.5" />
+                                              Chỉ @admin thấy &amp; cấp
                                             </span>
                                           )}
                                         </div>
@@ -1830,10 +1902,11 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                     ) : (
                       <div className="divide-y divide-[#F1F5F9] dark:divide-slate-800 rounded-[10px] border border-[#E8E9EF] dark:border-slate-800 overflow-hidden">
                         {selectedTargetMembers.map((member) => {
-                          const ov = getUserOverrideStats(member.account, matrixState);
-                          const isTargetAdmin =
-                            member.role === 'Admin' ||
-                            member.account.trim().toLowerCase() === 'admin';
+                          const ov = getUserOverrideStats(member.account, matrixState, visibleFeatureKeys);
+                          const isTargetRootAdmin = isRootAdminAccount(member);
+                          const isTargetAdmin = member.role === 'Admin' || isTargetRootAdmin;
+                          const canCustomizeThisMember =
+                            !isTargetRootAdmin && (!isTargetAdmin || isRootAdmin);
 
                           return (
                             <div
@@ -1850,12 +1923,12 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                                     <span className="text-[11px] font-mono text-[#838899]">
                                       @{member.account}
                                     </span>
-                                    {!isTargetAdmin && ov.granted > 0 && (
+                                    {canCustomizeThisMember && ov.granted > 0 && (
                                       <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[#E6FCF5] text-[#088E6A]">
                                         +{ov.granted} cấp riêng
                                       </span>
                                     )}
-                                    {!isTargetAdmin && ov.revoked > 0 && (
+                                    {canCustomizeThisMember && ov.revoked > 0 && (
                                       <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[#FFF1F0] text-[#CF1322]">
                                         -{ov.revoked} thu hồi
                                       </span>
@@ -1876,7 +1949,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                                 className="h-[32px] px-3 rounded-[8px] border border-[#BAE0FF] dark:border-sky-800 bg-[#F0F7FF] dark:bg-sky-950/40 hover:bg-[#E6F7FF] text-[#096DD9] dark:text-sky-300 text-[12px] font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
                               >
                                 <UserCog className="w-3.5 h-3.5" />
-                                <span>{isTargetAdmin ? 'Xem quyền' : 'Cấp quyền riêng'}</span>
+                                <span>{canCustomizeThisMember ? 'Cấp quyền riêng' : 'Xem quyền'}</span>
                               </button>
                             </div>
                           );
@@ -1963,13 +2036,14 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                   </div>
                 ) : (
                   filteredDirectoryUsers.map((member) => {
-                    const ov = getUserOverrideStats(member.account, matrixState);
-                    const totalAllowed = SYSTEM_FEATURES.filter(
+                    const ov = getUserOverrideStats(member.account, matrixState, visibleFeatureKeys);
+                    const totalAllowed = visibleFeatures.filter(
                       (f) => resolveUserFeaturePermission(member, f.key, matrixState).allowed
                     ).length;
-                    const isTargetAdmin =
-                      member.role === 'Admin' ||
-                      member.account.trim().toLowerCase() === 'admin';
+                    const isTargetRootAdmin = isRootAdminAccount(member);
+                    const isTargetAdmin = member.role === 'Admin' || isTargetRootAdmin;
+                    const canCustomizeThisMember =
+                      !isTargetRootAdmin && (!isTargetAdmin || isRootAdmin);
 
                     return (
                       <div
@@ -1999,12 +2073,12 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                                   {spec} · {getUserRoleInSpec(member, spec)}
                                 </span>
                               ))}
-                              {!isTargetAdmin && ov.granted > 0 && (
+                              {canCustomizeThisMember && ov.granted > 0 && (
                                 <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[#E6FCF5] text-[#088E6A]">
                                   +{ov.granted} cấp riêng
                                 </span>
                               )}
-                              {!isTargetAdmin && ov.revoked > 0 && (
+                              {canCustomizeThisMember && ov.revoked > 0 && (
                                 <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[#FFF1F0] text-[#CF1322]">
                                   -{ov.revoked} thu hồi
                                 </span>
@@ -2015,7 +2089,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
 
                         <div className="flex items-center gap-3 shrink-0 self-end sm:self-center">
                           <span className="text-[12px] font-mono font-semibold text-[#5B6070] dark:text-slate-400">
-                            {totalAllowed}/{SYSTEM_FEATURES.length} quyền
+                            {totalAllowed}/{visibleFeatures.length} quyền
                           </span>
                           <button
                             type="button"
@@ -2023,7 +2097,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                             className="h-[32px] px-3 rounded-[8px] border border-[#BAE0FF] dark:border-sky-800 bg-[#F0F7FF] dark:bg-sky-950/40 hover:bg-[#E6F7FF] text-[#096DD9] dark:text-sky-300 text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                           >
                             <SlidersHorizontal className="w-3.5 h-3.5" />
-                            <span>{isTargetAdmin ? 'Xem quyền' : 'Tùy chỉnh quyền'}</span>
+                            <span>{canCustomizeThisMember ? 'Tùy chỉnh quyền' : 'Xem quyền'}</span>
                           </button>
                         </div>
                       </div>
@@ -2188,7 +2262,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
           {/* Summary counts per global role */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             {(['Admin', 'Leader', 'Advisor', 'Member'] as UserRole[]).map((role) => {
-              const count = SYSTEM_FEATURES.filter(
+              const count = visibleFeatures.filter(
                 (f) => role === 'Admin' || f.defaultRoles.includes(role)
               ).length;
               return (
@@ -2204,7 +2278,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                     {role === 'Admin' ? 'Admin (Owner)' : role}
                   </span>
                   <span className="text-[12px] font-mono font-bold text-[#1890FF]">
-                    {count}/{SYSTEM_FEATURES.length}
+                    {count}/{visibleFeatures.length}
                   </span>
                 </div>
               );
@@ -2224,7 +2298,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
               </thead>
               <tbody className="divide-y divide-[#F1F5F9] dark:divide-slate-800">
                 {SYSTEM_FEATURE_CATEGORIES.map((cat) => {
-                  const catFeatures = SYSTEM_FEATURES.filter((f) => f.category === cat.key);
+                  const catFeatures = visibleFeatures.filter((f) => f.category === cat.key);
                   return (
                     <React.Fragment key={`def-cat-${cat.key}`}>
                       <tr className="bg-[#FAFBFD] dark:bg-slate-800/35">
@@ -2241,8 +2315,16 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                           className="hover:bg-[#FAFBFD] dark:hover:bg-slate-800/30 transition"
                         >
                           <td className="px-4 py-2.5 pl-9">
-                            <div className="text-[13px] font-medium text-[#1D202A] dark:text-slate-100">
-                              {feat.name}
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-[13px] font-medium text-[#1D202A] dark:text-slate-100">
+                                {feat.name}
+                              </span>
+                              {isRootAdminOnlyFeature(feat.key) && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#FFF7E6] text-[#D46B08] border border-[#FFD591] dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800">
+                                  <Lock className="w-2.5 h-2.5" />
+                                  Chỉ @admin
+                                </span>
+                              )}
                             </div>
                             <div className="text-[11px] text-[#838899] dark:text-slate-400">
                               {feat.description}
@@ -2254,10 +2336,17 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                             )}
                           </td>
                           {(['Admin', 'Leader', 'Advisor', 'Member'] as UserRole[]).map((role) => {
+                            const isRootOnly = isRootAdminOnlyFeature(feat.key);
                             const allowed = role === 'Admin' || feat.defaultRoles.includes(role);
                             return (
                               <td key={`${feat.key}-${role}`} className="px-3 py-2.5 text-center">
-                                {allowed ? (
+                                {role === 'Admin' && isRootOnly ? (
+                                  <SahoTooltip content="Chỉ @admin mặc định bật" placement="top">
+                                    <span className="inline-flex items-center justify-center px-1.5 py-0.5 rounded-full bg-[#FFF7E6] text-[#D46B08] border border-[#FFD591] text-[10px] font-semibold whitespace-nowrap dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800">
+                                      @admin
+                                    </span>
+                                  </SahoTooltip>
+                                ) : allowed ? (
                                   <span
                                     className={`inline-flex items-center justify-center w-6 h-6 rounded-full ${
                                       role === 'Admin'

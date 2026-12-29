@@ -120,7 +120,9 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: JSON.stringify(sahoBrandJsonLd) }}
         />
-        <SeasonalEventProvider>{children}</SeasonalEventProvider>
+        <SeasonalEventProvider>
+          {children}
+        </SeasonalEventProvider>
       </body>
     </html>
   );

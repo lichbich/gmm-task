@@ -10,6 +10,7 @@ export interface SystemFeatureDefinition {
   badge?: string;
   defaultRoles: UserRole[];
   defaultAccounts?: string[];
+  rootAdminOnly?: boolean;
 }
 
 export const SYSTEM_FEATURE_CATEGORIES = [
@@ -28,6 +29,133 @@ export const ADMIN_ONLY_GOVERNANCE_FEATURES = [
 
 export function isAdminOnlyGovernanceFeature(featureKey: string): boolean {
   return (ADMIN_ONLY_GOVERNANCE_FEATURES as readonly string[]).includes(featureKey);
+}
+
+export const ROOT_ADMIN_ONLY_FEATURES = ['cat_cursor_access'] as const;
+
+export function isRootAdminAccount(user?: Pick<User, 'account'> | null): boolean {
+  return (user?.account || '').trim().toLowerCase() === 'admin';
+}
+
+export function isRootAdminOnlyFeature(featureKey: string): boolean {
+  return (ROOT_ADMIN_ONLY_FEATURES as readonly string[]).includes(featureKey);
+}
+
+export function getVisibleSystemFeatures(
+  viewer?: Pick<User, 'account'> | null
+): SystemFeatureDefinition[] {
+  if (isRootAdminAccount(viewer)) return SYSTEM_FEATURES;
+  return SYSTEM_FEATURES.filter((f) => !isRootAdminOnlyFeature(f.key));
+}
+
+function syncRootKeysInRecord(
+  prevMap: Record<string, boolean> | undefined,
+  nextMap: Record<string, boolean> | undefined
+): Record<string, boolean> | undefined {
+  const result: Record<string, boolean> = nextMap ? { ...nextMap } : {};
+  let changed = false;
+  for (const key of ROOT_ADMIN_ONLY_FEATURES) {
+    if (prevMap && prevMap[key] !== undefined) {
+      result[key] = prevMap[key];
+      changed = true;
+    } else if (key in result) {
+      delete result[key];
+      changed = true;
+    }
+  }
+  if (!changed && !nextMap) return undefined;
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+/**
+ * Guarantees non-@admin actors (e.g. @QuynhNV or PO) cannot overwrite, wipe, or inject
+ * root-admin-only permission keys when saving or resetting the permissions matrix.
+ */
+export function preserveRootAdminOnlyPermissions(
+  prevMatrix: SystemPermissionsMatrix | null | undefined,
+  nextMatrix: SystemPermissionsMatrix
+): SystemPermissionsMatrix {
+  const cloned: SystemPermissionsMatrix = {
+    ...nextMatrix,
+    rolePermissions: JSON.parse(JSON.stringify(nextMatrix.rolePermissions || {})),
+    teamOverrides: JSON.parse(JSON.stringify(nextMatrix.teamOverrides || {})),
+    teamRoleOverrides: JSON.parse(JSON.stringify(nextMatrix.teamRoleOverrides || {})),
+    userOverrides: JSON.parse(JSON.stringify(nextMatrix.userOverrides || {})),
+    auditLogs: Array.isArray(nextMatrix.auditLogs) ? [...nextMatrix.auditLogs] : [],
+  };
+
+  if (!prevMatrix) return cloned;
+
+  // 1. rolePermissions
+  const roleKeys = new Set([
+    ...Object.keys(prevMatrix.rolePermissions || {}),
+    ...Object.keys(cloned.rolePermissions || {}),
+  ]);
+  roleKeys.forEach((roleKey) => {
+    const synced = syncRootKeysInRecord(
+      prevMatrix.rolePermissions?.[roleKey],
+      cloned.rolePermissions?.[roleKey]
+    );
+    if (synced) cloned.rolePermissions[roleKey] = synced;
+    else delete cloned.rolePermissions[roleKey];
+  });
+
+  // 2. teamOverrides
+  const teamKeys = new Set([
+    ...Object.keys(prevMatrix.teamOverrides || {}),
+    ...Object.keys(cloned.teamOverrides || {}),
+  ]);
+  teamKeys.forEach((teamKey) => {
+    const synced = syncRootKeysInRecord(
+      prevMatrix.teamOverrides?.[teamKey],
+      cloned.teamOverrides?.[teamKey]
+    );
+    if (synced) cloned.teamOverrides![teamKey] = synced;
+    else delete cloned.teamOverrides![teamKey];
+  });
+
+  // 3. teamRoleOverrides
+  const trTeamKeys = new Set([
+    ...Object.keys(prevMatrix.teamRoleOverrides || {}),
+    ...Object.keys(cloned.teamRoleOverrides || {}),
+  ]);
+  trTeamKeys.forEach((teamKey) => {
+    const prevLevels = prevMatrix.teamRoleOverrides?.[teamKey] || {};
+    const nextLevels = cloned.teamRoleOverrides?.[teamKey] || {};
+    const levelKeys = new Set([...Object.keys(prevLevels), ...Object.keys(nextLevels)]);
+    const mergedLevels: Record<string, Record<string, boolean>> = {};
+    levelKeys.forEach((lvl) => {
+      const synced = syncRootKeysInRecord(prevLevels[lvl], nextLevels[lvl]);
+      if (synced) mergedLevels[lvl] = synced;
+    });
+    if (Object.keys(mergedLevels).length > 0) {
+      cloned.teamRoleOverrides![teamKey] = mergedLevels;
+    } else {
+      delete cloned.teamRoleOverrides![teamKey];
+    }
+  });
+
+  // 4. userOverrides (case-insensitive match so casing differences don't drop keys)
+  const userKeyMap = new Map<string, { prevKey?: string; nextKey?: string }>();
+  Object.keys(prevMatrix.userOverrides || {}).forEach((k) => {
+    const lower = k.trim().toLowerCase();
+    userKeyMap.set(lower, { ...(userKeyMap.get(lower) || {}), prevKey: k });
+  });
+  Object.keys(cloned.userOverrides || {}).forEach((k) => {
+    const lower = k.trim().toLowerCase();
+    userKeyMap.set(lower, { ...(userKeyMap.get(lower) || {}), nextKey: k });
+  });
+  userKeyMap.forEach(({ prevKey, nextKey }) => {
+    const prevMap = prevKey ? prevMatrix.userOverrides?.[prevKey] : undefined;
+    const nextMap = nextKey ? cloned.userOverrides?.[nextKey] : undefined;
+    const targetKey = nextKey || prevKey;
+    if (!targetKey) return;
+    const synced = syncRootKeysInRecord(prevMap, nextMap);
+    if (synced) cloned.userOverrides[targetKey] = synced;
+    else delete cloned.userOverrides[targetKey];
+  });
+
+  return cloned;
 }
 
 export const SYSTEM_FEATURES: SystemFeatureDefinition[] = [
@@ -213,6 +341,17 @@ export const SYSTEM_FEATURES: SystemFeatureDefinition[] = [
     description: 'Toàn quyền điều chỉnh ma trận phân quyền hệ thống cho tất cả vai trò và thành viên.',
     defaultRoles: ['Admin'],
   },
+  {
+    id: 'feat-cat-cursor-access',
+    key: 'cat_cursor_access',
+    category: 'admin',
+    categoryName: 'Quản Trị Hệ Thống',
+    name: 'Cat Cursor (Mèo Con Trỏ)',
+    description: 'Hiển thị biểu tượng cài đặt và sử dụng hiệu ứng mèo chạy theo con trỏ chuột trên hệ thống.',
+    defaultRoles: [],
+    defaultAccounts: ['admin'],
+    rootAdminOnly: true,
+  },
 ];
 
 export interface PermissionAuditChange {
@@ -268,7 +407,7 @@ export function getDefaultPermissionsMatrix(): SystemPermissionsMatrix {
   const userOverrides: Record<string, Record<string, boolean>> = {};
 
   SYSTEM_FEATURES.forEach((feat) => {
-    rolePermissions.Admin[feat.key] = true;
+    rolePermissions.Admin[feat.key] = isRootAdminOnlyFeature(feat.key) ? false : true;
     rolePermissions.Leader[feat.key] = feat.defaultRoles.includes('Leader');
     rolePermissions.Advisor[feat.key] = feat.defaultRoles.includes('Advisor');
     rolePermissions.Member[feat.key] = feat.defaultRoles.includes('Member');
@@ -299,7 +438,7 @@ export function getEffectiveRolePermission(
   featureKey: string,
   matrix?: SystemPermissionsMatrix | null
 ): boolean {
-  if (role === 'Admin') return true;
+  if (role === 'Admin') return !isRootAdminOnlyFeature(featureKey);
   const currentMatrix = matrix || getDefaultPermissionsMatrix();
   const explicit = currentMatrix.rolePermissions?.[role]?.[featureKey];
   if (explicit !== undefined) return Boolean(explicit);
@@ -340,7 +479,7 @@ export function getEffectiveTeamRolePermission(
   matrix?: SystemPermissionsMatrix | null
 ): { allowed: boolean; source: 'team-role' | 'team' | 'role'; explicit?: boolean } {
   if (roleLevel === 'Admin') {
-    return { allowed: true, source: 'role', explicit: undefined };
+    return { allowed: !isRootAdminOnlyFeature(featureKey), source: 'role', explicit: undefined };
   }
   const currentMatrix = matrix || getDefaultPermissionsMatrix();
   const teamRoleMap = findCaseInsensitiveEntry(currentMatrix.teamRoleOverrides, specCode)?.[1];
@@ -387,11 +526,42 @@ export function resolveUserFeaturePermission(
   const lowerAcc = (user.account || '').toLowerCase().trim();
   const role = user.role || 'Member';
 
-  if (lowerAcc === 'admin' || role === 'Admin') {
+  if (lowerAcc === 'admin') {
     return {
       allowed: true,
       source: 'admin',
       inheritedAllowed: true,
+    };
+  }
+
+  if (role === 'Admin') {
+    if (!isRootAdminOnlyFeature(featureKey)) {
+      return {
+        allowed: true,
+        source: 'admin',
+        inheritedAllowed: true,
+      };
+    }
+    // Non-root Admin (e.g. @QuynhNV) does NOT auto-inherit root-admin-only features
+    // from Admin role or team overrides; only explicit Tier 3 userOverrides set by @admin apply.
+    const currentMatrix = matrix || getDefaultPermissionsMatrix();
+    const userOverride = findCaseInsensitiveEntry(currentMatrix.userOverrides, lowerAcc)?.[1];
+    if (userOverride && userOverride[featureKey] !== undefined) {
+      const explicitVal = Boolean(userOverride[featureKey]);
+      return {
+        allowed: explicitVal,
+        source: 'member-override',
+        sourceDetail: 'Mặc định: Tắt (Chỉ @admin)',
+        inheritedAllowed: false,
+        explicitOverride: explicitVal,
+      };
+    }
+    return {
+      allowed: false,
+      source: 'role',
+      sourceDetail: 'Chỉ @admin',
+      inheritedAllowed: false,
+      explicitOverride: undefined,
     };
   }
 
@@ -495,7 +665,8 @@ export function computePermissionsDiffLogs(
   nextMatrix: SystemPermissionsMatrix,
   actor: Pick<User, 'account' | 'name' | 'role'> | null | undefined,
   roles: RoleItem[],
-  users: User[]
+  users: User[],
+  features: SystemFeatureDefinition[] = SYSTEM_FEATURES
 ): PermissionAuditLogEntry[] {
   const entries: PermissionAuditLogEntry[] = [];
   const now = Date.now();
@@ -503,7 +674,7 @@ export function computePermissionsDiffLogs(
   const actorName = actor?.name || actorAccount;
   const actorRole = actor?.role || 'Admin';
 
-  const featureNameMap = new Map(SYSTEM_FEATURES.map((f) => [f.key, f.name]));
+  const featureNameMap = new Map(features.map((f) => [f.key, f.name]));
   const roleNameMap = new Map(roles.map((r) => [r.code.trim().toLowerCase(), r.name || r.code]));
   const userNameMap = new Map(users.map((u) => [u.account.trim().toLowerCase(), u.name || u.account]));
 
@@ -515,7 +686,7 @@ export function computePermissionsDiffLogs(
   // 1. Tier 1: Global role permissions (Leader, Advisor, Member)
   (['Leader', 'Advisor', 'Member'] as UserRole[]).forEach((role) => {
     const changes: PermissionAuditChange[] = [];
-    SYSTEM_FEATURES.forEach((feat) => {
+    features.forEach((feat) => {
       const prevVal = getEffectiveRolePermission(role, feat.key, prevMatrix);
       const nextVal = getEffectiveRolePermission(role, feat.key, nextMatrix);
       if (prevVal !== nextVal) {
@@ -556,7 +727,7 @@ export function computePermissionsDiffLogs(
     const prevMap = findCaseInsensitiveEntry(prevMatrix.teamOverrides, lowerCode)?.[1] || {};
     const nextMap = findCaseInsensitiveEntry(nextMatrix.teamOverrides, lowerCode)?.[1] || {};
     const changes: PermissionAuditChange[] = [];
-    SYSTEM_FEATURES.forEach((feat) => {
+    features.forEach((feat) => {
       const prevVal: boolean | 'inherit' =
         prevMap[feat.key] !== undefined ? Boolean(prevMap[feat.key]) : 'inherit';
       const nextVal: boolean | 'inherit' =
@@ -606,7 +777,7 @@ export function computePermissionsDiffLogs(
       const prevMap = prevTeamRole?.[level] || {};
       const nextMap = nextTeamRole?.[level] || {};
       const changes: PermissionAuditChange[] = [];
-      SYSTEM_FEATURES.forEach((feat) => {
+      features.forEach((feat) => {
         const prevVal: boolean | 'inherit' =
           prevMap[feat.key] !== undefined ? Boolean(prevMap[feat.key]) : 'inherit';
         const nextVal: boolean | 'inherit' =
@@ -650,7 +821,7 @@ export function computePermissionsDiffLogs(
     const prevMap = findCaseInsensitiveEntry(prevMatrix.userOverrides, lowerAcc)?.[1] || {};
     const nextMap = findCaseInsensitiveEntry(nextMatrix.userOverrides, lowerAcc)?.[1] || {};
     const changes: PermissionAuditChange[] = [];
-    SYSTEM_FEATURES.forEach((feat) => {
+    features.forEach((feat) => {
       const prevVal: boolean | 'inherit' =
         prevMap[feat.key] !== undefined ? Boolean(prevMap[feat.key]) : 'inherit';
       const nextVal: boolean | 'inherit' =

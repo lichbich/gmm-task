@@ -126,19 +126,53 @@ export const SahoTooltip: React.FC<SahoTooltipProps> = ({
     setIsOpen(false);
   }, [clearPendingTimer]);
 
+  const handleFocus = useCallback(
+    (e: React.FocusEvent<HTMLSpanElement>) => {
+      const target = e.target;
+      if (target instanceof HTMLElement && typeof target.matches === 'function') {
+        try {
+          if (!target.matches(':focus-visible')) return;
+        } catch {
+          // ignore unsupported selector
+        }
+      }
+      handleOpen();
+    },
+    [handleOpen]
+  );
+
+  useEffect(() => {
+    if (disabled || !content) {
+      clearPendingTimer();
+      setIsOpen(false);
+    }
+  }, [disabled, content, clearPendingTimer]);
+
   useEffect(() => {
     if (!isOpen) return;
     updatePosition();
     const raf = requestAnimationFrame(updatePosition);
-    const onScrollOrResize = () => setIsOpen(false);
+    const onScrollOrResize = () => handleClose();
+    const onPointerDown = (e: PointerEvent) => {
+      if (!triggerRef.current?.contains(e.target as Node)) {
+        handleClose();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') handleClose();
+    };
     window.addEventListener('scroll', onScrollOrResize, true);
     window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       cancelAnimationFrame(raf);
       window.removeEventListener('scroll', onScrollOrResize, true);
       window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
     };
-  }, [isOpen, content, shortcut, updatePosition]);
+  }, [isOpen, content, shortcut, updatePosition, handleClose]);
 
   useEffect(() => {
     return () => clearPendingTimer();
@@ -192,7 +226,7 @@ export const SahoTooltip: React.FC<SahoTooltipProps> = ({
       ref={triggerRef}
       onMouseEnter={handleOpen}
       onMouseLeave={handleClose}
-      onFocus={handleOpen}
+      onFocus={handleFocus}
       onBlur={handleClose}
       onPointerDown={handleClose}
       className={`inline-flex items-center shrink-0 ${wrapperClassName}`}

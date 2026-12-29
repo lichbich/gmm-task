@@ -30,7 +30,13 @@ import {
 } from '../lib/notificationService';
 import { extractMentions, extractDiscussionParticipants, parseNoteLine, splitNotesIntoEntries, formatNewNoteLine } from '../lib/notesHelper';
 import { AIPermissionsConfig, DEFAULT_AI_ALLOWED_ACCOUNTS, isAIFeatureEnabled } from '../lib/geminiService';
-import { SystemPermissionsMatrix, getDefaultPermissionsMatrix, checkUserSystemPermission } from '../lib/permissionsHelper';
+import {
+  SystemPermissionsMatrix,
+  getDefaultPermissionsMatrix,
+  checkUserSystemPermission,
+  isRootAdminAccount,
+  preserveRootAdminOnlyPermissions,
+} from '../lib/permissionsHelper';
 import { ensureTaskTitlePrefix, resolveTaskDisplayRole } from '../lib/taskPrefixHelper';
 import {
   getPinnedResourceIds,
@@ -7027,12 +7033,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateSystemPermissions = async (matrix: SystemPermissionsMatrix) => {
     try {
+      const guardedMatrix =
+        !isRootAdminAccount(authSession) && systemPermissions
+          ? preserveRootAdminOnlyPermissions(systemPermissions, matrix)
+          : matrix;
       const cleanMatrix = sanitizeForFirebase<SystemPermissionsMatrix>({
-        rolePermissions: matrix.rolePermissions || {},
-        teamOverrides: matrix.teamOverrides || {},
-        teamRoleOverrides: matrix.teamRoleOverrides || {},
-        userOverrides: matrix.userOverrides || {},
-        auditLogs: (matrix.auditLogs || []).slice(0, 100),
+        rolePermissions: guardedMatrix.rolePermissions || {},
+        teamOverrides: guardedMatrix.teamOverrides || {},
+        teamRoleOverrides: guardedMatrix.teamRoleOverrides || {},
+        userOverrides: guardedMatrix.userOverrides || {},
+        auditLogs: (guardedMatrix.auditLogs || []).slice(0, 100),
         updatedAt: Date.now(),
         updatedBy: authSession?.account || 'admin',
       });

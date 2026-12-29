@@ -12,6 +12,7 @@ import {
   PeachBlossomBranchIcon,
   useSeasonalEvent,
 } from './events/SeasonalEventProvider';
+import { CatCursorHeaderControl } from './cat-cursor/CatCursorProvider';
 import type { MainSectionType, TaskTabType, UserSubTabType } from './Sidebar';
 import {
   Menu,
@@ -723,6 +724,8 @@ export const Header: React.FC<HeaderProps> = ({
                 <Moon className="w-4 h-4" />
               )}
             </button>
+
+            <CatCursorHeaderControl />
 
             {currentUser && (
               <button
