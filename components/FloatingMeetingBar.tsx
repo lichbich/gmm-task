@@ -12,6 +12,8 @@ import {
   Maximize2,
   Radio,
   Users,
+  Loader2,
+  Sparkles,
 } from 'lucide-react';
 
 interface FloatingMeetingBarProps {
@@ -50,6 +52,8 @@ export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
     isMuted,
     isScreenSharing,
     isRecording,
+    isGeneratingSummary,
+    aiSummaryStatusText,
     toggleMute,
     toggleScreenShare,
     requestLeaveRoom,
@@ -76,7 +80,15 @@ export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
     onReturnToMeeting();
   };
 
-  if (!showBar && !autoClosedNotice && !soloWaitPrompt && !leaveScheduleConfirm) {
+  const showAutoSummaryPill = Boolean(isGeneratingSummary && !activeRoomId);
+
+  if (
+    !showBar &&
+    !showAutoSummaryPill &&
+    !autoClosedNotice &&
+    !soloWaitPrompt &&
+    !leaveScheduleConfirm
+  ) {
     return null;
   }
 
@@ -296,6 +308,23 @@ export const FloatingMeetingBar: React.FC<FloatingMeetingBarProps> = ({
         </div>
       </div>
     </div>
+      )}
+
+      {showAutoSummaryPill && (
+        <div className="fixed bottom-4 right-4 z-[60] max-w-[320px] rounded-[12px] border border-[#BAE0FF] dark:border-sky-800/80 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[0_8px_24px_rgba(24,144,255,0.18)] px-3.5 py-2.5 flex items-center gap-2.5">
+          <div className="w-7 h-7 rounded-[8px] bg-[#E6F7FF] dark:bg-sky-950/60 text-[#1890FF] flex items-center justify-center shrink-0">
+            <Loader2 className="w-4 h-4 animate-spin" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold text-[#1D202A] dark:text-slate-100 flex items-center gap-1">
+              <Sparkles className="w-3 h-3 text-[#1890FF] shrink-0" />
+              <span className="truncate">Tự động tạo biên bản AI</span>
+            </div>
+            <p className="text-[11px] text-[#5B6070] dark:text-slate-400 truncate">
+              {aiSummaryStatusText || 'Đang xử lý bản ghi cuộc họp...'}
+            </p>
+          </div>
+        </div>
       )}
     </>
   );

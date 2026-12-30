@@ -44,6 +44,7 @@ export interface MeetingParticipant {
   isScreenSharing?: boolean;
   isCameraOn?: boolean;
   isRecording?: boolean;
+  isAiRecording?: boolean;
   muteCommandAt?: number;
   muteCommandBy?: string;
   moveCommandAt?: number;

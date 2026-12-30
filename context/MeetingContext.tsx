@@ -10,7 +10,7 @@ import React, {
   useMemo,
 } from 'react';
 import type { RnnoiseWorkletNode } from '@sapphi-red/web-noise-suppressor';
-import { onDisconnect } from 'firebase/database';
+import { onDisconnect, runTransaction } from 'firebase/database';
 import {
   database,
   ref,
@@ -22,6 +22,13 @@ import {
   IS_TEST_DB,
 } from '../lib/firebase';
 import { useApp } from './AppContext';
+import {
+  type PendingAiMeetingDraft,
+  savePendingMeetingDraft,
+  listPendingMeetingDrafts,
+  deletePendingMeetingDraft,
+  pruneExpiredMeetingDrafts,
+} from '../lib/meetingAudioDraftDb';
 import {
   isUserAdminOrPO,
   isUserAdminOrPM,
@@ -1567,6 +1574,20 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const aiSegmentStartSecRef = useRef<number>(0);
   const aiCaptureStartedAtRef = useRef<number>(0);
   const aiSpeakerTimelineRef = useRef<Array<{ speaker: string; startSec: number; endSec: number }>>([]);
+  const activeAiDraftIdRef = useRef<string | null>(null);
+  const autoSummaryInFlightKeysRef = useRef<Set<string>>(new Set());
+  const hasCheckedPendingDraftsForAccountRef = useRef<string | null>(null);
+  const buildCurrentAiDraftSnapshotRef = useRef<
+    ((includeLiveChunks?: boolean) => PendingAiMeetingDraft | null) | null
+  >(null);
+  const triggerBackgroundAutoSummaryRef = useRef<
+    ((
+      draft: PendingAiMeetingDraft,
+      reason?: 'leave' | 'schedule-end' | 'recovery'
+    ) => Promise<MeetingSummaryRecord | null>) | null
+  >(null);
+  const activeRoomRef = useRef<MeetingRoomRecord | null>(null);
+  const callStartedAtRef = useRef<number | null>(null);
   // Cumulative participants observed during the active room session (accountLower -> "Name (@Account)")
   // Ensures anyone who joined via sidebar/lobby/schedule and left before AI summary is still counted!
   const sessionParticipantsRef = useRef<Map<string, string>>(new Map());
@@ -2107,6 +2128,22 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     () => (activeRoomId ? rooms.find((r) => r.id === activeRoomId) || dbRoomsMap[activeRoomId] || null : null),
     [activeRoomId, rooms, dbRoomsMap]
   );
+
+  useEffect(() => {
+    activeRoomRef.current = activeRoom;
+  }, [activeRoom]);
+
+  useEffect(() => {
+    callStartedAtRef.current = callStartedAt;
+  }, [callStartedAt]);
+
+  // Sync live AI Record state to Firebase participant presence so peers know if someone is still recording
+  useEffect(() => {
+    if (!activeRoomId || !myPeerId) return;
+    update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${activeRoomId}/participants/${myPeerId}`), {
+      isAiRecording: isAiAudioCapturing,
+    }).catch(() => {});
+  }, [isAiAudioCapturing, activeRoomId, myPeerId]);
 
   useEffect(() => {
     schedulesRef.current = schedules;
@@ -5063,7 +5100,37 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const leaveRoom = useCallback(async (options?: LeaveRoomOptions) => {
     const scheduleDecision = options?.scheduleDecision ?? 'auto';
     stopLocalRecording();
-    stopAiAudioCapture();
+
+    const leavingRoomId = activeRoomIdRef.current;
+    const leavingPeerId = myPeerIdRef.current;
+    const hadAiRecording = Boolean(
+      aiAudioRecorderRef.current ||
+        aiAudioSegmentsRef.current.length > 0 ||
+        aiAudioChunksRef.current.length > 0
+    );
+    const otherAiRecordersCount = Object.entries(activeParticipantsByPeerRef.current || {}).filter(
+      ([peerKey, peer]) => peerKey !== leavingPeerId && Boolean(peer?.isAiRecording)
+    ).length;
+
+    let leaveDraftSnapshot: PendingAiMeetingDraft | null = null;
+    if (hadAiRecording) {
+      await stopAiAudioCapture().catch(() => {});
+      if (leavingRoomId) {
+        leaveDraftSnapshot = buildCurrentAiDraftSnapshotRef.current?.(false) || null;
+        if (leaveDraftSnapshot && leaveDraftSnapshot.segments.length > 0) {
+          if (otherAiRecordersCount === 0) {
+            void savePendingMeetingDraft(leaveDraftSnapshot);
+          } else {
+            void deletePendingMeetingDraft(leaveDraftSnapshot.id);
+            leaveDraftSnapshot = null;
+          }
+        } else {
+          leaveDraftSnapshot = null;
+        }
+      }
+    } else {
+      void stopAiAudioCapture();
+    }
 
     setSoloWaitPrompt(null);
     setLeaveScheduleConfirm(null);
@@ -5461,6 +5528,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     aiAudioSegmentsRef.current = [];
     aiSpeakerTimelineRef.current = [];
     aiCaptureStartedAtRef.current = 0;
+    activeAiDraftIdRef.current = null;
 
     setActiveRoomId(null);
     setIsRoomMinimized(false);
@@ -5490,6 +5558,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     lastHandledMuteCmdRef.current = 0;
     lastHandledMoveCmdRef.current = 0;
     sessionParticipantsRef.current.clear();
+
+    if (leaveDraftSnapshot && otherAiRecordersCount === 0) {
+      const snapToProcess = leaveDraftSnapshot;
+      setTimeout(() => {
+        void triggerBackgroundAutoSummaryRef.current?.(snapToProcess, 'leave');
+      }, 0);
+    }
   }, [
     stopLocalRecording,
     stopAiAudioCapture,
@@ -7642,6 +7717,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             endSec,
           });
           setHasCapturedAiAudio(true);
+          const draftSnap = buildCurrentAiDraftSnapshotRef.current?.(false);
+          if (draftSnap && draftSnap.segments.length > 0) {
+            void savePendingMeetingDraft(draftSnap);
+          }
         }
         aiAudioChunksRef.current = [];
       };
@@ -7688,6 +7767,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       aiAudioSegmentsRef.current = [];
       aiCaptureStartedAtRef.current = Date.now();
       aiSpeakerTimelineRef.current = [];
+      activeAiDraftIdRef.current = null;
       setHasCapturedAiAudio(false);
       startAiRecordSegment(mixer.dest.stream, 0);
       setIsAiAudioCapturing(true);
@@ -7699,12 +7779,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [isAiAudioCapturing, ensureAudioMixer, stopAiAudioCapture, startAiRecordSegment]);
 
   // Auto-start AI Record right when a scheduled meeting with `autoRecordMeetingNote` begins
-  // (runs once per occurrence so manually turning it off is respected; auto-stops if the schedule completes)
+  // (runs once per occurrence so manually turning it off is respected; auto-stops & summarizes if the schedule completes)
   useEffect(() => {
     if (!activeRoom || connectionState !== 'connected' || !canUseMeetings) return;
 
     const todayKey = getMeetingDateKey(scheduleClockNow);
-    // If an auto-started schedule was marked completed (by self or another member), auto-stop AI Record
+    // If an auto-started schedule was marked completed (by self or another member), auto-stop AI Record & auto-summarize
     if (isAiAudioCapturing && autoStartedAiRecordKeyRef.current) {
       const [startedSchedId, startedDateKey] = autoStartedAiRecordKeyRef.current.split('::');
       const matchedStarted = schedules.find((s) => s.id === startedSchedId);
@@ -7713,11 +7793,25 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         matchedStarted.roomId === activeRoom.id &&
         matchedStarted.completedOccurrences?.[startedDateKey]?.status === 'completed'
       ) {
-        stopAiAudioCapture().catch(() => {});
-        sahoToast.info(
-          'Đã tự động dừng AI Record',
-          `Cuộc họp "${matchedStarted.topic}" đã kết thúc.`
-        );
+        void (async () => {
+          await stopAiAudioCapture().catch(() => {});
+          const snap = buildCurrentAiDraftSnapshotRef.current?.(false);
+          aiAudioChunksRef.current = [];
+          aiAudioSegmentsRef.current = [];
+          aiSpeakerTimelineRef.current = [];
+          aiCaptureStartedAtRef.current = 0;
+          activeAiDraftIdRef.current = null;
+          setHasCapturedAiAudio(false);
+          if (snap && snap.segments.length > 0) {
+            await savePendingMeetingDraft(snap);
+            void triggerBackgroundAutoSummaryRef.current?.(snap, 'schedule-end');
+          } else {
+            sahoToast.info(
+              'Đã tự động dừng AI Record',
+              `Cuộc họp "${matchedStarted.topic}" đã kết thúc.`
+            );
+          }
+        })();
         return;
       }
     }
@@ -7778,81 +7872,100 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   }, [activeRoom?.title]);
 
-  // Generate AI Meeting Note via Gemini (using 19-min Opus segments via binary FormData!)
-  const generateAiSummary = useCallback(async (): Promise<MeetingSummaryRecord | null> => {
-    if (!activeRoom || !currentUser || isGeneratingSummary) return null;
+  // Build a deterministic cross-peer lock key for deduplicating automatic AI summaries
+  const computeSessionLockKey = useCallback(
+    (params: { roomId: string; captureStartedAt: number; callStartedAt: number }): string => {
+      const safeKey = (s: string) => s.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+      const activeMatch = getActiveScheduleForRoom(
+        params.roomId,
+        schedulesRef.current,
+        params.captureStartedAt || Date.now()
+      );
+      if (activeMatch) {
+        return `sched_${safeKey(activeMatch.schedule.id)}_${safeKey(activeMatch.dateKey)}`;
+      }
+      const peerJoinTimes = Object.values(activeParticipantsByPeerRef.current || {})
+        .map((p) => p?.joinedAt || 0)
+        .filter((t) => t > 0);
+      const anchorMs =
+        peerJoinTimes.length > 0
+          ? Math.min(...peerJoinTimes)
+          : params.captureStartedAt || params.callStartedAt || Date.now();
+      const bucket = Math.floor(anchorMs / (15 * 60 * 1000));
+      return `room_${safeKey(params.roomId)}_${bucket}`;
+    },
+    []
+  );
 
-    setAiSummaryError(null);
-    if (isAiAudioCapturing) {
-      await stopAiAudioCapture();
-    }
+  // Snapshot the active room's AI Record audio + metadata for IndexedDB checkpointing or background summary
+  const buildCurrentAiDraftSnapshot = useCallback(
+    (includeLiveChunks = false): PendingAiMeetingDraft | null => {
+      const room = activeRoomRef.current;
+      const account = currentUser?.account;
+      if (!room || !account) return null;
 
-    setIsGeneratingSummary(true);
-    setAiSummaryStatusText('Đang chuẩn bị dữ liệu cuộc họp...');
-    try {
-      const baseParticipantLabels = [
-        ...Array.from(sessionParticipantsRef.current.values()),
-        ...Object.values(activeRoom.participants || {}).map((p) => `${p.name || p.account} (@${p.account})`),
-        ...aiSpeakerTimelineRef.current.flatMap((item) => item.speaker.split(',').map((s) => s.trim())),
-      ];
-      const participantNames = buildAccurateParticipantsList(baseParticipantLabels);
+      const segments: PendingAiMeetingDraft['segments'] = aiAudioSegmentsRef.current.map((s) => ({
+        blob: s.blob,
+        mimeType: s.mimeType || 'audio/webm',
+        startSec: s.startSec,
+        endSec: s.endSec,
+      }));
 
-      const formattedSpeakerTimeline = aiSpeakerTimelineRef.current
-        .filter((item) => item.endSec - item.startSec >= 1 || aiSpeakerTimelineRef.current.length <= 20)
-        .slice(0, 120)
-        .map((item) => `[${formatMmSs(item.startSec)} – ${formatMmSs(item.endSec)}] ${item.speaker}`);
-
-      let directAudioBlob: Blob | null = null;
-      let directAudioMime = 'audio/webm';
-      let transcriptSegments: string[] = [];
-
-      // Collect intact standalone Opus segments AND verify they actually contain audible speech
-      // (prevents sending muted/silent AI Record clips to Gemini where the model could hallucinate!)
-      const readySegments: ExtractedAudioChunk[] = [];
-      let skippedSilentSegments = 0;
-      for (const seg of aiAudioSegmentsRef.current) {
-        if (seg.blob.size <= BINARY_UPLOAD_MAX_BYTES) {
-          const hasSpeech = await checkBlobHasAudibleSpeech(seg.blob);
-          if (!hasSpeech) {
-            skippedSilentSegments += 1;
-            continue;
-          }
-          readySegments.push(seg);
-        } else {
-          // Safety net if a segment ever exceeded 3.8MB -> re-compress to 24kbps MP3 locally
-          const f = new File([seg.blob], 'ai-record.webm', { type: 'audio/webm' });
-          const extracted = await extractSpeechAudioChunksFromFile(f, setAiSummaryStatusText);
-          readySegments.push(...extracted.chunks);
+      if (includeLiveChunks && aiAudioChunksRef.current.length > 0) {
+        const liveBlob = new Blob(aiAudioChunksRef.current, { type: 'audio/webm' });
+        if (liveBlob.size > 0) {
+          const endSec =
+            aiCaptureStartedAtRef.current > 0
+              ? Math.max(
+                  aiSegmentStartSecRef.current + 1,
+                  Math.round((Date.now() - aiCaptureStartedAtRef.current) / 1000)
+                )
+              : aiSegmentStartSecRef.current + 1;
+          segments.push({
+            blob: liveBlob,
+            mimeType: 'audio/webm',
+            startSec: aiSegmentStartSecRef.current,
+            endSec,
+          });
         }
       }
 
-      if (readySegments.length === 1) {
-        directAudioBlob = readySegments[0].blob;
-        directAudioMime = readySegments[0].mimeType || 'audio/webm';
-      } else if (readySegments.length > 1) {
-        transcriptSegments = await transcribeAudioChunksOnServer(
-          readySegments,
-          participantNames,
-          knownProjectMembersList,
-          formattedSpeakerTimeline,
-          setAiSummaryStatusText
-        );
-      }
+      const captureStartedAt = aiCaptureStartedAtRef.current || Date.now();
+      const resolvedCallStart = callStartedAtRef.current || captureStartedAt;
+      const sessionLockKey = computeSessionLockKey({
+        roomId: room.id,
+        captureStartedAt,
+        callStartedAt: resolvedCallStart,
+      });
+      const draftId =
+        activeAiDraftIdRef.current || `${sessionLockKey}::${account.trim().toLowerCase()}`;
+      activeAiDraftIdRef.current = draftId;
 
-      // Strictly scope chat messages to the current AI Record / call session (never bleed previous days' chats!)
+      const baseParticipantLabels = [
+        ...Array.from(sessionParticipantsRef.current.values()),
+        ...Object.values(room.participants || {}).map((p) => `${p.name || p.account} (@${p.account})`),
+        ...aiSpeakerTimelineRef.current.flatMap((item) =>
+          item.speaker.split(',').map((s) => s.trim())
+        ),
+      ];
+      const participantNames = buildAccurateParticipantsList(baseParticipantLabels);
+
+      const speakerTimeline = aiSpeakerTimelineRef.current
+        .filter((item) => item.endSec - item.startSec >= 1 || aiSpeakerTimelineRef.current.length <= 20)
+        .slice(0, 120);
+
       const nowDate = new Date();
       const todayStartMs = new Date(
         nowDate.getFullYear(),
         nowDate.getMonth(),
         nowDate.getDate()
       ).getTime();
-      const hasAiAudio = readySegments.length > 0;
       const sessionCutoffMs =
         aiCaptureStartedAtRef.current > 0
           ? aiCaptureStartedAtRef.current
-          : callStartedAt || todayStartMs;
+          : resolvedCallStart || todayStartMs;
 
-      const chatList = Object.values(activeRoom.messages || {})
+      const chatMessages = Object.values(room.messages || {})
         .filter((m) => (m.createdAt || 0) >= sessionCutoffMs)
         .sort((a, b) => a.createdAt - b.createdAt)
         .map((m) => ({
@@ -7861,79 +7974,32 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           text: m.text,
         }));
 
-      // Only include room sharedNotes if updated today/during session (or if no audio & no chat)
+      const hasAiAudio = segments.length > 0;
       const notesFreshForSession =
-        Boolean(activeRoom.sharedNotes?.trim()) &&
-        ((activeRoom.sharedNotesUpdatedAt || 0) >= todayStartMs ||
-          (!hasAiAudio && chatList.length === 0));
-      const effectiveNotes = notesFreshForSession ? activeRoom.sharedNotes || '' : '';
+        Boolean(room.sharedNotes?.trim()) &&
+        ((room.sharedNotesUpdatedAt || 0) >= todayStartMs ||
+          (!hasAiAudio && chatMessages.length === 0));
+      const effectiveNotes = notesFreshForSession ? room.sharedNotes || '' : '';
 
-      // Hard client-side guard: if no audible audio, no session chat, and no notes -> show clean notice, never call Gemini!
-      if (!directAudioBlob && transcriptSegments.length === 0 && chatList.length === 0 && !effectiveNotes.trim()) {
-        setAiSummaryError(
-          skippedSilentSegments > 0
-            ? 'Bản AI Record không có giọng nói (Micro đang tắt hoặc chỉ có im lặng) và chưa có ghi chú/chat trong phiên họp này.'
-            : 'Chưa có dữ liệu cuộc họp (chưa bật AI Record có tiếng nói, chưa có ghi chú hoặc tin nhắn mới trong phiên này).'
-        );
-        return null;
-      }
-
-      setAiSummaryStatusText('AI đang tổng hợp biên bản chi tiết...');
-      const data = await postSummarizeRequest(
-        {
-          mode: 'full',
-          roomTitle: activeRoom.title,
-          roleCode: activeRoom.roleCode || '',
-          notes: effectiveNotes,
-          chatMessages: chatList,
-          participants: participantNames,
-          knownMembers: knownProjectMembersList,
-          speakerTimeline: formattedSpeakerTimeline.length > 0 ? formattedSpeakerTimeline : undefined,
-          transcriptSegments: transcriptSegments.length > 0 ? transcriptSegments : undefined,
-        },
-        directAudioBlob,
-        directAudioMime
-      );
-
-      if (data?.noContent) {
-        setAiSummaryError(
-          data.message || 'Không phát hiện nội dung trao đổi rõ ràng trong bản ghi, nên AI không tạo biên bản.'
-        );
-        return null;
-      }
-
-      const summaryId = `sum-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const dialogueList: MeetingDialogueEntry[] = Array.isArray(data.dialogueHighlights)
-        ? data.dialogueHighlights
-        : [];
-      const finalParticipants = buildAccurateParticipantsList(
-        [
-          ...participantNames,
-          ...chatList.map((m) => `${m.senderName} (@${m.senderAccount})`),
-        ],
-        dialogueList
-      );
-      const createdAtMs = Date.now();
-      const durationSecVal = callStartedAt
-        ? Math.max(1, Math.round((createdAtMs - callStartedAt) / 1000))
-        : undefined;
-
+      const durationSecVal = Math.max(1, Math.round((Date.now() - resolvedCallStart) / 1000));
       const matchedScheduleInfo = findMatchingScheduleForSummary(
         {
-          roomId: activeRoom.id,
-          roomTitle: activeRoom.title,
-          createdAt: createdAtMs,
+          roomId: room.id,
+          roomTitle: room.title,
+          createdAt: Date.now(),
           durationSec: durationSecVal,
         },
-        schedules
+        schedulesRef.current
       );
 
-      const record: MeetingSummaryRecord = {
-        id: summaryId,
-        roomId: activeRoom.id,
-        roomTitle: activeRoom.title,
-        roomKind: activeRoom.kind,
-        roleCode: activeRoom.roleCode || '',
+      return {
+        id: draftId,
+        sessionLockKey,
+        account: account.trim().toLowerCase(),
+        roomId: room.id,
+        roomTitle: room.title,
+        roomKind: room.kind,
+        roleCode: room.roleCode || '',
         ...(matchedScheduleInfo
           ? {
               scheduleId: matchedScheduleInfo.schedule.id,
@@ -7941,56 +8007,484 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               scheduleTopic: matchedScheduleInfo.schedule.topic,
             }
           : {}),
-        createdAt: createdAtMs,
-        createdByAccount: currentUser.account,
-        createdByName: currentUser.name || currentUser.account,
-        durationSec: durationSecVal,
-        participants: finalParticipants,
-        summary: data.summary || '',
-        dialogueHighlights: dialogueList,
-        decisions: Array.isArray(data.decisions) ? data.decisions : [],
-        actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
-        rawNotes: activeRoom.sharedNotes || '',
+        captureStartedAt,
+        callStartedAt: resolvedCallStart,
+        updatedAt: Date.now(),
+        participants: participantNames,
+        speakerTimeline,
+        chatMessages,
+        notes: effectiveNotes,
+        segments,
       };
+    },
+    [currentUser?.account, computeSessionLockKey, buildAccurateParticipantsList]
+  );
 
-      await set(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`), record);
-      if (
-        matchedScheduleInfo &&
-        matchedScheduleInfo.schedule.completedOccurrences?.[matchedScheduleInfo.dateKey]?.status ===
-          'completed'
-      ) {
-        update(
-          ref(
-            database,
-            `${MEETINGS_ROOT_NODE}/schedules/${matchedScheduleInfo.schedule.id}/completedOccurrences/${matchedScheduleInfo.dateKey}`
-          ),
-          { summaryId }
-        ).catch(() => {});
+  buildCurrentAiDraftSnapshotRef.current = buildCurrentAiDraftSnapshot;
+
+  // Periodic IndexedDB checkpoint (every 45s) + flush on tab hide/close while AI Record is active
+  useEffect(() => {
+    if (!isAiAudioCapturing) return;
+
+    const flushCheckpoint = () => {
+      const snap = buildCurrentAiDraftSnapshotRef.current?.(true);
+      if (snap && snap.segments.length > 0) {
+        void savePendingMeetingDraft(snap);
       }
+    };
+
+    const interval = setInterval(flushCheckpoint, 45_000);
+    const onVisibility = () => {
+      if (document.hidden) flushCheckpoint();
+    };
+    window.addEventListener('pagehide', flushCheckpoint);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('pagehide', flushCheckpoint);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isAiAudioCapturing]);
+
+  // Check if a summary already exists on Firebase for this draft/session
+  const hasExistingSummaryForDraft = useCallback(
+    (draft: PendingAiMeetingDraft, existingSummaries: MeetingSummaryRecord[]): boolean => {
+      return existingSummaries.some((s) => {
+        if (
+          draft.scheduleId &&
+          draft.scheduleDate &&
+          s.scheduleId === draft.scheduleId &&
+          s.scheduleDate === draft.scheduleDate
+        ) {
+          return true;
+        }
+        return (
+          s.roomId === draft.roomId &&
+          s.createdAt >= draft.captureStartedAt - 60_000 &&
+          s.createdAt <= Math.max(draft.updatedAt, Date.now()) + 15 * 60_000
+        );
+      });
+    },
+    []
+  );
+
+  const tryAcquireAutoSummaryLock = useCallback(
+    async (sessionLockKey: string, ownerAccount: string): Promise<boolean> => {
+      try {
+        const lockRef = ref(database, `${MEETINGS_ROOT_NODE}/autoSummaryLocks/${sessionLockKey}`);
+        const now = Date.now();
+        const res = await runTransaction(lockRef, (current: any) => {
+          if (current?.status === 'done') return;
+          if (current?.status === 'processing' && now - Number(current.startedAt || 0) < 180_000) {
+            return;
+          }
+          return {
+            status: 'processing',
+            ownerAccount,
+            startedAt: now,
+          };
+        });
+        return Boolean(res.committed);
+      } catch (err) {
+        console.warn('[Meeting/AutoSummary] Lock transaction failed:', err);
+        return false;
+      }
+    },
+    []
+  );
+
+  const markAutoSummaryLockDone = useCallback(
+    async (sessionLockKey: string, ownerAccount: string, summaryId: string): Promise<void> => {
+      try {
+        await set(ref(database, `${MEETINGS_ROOT_NODE}/autoSummaryLocks/${sessionLockKey}`), {
+          status: 'done',
+          ownerAccount,
+          summaryId,
+          finishedAt: Date.now(),
+        });
+      } catch {}
+    },
+    []
+  );
+
+  const releaseAutoSummaryLock = useCallback(async (sessionLockKey: string): Promise<void> => {
+    try {
+      await remove(ref(database, `${MEETINGS_ROOT_NODE}/autoSummaryLocks/${sessionLockKey}`));
+    } catch {}
+  }, []);
+
+  // Unified AI Summary generator used by both manual button click and automatic background / recovery jobs
+  const runAiSummaryFromSnapshot = useCallback(
+    async (
+      draft: PendingAiMeetingDraft,
+      options: { isAuto: boolean; reason?: 'leave' | 'schedule-end' | 'recovery' }
+    ): Promise<MeetingSummaryRecord | null> => {
+      if (!currentUser) return null;
+
+      if (options.isAuto && autoSummaryInFlightKeysRef.current.has(draft.sessionLockKey)) {
+        return null;
+      }
+      if (options.isAuto && hasExistingSummaryForDraft(draft, summariesRef.current)) {
+        await deletePendingMeetingDraft(draft.id);
+        return null;
+      }
+
+      if (options.isAuto) {
+        autoSummaryInFlightKeysRef.current.add(draft.sessionLockKey);
+      } else {
+        setAiSummaryError(null);
+      }
+
+      let lockAcquired = false;
+      setIsGeneratingSummary(true);
+      setAiSummaryStatusText(
+        options.isAuto
+          ? options.reason === 'recovery'
+            ? `Đang khôi phục biên bản "${draft.roomTitle}"...`
+            : `Đang tự động tạo biên bản "${draft.roomTitle}"...`
+          : 'Đang chuẩn bị dữ liệu cuộc họp...'
+      );
+
+      try {
+        const formattedSpeakerTimeline = draft.speakerTimeline.map(
+          (item) => `[${formatMmSs(item.startSec)} – ${formatMmSs(item.endSec)}] ${item.speaker}`
+        );
+
+        let directAudioBlob: Blob | null = null;
+        let directAudioMime = 'audio/webm';
+        let transcriptSegments: string[] = [];
+
+        // Collect intact standalone Opus segments AND verify they actually contain audible speech
+        const readySegments: ExtractedAudioChunk[] = [];
+        let skippedSilentSegments = 0;
+        let totalReadyDurationSec = 0;
+
+        for (const seg of draft.segments) {
+          if (seg.blob.size <= BINARY_UPLOAD_MAX_BYTES) {
+            const hasSpeech = await checkBlobHasAudibleSpeech(seg.blob);
+            if (!hasSpeech) {
+              skippedSilentSegments += 1;
+              continue;
+            }
+            readySegments.push({
+              blob: seg.blob,
+              mimeType: seg.mimeType || 'audio/webm',
+              startSec: seg.startSec,
+              endSec: seg.endSec,
+            });
+            totalReadyDurationSec += Math.max(0, seg.endSec - seg.startSec);
+          } else {
+            const f = new File([seg.blob], 'ai-record.webm', {
+              type: seg.mimeType || 'audio/webm',
+            });
+            const extracted = await extractSpeechAudioChunksFromFile(f, setAiSummaryStatusText);
+            readySegments.push(...extracted.chunks);
+            extracted.chunks.forEach((c) => {
+              totalReadyDurationSec += Math.max(0, c.endSec - c.startSec);
+            });
+          }
+        }
+
+        const hasMeaningfulContent =
+          (readySegments.length > 0 && (!options.isAuto || totalReadyDurationSec >= 8)) ||
+          draft.chatMessages.length > 0 ||
+          Boolean(draft.notes.trim());
+
+        if (!hasMeaningfulContent) {
+          if (options.isAuto) {
+            await deletePendingMeetingDraft(draft.id);
+          } else {
+            setAiSummaryError(
+              skippedSilentSegments > 0
+                ? 'Bản AI Record không có giọng nói (Micro đang tắt hoặc chỉ có im lặng) và chưa có ghi chú/chat trong phiên họp này.'
+                : 'Chưa có dữ liệu cuộc họp (chưa bật AI Record có tiếng nói, chưa có ghi chú hoặc tin nhắn mới trong phiên này).'
+            );
+          }
+          return null;
+        }
+
+        // Cross-peer atomic lock so only ONE participant creates a summary per meeting session
+        if (options.isAuto) {
+          lockAcquired = await tryAcquireAutoSummaryLock(
+            draft.sessionLockKey,
+            currentUser.account
+          );
+          if (!lockAcquired) {
+            await deletePendingMeetingDraft(draft.id);
+            return null;
+          }
+          if (options.reason === 'recovery') {
+            sahoToast.info(
+              'Đang khôi phục biên bản họp',
+              `Phát hiện bản ghi AI Record chưa xử lý của "${draft.roomTitle}". Đang tự động tạo biên bản...`,
+              5000
+            );
+          } else {
+            sahoToast.info(
+              'Đang tự động tạo biên bản AI',
+              `Cuộc họp "${draft.roomTitle}" đã dừng AI Record và đang tổng hợp biên bản ngầm...`,
+              5000
+            );
+          }
+        }
+
+        if (readySegments.length === 1) {
+          directAudioBlob = readySegments[0].blob;
+          directAudioMime = readySegments[0].mimeType || 'audio/webm';
+        } else if (readySegments.length > 1) {
+          transcriptSegments = await transcribeAudioChunksOnServer(
+            readySegments,
+            draft.participants,
+            knownProjectMembersList,
+            formattedSpeakerTimeline,
+            setAiSummaryStatusText
+          );
+        }
+
+        setAiSummaryStatusText(
+          options.isAuto
+            ? `AI đang tổng hợp biên bản "${draft.roomTitle}"...`
+            : 'AI đang tổng hợp biên bản chi tiết...'
+        );
+        const data = await postSummarizeRequest(
+          {
+            mode: 'full',
+            roomTitle: draft.roomTitle,
+            roleCode: draft.roleCode || '',
+            notes: draft.notes,
+            chatMessages: draft.chatMessages,
+            participants: draft.participants,
+            knownMembers: knownProjectMembersList,
+            speakerTimeline: formattedSpeakerTimeline.length > 0 ? formattedSpeakerTimeline : undefined,
+            transcriptSegments: transcriptSegments.length > 0 ? transcriptSegments : undefined,
+          },
+          directAudioBlob,
+          directAudioMime
+        );
+
+        if (data?.noContent) {
+          if (lockAcquired) await releaseAutoSummaryLock(draft.sessionLockKey);
+          await deletePendingMeetingDraft(draft.id);
+          if (!options.isAuto) {
+            setAiSummaryError(
+              data.message ||
+                'Không phát hiện nội dung trao đổi rõ ràng trong bản ghi, nên AI không tạo biên bản.'
+            );
+          }
+          return null;
+        }
+
+        const summaryId = `sum-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const dialogueList: MeetingDialogueEntry[] = Array.isArray(data.dialogueHighlights)
+          ? data.dialogueHighlights
+          : [];
+        const finalParticipants = buildAccurateParticipantsList(
+          [
+            ...draft.participants,
+            ...draft.chatMessages.map((m) => `${m.senderName} (@${m.senderAccount})`),
+          ],
+          dialogueList
+        );
+        const createdAtMs = Date.now();
+        const durationSecVal = draft.callStartedAt
+          ? Math.max(1, Math.round((draft.updatedAt - draft.callStartedAt) / 1000))
+          : undefined;
+
+        const matchedScheduleInfo =
+          draft.scheduleId && draft.scheduleDate
+            ? {
+                schedule: schedulesRef.current.find((s) => s.id === draft.scheduleId),
+                dateKey: draft.scheduleDate,
+                topic: draft.scheduleTopic,
+              }
+            : null;
+        const fallbackScheduleInfo = !matchedScheduleInfo
+          ? findMatchingScheduleForSummary(
+              {
+                roomId: draft.roomId,
+                roomTitle: draft.roomTitle,
+                createdAt: draft.updatedAt || createdAtMs,
+                durationSec: durationSecVal,
+              },
+              schedulesRef.current
+            )
+          : null;
+        const resolvedScheduleId = draft.scheduleId || fallbackScheduleInfo?.schedule.id;
+        const resolvedScheduleDate = draft.scheduleDate || fallbackScheduleInfo?.dateKey;
+        const resolvedScheduleTopic = draft.scheduleTopic || fallbackScheduleInfo?.schedule.topic;
+
+        const record: MeetingSummaryRecord = {
+          id: summaryId,
+          roomId: draft.roomId,
+          roomTitle: draft.roomTitle,
+          roomKind: (draft.roomKind as MeetingRoomKind) || 'team',
+          roleCode: draft.roleCode || '',
+          ...(resolvedScheduleId && resolvedScheduleDate
+            ? {
+                scheduleId: resolvedScheduleId,
+                scheduleDate: resolvedScheduleDate,
+                scheduleTopic: resolvedScheduleTopic || '',
+              }
+            : {}),
+          createdAt: createdAtMs,
+          createdByAccount: currentUser.account,
+          createdByName: currentUser.name || currentUser.account,
+          durationSec: durationSecVal,
+          participants: finalParticipants,
+          summary: data.summary || '',
+          dialogueHighlights: dialogueList,
+          decisions: Array.isArray(data.decisions) ? data.decisions : [],
+          actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
+          rawNotes: draft.notes || '',
+        };
+
+        await set(ref(database, `${MEETINGS_ROOT_NODE}/summaries/${summaryId}`), record);
+
+        const matchedScheduleObj =
+          matchedScheduleInfo?.schedule || fallbackScheduleInfo?.schedule;
+        if (
+          matchedScheduleObj &&
+          resolvedScheduleDate &&
+          matchedScheduleObj.completedOccurrences?.[resolvedScheduleDate]?.status === 'completed'
+        ) {
+          update(
+            ref(
+              database,
+              `${MEETINGS_ROOT_NODE}/schedules/${matchedScheduleObj.id}/completedOccurrences/${resolvedScheduleDate}`
+            ),
+            { summaryId }
+          ).catch(() => {});
+        }
+
+        if (lockAcquired || options.isAuto) {
+          await markAutoSummaryLockDone(draft.sessionLockKey, currentUser.account, summaryId);
+        } else {
+          // Also mark lock done on manual summary so auto-leave won't create a duplicate
+          await markAutoSummaryLockDone(draft.sessionLockKey, currentUser.account, summaryId);
+        }
+        await deletePendingMeetingDraft(draft.id);
+
+        if (options.isAuto) {
+          sahoToast.success(
+            'Đã tạo xong biên bản họp',
+            `Biên bản cuộc họp "${draft.roomTitle}" đã được lưu tự động.`,
+            5500
+          );
+        }
+        return record;
+      } catch (err: any) {
+        console.warn('[Meeting] AI summary failed:', err);
+        if (lockAcquired) {
+          await releaseAutoSummaryLock(draft.sessionLockKey);
+        }
+        if (options.isAuto) {
+          sahoToast.warning(
+            'Tạm lưu bản ghi AI Record',
+            'Không thể kết nối AI ngay lúc này. Bản ghi đã được lưu tạm và sẽ tự thử lại khi bạn mở lại Saho Task.',
+            6000
+          );
+        } else {
+          setAiSummaryError(err?.message || 'Không thể tạo biên bản AI.');
+        }
+        return null;
+      } finally {
+        if (options.isAuto) {
+          autoSummaryInFlightKeysRef.current.delete(draft.sessionLockKey);
+        }
+        setIsGeneratingSummary(false);
+        setAiSummaryStatusText('');
+      }
+    },
+    [
+      currentUser,
+      hasExistingSummaryForDraft,
+      tryAcquireAutoSummaryLock,
+      markAutoSummaryLockDone,
+      releaseAutoSummaryLock,
+      knownProjectMembersList,
+      buildAccurateParticipantsList,
+    ]
+  );
+
+  triggerBackgroundAutoSummaryRef.current = (draft, reason = 'leave') =>
+    runAiSummaryFromSnapshot(draft, { isAuto: true, reason });
+
+  // Recover any orphaned AI Record drafts from IndexedDB when user re-opens Saho Task after an accidental tab close
+  useEffect(() => {
+    if (!currentUser?.account || !canUseMeetings || !isRoomsLoaded) return;
+    const accLower = currentUser.account.trim().toLowerCase();
+    if (hasCheckedPendingDraftsForAccountRef.current === accLower) return;
+    hasCheckedPendingDraftsForAccountRef.current = accLower;
+
+    const timer = setTimeout(() => {
+      void (async () => {
+        await pruneExpiredMeetingDrafts();
+        const drafts = await listPendingMeetingDrafts(accLower);
+        for (const draft of drafts) {
+          if (draft.roomId === activeRoomIdRef.current) continue;
+          if (!draft.segments || draft.segments.length === 0) {
+            await deletePendingMeetingDraft(draft.id);
+            continue;
+          }
+          if (hasExistingSummaryForDraft(draft, summariesRef.current)) {
+            await deletePendingMeetingDraft(draft.id);
+            continue;
+          }
+          try {
+            const lockSnap = await get(
+              ref(database, `${MEETINGS_ROOT_NODE}/autoSummaryLocks/${draft.sessionLockKey}`)
+            );
+            const lockVal = lockSnap.val() as { status?: string; startedAt?: number } | null;
+            if (lockVal?.status === 'done') {
+              await deletePendingMeetingDraft(draft.id);
+              continue;
+            }
+            if (
+              lockVal?.status === 'processing' &&
+              Date.now() - Number(lockVal.startedAt || 0) < 180_000
+            ) {
+              continue;
+            }
+          } catch {}
+          await triggerBackgroundAutoSummaryRef.current?.(draft, 'recovery');
+        }
+      })();
+    }, 3000);
+
+    return () => clearTimeout(timer);
+  }, [currentUser?.account, canUseMeetings, isRoomsLoaded, hasExistingSummaryForDraft]);
+
+  // Manual Generate AI Meeting Note via Gemini
+  const generateAiSummary = useCallback(async (): Promise<MeetingSummaryRecord | null> => {
+    if (!activeRoom || !currentUser || isGeneratingSummary) return null;
+
+    setAiSummaryError(null);
+    if (isAiAudioCapturing) {
+      await stopAiAudioCapture();
+    }
+
+    const snapshot = buildCurrentAiDraftSnapshot(false);
+    if (!snapshot) return null;
+
+    const record = await runAiSummaryFromSnapshot(snapshot, { isAuto: false });
+    if (record) {
       aiAudioChunksRef.current = [];
       aiAudioSegmentsRef.current = [];
       aiSpeakerTimelineRef.current = [];
       aiCaptureStartedAtRef.current = 0;
+      activeAiDraftIdRef.current = null;
       setHasCapturedAiAudio(false);
-      return record;
-    } catch (err: any) {
-      console.warn('[Meeting] AI summary failed:', err);
-      setAiSummaryError(err?.message || 'Không thể tạo biên bản AI.');
-      return null;
-    } finally {
-      setIsGeneratingSummary(false);
-      setAiSummaryStatusText('');
     }
+    return record;
   }, [
     activeRoom,
     currentUser,
     isGeneratingSummary,
     isAiAudioCapturing,
     stopAiAudioCapture,
-    callStartedAt,
-    knownProjectMembersList,
-    buildAccurateParticipantsList,
-    schedules,
+    buildCurrentAiDraftSnapshot,
+    runAiSummaryFromSnapshot,
   ]);
 
   // Process any `.webm` / `.mp4` / `.mp3` / `.wav` / `.m4a` / `.ogg` / `.txt` meeting file locally on
@@ -8725,13 +9219,26 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ? findMatchingSummaryForSchedule(targetSchedule, dateKey, summaries)
           : null;
 
-      // If AI Record is currently running in this meeting's room, stop it cleanly when the meeting ends
+      // If AI Record is currently running in this meeting's room, stop it cleanly & auto-summarize in background
       if (
         targetSchedule &&
         activeRoomIdRef.current === targetSchedule.roomId &&
-        aiAudioRecorderRef.current
+        (aiAudioRecorderRef.current || aiAudioSegmentsRef.current.length > 0)
       ) {
         await stopAiAudioCapture().catch(() => {});
+        const endSnap = buildCurrentAiDraftSnapshotRef.current?.(false);
+        aiAudioChunksRef.current = [];
+        aiAudioSegmentsRef.current = [];
+        aiSpeakerTimelineRef.current = [];
+        aiCaptureStartedAtRef.current = 0;
+        activeAiDraftIdRef.current = null;
+        setHasCapturedAiAudio(false);
+        if (endSnap && endSnap.segments.length > 0) {
+          void savePendingMeetingDraft(endSnap);
+          setTimeout(() => {
+            void triggerBackgroundAutoSummaryRef.current?.(endSnap, 'schedule-end');
+          }, 0);
+        }
       }
 
       const endMs = Date.now();
