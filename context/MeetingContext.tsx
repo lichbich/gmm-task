@@ -1594,6 +1594,57 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const activeParticipantsByPeerRef = useRef<Record<string, MeetingParticipant>>({});
   const notesDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const audioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const roomSessionSeqRef = useRef<number>(0);
+  const activePeerConnectionsRef = useRef<Set<RTCPeerConnection>>(new Set());
+
+  const disposePeerConnection = useCallback((pc: RTCPeerConnection | null | undefined) => {
+    if (!pc) return;
+    activePeerConnectionsRef.current.delete(pc);
+    try {
+      pc.ontrack = null;
+      pc.oniceconnectionstatechange = null;
+      pc.getReceivers?.().forEach((receiver) => {
+        try {
+          receiver.track?.stop();
+        } catch {}
+      });
+      pc.close();
+    } catch {}
+  }, []);
+
+  const closeAllTrackedPeerConnections = useCallback(() => {
+    const toClose = new Set<RTCPeerConnection>(activePeerConnectionsRef.current);
+    if (pubPcRef.current) toClose.add(pubPcRef.current);
+    if (subPcRef.current) toClose.add(subPcRef.current);
+    pubPcRef.current = null;
+    subPcRef.current = null;
+    toClose.forEach((pc) => disposePeerConnection(pc));
+    activePeerConnectionsRef.current.clear();
+  }, [disposePeerConnection]);
+
+  const clearAllRemoteAudioElements = useCallback(() => {
+    audioElementsRef.current.forEach((el) => {
+      try {
+        el.pause();
+        el.muted = true;
+        const stream = el.srcObject as MediaStream | null;
+        stream?.getTracks?.().forEach((track) => {
+          try {
+            track.stop();
+          } catch {}
+        });
+        el.srcObject = null;
+      } catch {}
+    });
+    audioElementsRef.current.clear();
+    audioSourcesMapRef.current.forEach((source) => {
+      try {
+        source.disconnect();
+      } catch {}
+    });
+    audioSourcesMapRef.current.clear();
+    analyserMapRef.current.clear();
+  }, []);
 
   const enqueuePubOp = useCallback((fn: () => Promise<void>) => {
     const next = pubOpQueueRef.current
@@ -2760,6 +2811,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (audioEl) {
         try {
           audioEl.pause();
+          audioEl.muted = true;
+          const stream = audioEl.srcObject as MediaStream | null;
+          stream?.getTracks?.().forEach((track) => {
+            try {
+              track.stop();
+            } catch {}
+          });
           audioEl.srcObject = null;
         } catch {}
         audioElementsRef.current.delete(elKey);
@@ -3899,19 +3957,34 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const unlockAudioPlayback = useCallback(async () => {
+    const sessionSeq = roomSessionSeqRef.current;
+    if (!activeRoomIdRef.current) return;
     if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
       await audioContextRef.current.resume().catch(() => {});
     }
     if (sharedUiSoundCtx && sharedUiSoundCtx.state === 'suspended') {
       await sharedUiSoundCtx.resume().catch(() => {});
     }
+    if (!activeRoomIdRef.current || roomSessionSeqRef.current !== sessionSeq) return;
     let stillBlocked = false;
     const entries = Array.from(audioElementsRef.current.values());
     for (const el of entries) {
+      if (!activeRoomIdRef.current || roomSessionSeqRef.current !== sessionSeq) break;
       if (el.srcObject && el.paused) {
         await applyAudioSinkIdAsync(el, selectedAudioOutputDeviceIdRef.current);
+        if (!activeRoomIdRef.current || roomSessionSeqRef.current !== sessionSeq || !el.srcObject) {
+          break;
+        }
         try {
           await el.play();
+          if (!activeRoomIdRef.current || roomSessionSeqRef.current !== sessionSeq) {
+            try {
+              el.pause();
+              el.muted = true;
+              el.srcObject = null;
+            } catch {}
+            break;
+          }
         } catch (err) {
           console.warn('[Meeting/Audio] Unlock remote audio play failed:', err);
           if (el.paused) {
@@ -3920,7 +3993,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
     }
-    if (!stillBlocked) {
+    if (activeRoomIdRef.current && roomSessionSeqRef.current === sessionSeq && !stillBlocked) {
       setAudioPlaybackBlocked(false);
     }
   }, []);
@@ -3952,8 +4025,17 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [activeRoomId, unlockAudioPlayback]);
 
   const attachRemoteAudioElement = useCallback(
-    (elementKey: string, stream: MediaStream) => {
+    (elementKey: string, stream: MediaStream, expectedSessionSeq?: number) => {
       if (typeof document === 'undefined') return;
+      const sessionSeq = expectedSessionSeq ?? roomSessionSeqRef.current;
+      if (!activeRoomIdRef.current || roomSessionSeqRef.current !== sessionSeq) {
+        stream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {}
+        });
+        return;
+      }
       let audioEl = audioElementsRef.current.get(elementKey);
       if (!audioEl) {
         audioEl = document.createElement('audio');
@@ -3971,11 +4053,43 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       audioEl.volume = Math.max(0, Math.min(1, vol));
       audioEl.srcObject = stream;
       const currentEl = audioEl;
+      const isStale = () =>
+        !activeRoomIdRef.current ||
+        roomSessionSeqRef.current !== sessionSeq ||
+        audioElementsRef.current.get(elementKey) !== currentEl ||
+        currentEl.srcObject !== stream;
       void (async () => {
         await applyAudioSinkIdAsync(currentEl, selectedAudioOutputDeviceIdRef.current);
-        if (currentEl.srcObject !== stream) return;
+        if (isStale()) {
+          if (
+            !activeRoomIdRef.current ||
+            roomSessionSeqRef.current !== sessionSeq ||
+            audioElementsRef.current.get(elementKey) !== currentEl
+          ) {
+            try {
+              currentEl.pause();
+              currentEl.muted = true;
+              currentEl.srcObject = null;
+            } catch {}
+          }
+          return;
+        }
         try {
           await currentEl.play();
+          if (isStale()) {
+            if (
+              !activeRoomIdRef.current ||
+              roomSessionSeqRef.current !== sessionSeq ||
+              audioElementsRef.current.get(elementKey) !== currentEl
+            ) {
+              try {
+                currentEl.pause();
+                currentEl.muted = true;
+                currentEl.srcObject = null;
+              } catch {}
+            }
+            return;
+          }
           const anyStillPaused = Array.from(audioElementsRef.current.values()).some(
             (el) => Boolean(el.srcObject && el.paused)
           );
@@ -3984,7 +4098,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         } catch (err) {
           console.warn('[Meeting] Remote audio play blocked/failed:', err);
-          setAudioPlaybackBlocked(true);
+          if (
+            activeRoomIdRef.current &&
+            roomSessionSeqRef.current === sessionSeq &&
+            audioElementsRef.current.get(elementKey) === currentEl
+          ) {
+            setAudioPlaybackBlocked(true);
+          }
         }
       })();
     },
@@ -4012,7 +4132,15 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Lazy-create or recreate the dedicated Publish PeerConnection (sessionId created atomically via init-and-add-tracks)
   const ensurePublishPc = useCallback(
-    async (forceRecreate = false): Promise<{ pc: RTCPeerConnection; existingSessionId: string | null }> => {
+    async (
+      forceRecreate = false,
+      expectedSessionSeq?: number
+    ): Promise<{ pc: RTCPeerConnection; existingSessionId: string | null } | null> => {
+      const sessionSeq = expectedSessionSeq ?? roomSessionSeqRef.current;
+      if (!activeRoomIdRef.current || roomSessionSeqRef.current !== sessionSeq) {
+        return null;
+      }
+
       const existingPc = pubPcRef.current;
       const existingSessionId = pubSessionIdRef.current;
       const isHealthy =
@@ -4027,10 +4155,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       if (existingPc) {
-        try {
-          existingPc.oniceconnectionstatechange = null;
-          existingPc.close();
-        } catch {}
+        disposePeerConnection(existingPc);
       }
       pubPcRef.current = null;
       pubSessionIdRef.current = null;
@@ -4039,60 +4164,87 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       localTracksMetaRef.current = {};
 
       const iceServers = await getCachedIceServers();
+      if (!activeRoomIdRef.current || roomSessionSeqRef.current !== sessionSeq) {
+        return null;
+      }
+
       const pc = new RTCPeerConnection({
         iceServers,
         bundlePolicy: 'max-bundle',
       });
+      activePeerConnectionsRef.current.add(pc);
       pc.oniceconnectionstatechange = () => {
+        if (
+          !activeRoomIdRef.current ||
+          roomSessionSeqRef.current !== sessionSeq ||
+          pubPcRef.current !== pc
+        ) {
+          return;
+        }
         const state = pc.iceConnectionState;
         if (state === 'connected' || state === 'completed') {
           setConnectionState('connected');
         } else if (state === 'disconnected') {
           setConnectionState('reconnecting');
         } else if (state === 'failed') {
-          if (pubPcRef.current === pc) {
-            console.warn('[Meeting/SFU] Publish ICE failed — scheduling reconnect...');
-            try {
-              pc.oniceconnectionstatechange = null;
-              pc.close();
-            } catch {}
-            pubPcRef.current = null;
-            pubSessionIdRef.current = null;
-            localTracksMetaRef.current = {};
-            localTransceiversRef.current = {};
-            pubExtmapRef.current.clear();
-            isPublishingInitialRef.current = false;
-            setConnectionState('reconnecting');
-            if (pubRetryTimerRef.current) clearTimeout(pubRetryTimerRef.current);
-            pubRetryTimerRef.current = setTimeout(() => {
-              pubRetryTimerRef.current = null;
-              if (activeRoomIdRef.current && hasRemotePeersRef.current) {
-                setPubRetryNonce((n) => n + 1);
-              }
-            }, 1200);
-          }
+          console.warn('[Meeting/SFU] Publish ICE failed — scheduling reconnect...');
+          disposePeerConnection(pc);
+          pubPcRef.current = null;
+          pubSessionIdRef.current = null;
+          localTracksMetaRef.current = {};
+          localTransceiversRef.current = {};
+          pubExtmapRef.current.clear();
+          isPublishingInitialRef.current = false;
+          setConnectionState('reconnecting');
+          if (pubRetryTimerRef.current) clearTimeout(pubRetryTimerRef.current);
+          pubRetryTimerRef.current = setTimeout(() => {
+            pubRetryTimerRef.current = null;
+            if (
+              activeRoomIdRef.current &&
+              hasRemotePeersRef.current &&
+              roomSessionSeqRef.current === sessionSeq
+            ) {
+              setPubRetryNonce((n) => n + 1);
+            }
+          }, 1200);
         }
       };
 
       pubPcRef.current = pc;
       return { pc, existingSessionId: null };
     },
-    [getCachedIceServers]
+    [getCachedIceServers, disposePeerConnection]
   );
 
   // Create a brand-new Subscribe RTCPeerConnection bound to its own isolated midMap
   // so seamless swaps (e.g. when a peer starts Screen Share / Camera) never collide with the old PC.
   const createSubscribePcInstance = useCallback(
     async (
-      midMap: Map<string, { peerId: string; trackName: string; kind: MeetingPublishedTrack['kind'] }>
-    ): Promise<RTCPeerConnection> => {
+      midMap: Map<string, { peerId: string; trackName: string; kind: MeetingPublishedTrack['kind'] }>,
+      expectedSessionSeq: number
+    ): Promise<RTCPeerConnection | null> => {
       const iceServers = await getCachedIceServers();
+      if (!activeRoomIdRef.current || roomSessionSeqRef.current !== expectedSessionSeq) {
+        return null;
+      }
+
       const subPc = new RTCPeerConnection({
         iceServers,
         bundlePolicy: 'max-bundle',
       });
+      activePeerConnectionsRef.current.add(subPc);
 
       subPc.ontrack = (event) => {
+        if (
+          !activeRoomIdRef.current ||
+          roomSessionSeqRef.current !== expectedSessionSeq ||
+          subPcRef.current !== subPc
+        ) {
+          try {
+            event.track.stop();
+          } catch {}
+          return;
+        }
         const mid = event.transceiver?.mid ? String(event.transceiver.mid) : '';
         const meta = mid ? midMap.get(mid) : undefined;
         if (!meta) return;
@@ -4108,13 +4260,17 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           // Dedicated 1-track MediaStream for remote mic voice
           const audioStream = new MediaStream([event.track]);
           existing.audioStream = audioStream;
-          attachRemoteAudioElement(meta.peerId, audioStream);
+          attachRemoteAudioElement(meta.peerId, audioStream, expectedSessionSeq);
           registerAudioStreamForMixerAndMeter(meta.peerId, audioStream);
         } else if (meta.kind === 'screen-audio') {
           // Dedicated 1-track <audio> element + dedicated Web Audio mixer node so Chromium's
           // single-track-per-MediaStreamAudioSourceNode rule NEVER drops shared tab/app audio!
           const screenAudioStream = new MediaStream([event.track]);
-          attachRemoteAudioElement(`${meta.peerId}::screen-audio`, screenAudioStream);
+          attachRemoteAudioElement(
+            `${meta.peerId}::screen-audio`,
+            screenAudioStream,
+            expectedSessionSeq
+          );
           attachAuxiliaryAudioToMixer(`remote-screen-audio::${meta.peerId}`, event.track);
         } else if (meta.kind === 'screen-video') {
           existing.screenStream = new MediaStream([event.track]);
@@ -4126,8 +4282,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setRemoteMediaMap({ ...remoteMediaRef.current });
 
         event.track.onended = () => {
-          // Ignore track end events coming from a superseded / closed PeerConnection
-          if (subPcRef.current !== subPc) return;
+          // Ignore track end events coming from a superseded / closed PeerConnection or past room session
+          if (
+            !activeRoomIdRef.current ||
+            roomSessionSeqRef.current !== expectedSessionSeq ||
+            subPcRef.current !== subPc
+          ) {
+            return;
+          }
           const cur = remoteMediaRef.current[meta.peerId];
           if (!cur) return;
           if (meta.kind === 'screen-video') {
@@ -4148,6 +4310,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             if (screenEl) {
               try {
                 screenEl.pause();
+                screenEl.muted = true;
                 screenEl.srcObject = null;
               } catch {}
               audioElementsRef.current.delete(`${meta.peerId}::screen-audio`);
@@ -4169,6 +4332,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               if (micEl) {
                 try {
                   micEl.pause();
+                  micEl.muted = true;
                   micEl.srcObject = null;
                 } catch {}
                 audioElementsRef.current.delete(meta.peerId);
@@ -4183,13 +4347,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       subPc.oniceconnectionstatechange = () => {
         const state = subPc.iceConnectionState;
         if (state === 'failed') {
-          if (subPcRef.current === subPc) {
+          if (
+            activeRoomIdRef.current &&
+            roomSessionSeqRef.current === expectedSessionSeq &&
+            subPcRef.current === subPc
+          ) {
             console.warn('[Meeting/SFU] Subscribe ICE failed — scheduling reconnect...');
-            try {
-              subPc.ontrack = null;
-              subPc.oniceconnectionstatechange = null;
-              subPc.close();
-            } catch {}
+            disposePeerConnection(subPc);
             subPcRef.current = null;
             subSessionIdRef.current = null;
             subscribedTrackKeysRef.current.clear();
@@ -4198,7 +4362,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             if (subRetryTimerRef.current) clearTimeout(subRetryTimerRef.current);
             subRetryTimerRef.current = setTimeout(() => {
               subRetryTimerRef.current = null;
-              if (activeRoomIdRef.current) {
+              if (activeRoomIdRef.current && roomSessionSeqRef.current === expectedSessionSeq) {
                 setSubRetryNonce((n) => n + 1);
               }
             }, 1200);
@@ -4210,6 +4374,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     },
     [
       getCachedIceServers,
+      disposePeerConnection,
       attachRemoteAudioElement,
       registerAudioStreamForMixerAndMeter,
       attachAuxiliaryAudioToMixer,
@@ -4229,12 +4394,29 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         maxBitrate?: number;
       }>
     ) => {
+      const sessionSeq = roomSessionSeqRef.current;
       await enqueuePubOp(async () => {
-        if (!activeRoomIdRef.current || !myPeerIdRef.current || items.length === 0) return;
+        const isPubStale = () =>
+          !activeRoomIdRef.current ||
+          !myPeerIdRef.current ||
+          roomSessionSeqRef.current !== sessionSeq;
+
+        if (isPubStale() || items.length === 0) return;
         if (!hasRemotePeersRef.current) return;
 
         const doPublish = async (forceFresh: boolean) => {
-          const { pc, existingSessionId } = await ensurePublishPc(forceFresh);
+          const ensured = await ensurePublishPc(forceFresh, sessionSeq);
+          if (!ensured || isPubStale()) {
+            if (ensured) {
+              disposePeerConnection(ensured.pc);
+              if (pubPcRef.current === ensured.pc) {
+                pubPcRef.current = null;
+                pubSessionIdRef.current = null;
+              }
+            }
+            return;
+          }
+          const { pc, existingSessionId } = ensured;
           const isNewSession = !existingSessionId;
 
           const added: Array<{
@@ -4255,8 +4437,24 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
 
           const offer = await pc.createOffer();
+          if (isPubStale()) {
+            disposePeerConnection(pc);
+            if (pubPcRef.current === pc) {
+              pubPcRef.current = null;
+              pubSessionIdRef.current = null;
+            }
+            return;
+          }
           const safeOfferSdp = sanitizeSdpExtmaps(offer.sdp || '', pubExtmapRef.current);
           await pc.setLocalDescription({ type: offer.type, sdp: safeOfferSdp });
+          if (isPubStale()) {
+            disposePeerConnection(pc);
+            if (pubPcRef.current === pc) {
+              pubPcRef.current = null;
+              pubSessionIdRef.current = null;
+            }
+            return;
+          }
 
           const tracksPayload = added.map((a) => ({
             location: 'local',
@@ -4286,6 +4484,29 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
                   }
             );
 
+            if (isPubStale()) {
+              if (isNewSession && res?.sessionId) {
+                const staleMids = tracksPayload
+                  .map((t) => t.mid)
+                  .filter((m): m is string => Boolean(m))
+                  .map((mid) => ({ mid }));
+                if (staleMids.length > 0) {
+                  callSfuApi({
+                    action: 'close-tracks',
+                    sessionId: String(res.sessionId),
+                    tracks: staleMids,
+                    force: true,
+                  }).catch(() => {});
+                }
+              }
+              disposePeerConnection(pc);
+              if (pubPcRef.current === pc) {
+                pubPcRef.current = null;
+                pubSessionIdRef.current = null;
+              }
+              return;
+            }
+
             if (isNewSession && res?.sessionId) {
               pubSessionIdRef.current = String(res.sessionId);
             }
@@ -4301,6 +4522,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
                   sdp: safeAnswerSdp,
                 })
               );
+              if (isPubStale()) {
+                disposePeerConnection(pc);
+                if (pubPcRef.current === pc) {
+                  pubPcRef.current = null;
+                  pubSessionIdRef.current = null;
+                }
+                return;
+              }
             }
 
             // Apply bitrate caps for bandwidth efficiency (protecting the 1,000 GB free allowance)
@@ -4325,6 +4554,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
             syncLocalTracksToFirebase();
           } catch (err) {
+            if (isPubStale()) {
+              disposePeerConnection(pc);
+              if (pubPcRef.current === pc) {
+                pubPcRef.current = null;
+                pubSessionIdRef.current = null;
+              }
+              return;
+            }
             // If our publish session timed out on Cloudflare (HTTP 410), recreate and retry once
             if (!isNewSession && isSfuSessionGoneError(err)) {
               await doPublish(true);
@@ -4337,7 +4574,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         await doPublish(false);
       });
     },
-    [enqueuePubOp, ensurePublishPc, syncLocalTracksToFirebase]
+    [enqueuePubOp, ensurePublishPc, disposePeerConnection, syncLocalTracksToFirebase]
   );
 
   // Unpublish local tracks cleanly from Cloudflare SFU (using force: true avoids extra SDP churn)
@@ -4399,18 +4636,11 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     if (pubPcRef.current) {
-      try {
-        pubPcRef.current.oniceconnectionstatechange = null;
-        pubPcRef.current.close();
-      } catch {}
+      disposePeerConnection(pubPcRef.current);
       pubPcRef.current = null;
     }
     if (subPcRef.current) {
-      try {
-        subPcRef.current.ontrack = null;
-        subPcRef.current.oniceconnectionstatechange = null;
-        subPcRef.current.close();
-      } catch {}
+      disposePeerConnection(subPcRef.current);
       subPcRef.current = null;
     }
 
@@ -4437,7 +4667,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         tracks: null,
       }).catch(() => {});
     }
-  }, []);
+  }, [disposePeerConnection]);
 
   // Auto-manage SFU transmission lifecycle based on whether other participants are present:
   // - 0 other peers -> stop SFU upload/download after 3s grace (0 bandwidth consumed!)
@@ -4824,9 +5054,15 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const subscribeBatch = async (
       batchItems: SubItem[],
       forceFreshSub: boolean,
-      allowSplitFallback: boolean
+      allowSplitFallback: boolean,
+      sessionSeq: number
     ): Promise<void> => {
-      if (!activeRoomIdRef.current || !myPeerIdRef.current || batchItems.length === 0) return;
+      const isSessionStale = () =>
+        !activeRoomIdRef.current ||
+        !myPeerIdRef.current ||
+        roomSessionSeqRef.current !== sessionSeq;
+
+      if (isSessionStale() || batchItems.length === 0) return;
 
       const existingPc = subPcRef.current;
       const existingSessionId = subSessionIdRef.current;
@@ -4858,8 +5094,17 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const workingExtmap = useFreshSession ? new Map<number, string>() : subExtmapRef.current;
 
       const livePc = useFreshSession
-        ? await createSubscribePcInstance(workingMidMap)
+        ? await createSubscribePcInstance(workingMidMap, sessionSeq)
         : existingPc!;
+
+      if (!livePc || isSessionStale()) {
+        if (useFreshSession && livePc) {
+          disposePeerConnection(livePc);
+        }
+        return;
+      }
+
+      const prevPcToClose = useFreshSession ? existingPc : null;
 
       try {
         const res = await callSfuApi(
@@ -4882,6 +5127,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 })),
               }
         );
+
+        if (isSessionStale()) {
+          if (useFreshSession && livePc !== existingPc) {
+            disposePeerConnection(livePc);
+          }
+          return;
+        }
 
         const activeSessionId = useFreshSession
           ? String(res?.sessionId || '')
@@ -4918,13 +5170,23 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
 
         // Promote fresh PC right before setRemoteDescription so its ontrack events are authoritative
-        const prevPcToClose = useFreshSession ? existingPc : null;
         if (useFreshSession) {
           subPcRef.current = livePc;
           subSessionIdRef.current = activeSessionId;
           subExtmapRef.current = workingExtmap;
           midToRemoteMetaRef.current = workingMidMap;
         }
+
+        const cleanupAfterStaleSwap = () => {
+          disposePeerConnection(livePc);
+          if (subPcRef.current === livePc) {
+            subPcRef.current = null;
+            subSessionIdRef.current = null;
+          }
+          if (prevPcToClose && prevPcToClose !== livePc) {
+            disposePeerConnection(prevPcToClose);
+          }
+        };
 
         if (res?.requiresImmediateRenegotiation && res?.sessionDescription?.sdp && activeSessionId) {
           const safeRemoteOfferSdp = sanitizeSdpExtmaps(
@@ -4937,8 +5199,20 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               sdp: safeRemoteOfferSdp,
             })
           );
+          if (isSessionStale()) {
+            cleanupAfterStaleSwap();
+            return;
+          }
           const answer = await livePc.createAnswer();
+          if (isSessionStale()) {
+            cleanupAfterStaleSwap();
+            return;
+          }
           await livePc.setLocalDescription(answer);
+          if (isSessionStale()) {
+            cleanupAfterStaleSwap();
+            return;
+          }
           await callSfuApi({
             action: 'renegotiate',
             sessionId: activeSessionId,
@@ -4947,39 +5221,45 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               sdp: answer.sdp,
             },
           });
+          if (isSessionStale()) {
+            cleanupAfterStaleSwap();
+            return;
+          }
         }
 
         // Now cleanly retire the superseded old Subscribe PC after fresh PC is live
         if (prevPcToClose && prevPcToClose !== livePc) {
-          try {
-            prevPcToClose.ontrack = null;
-            prevPcToClose.oniceconnectionstatechange = null;
-            prevPcToClose.close();
-          } catch {}
+          disposePeerConnection(prevPcToClose);
         }
 
-        if (needsDelayedRetry) {
+        if (needsDelayedRetry && !isSessionStale()) {
           if (subRetryTimerRef.current) clearTimeout(subRetryTimerRef.current);
           subRetryTimerRef.current = setTimeout(() => {
             subRetryTimerRef.current = null;
-            setSubRetryNonce((n) => n + 1);
+            if (activeRoomIdRef.current && roomSessionSeqRef.current === sessionSeq) {
+              setSubRetryNonce((n) => n + 1);
+            }
           }, 1200);
         }
       } catch (err) {
         if (useFreshSession && livePc !== existingPc) {
-          try {
-            livePc.ontrack = null;
-            livePc.close();
-          } catch {}
+          disposePeerConnection(livePc);
           if (subPcRef.current === livePc) {
-            subPcRef.current = existingPc;
-            subSessionIdRef.current = existingSessionId;
+            subPcRef.current = isSessionStale() ? null : existingPc;
+            subSessionIdRef.current = isSessionStale() ? null : existingSessionId;
           }
+        }
+
+        if (isSessionStale()) {
+          if (prevPcToClose && prevPcToClose !== livePc) {
+            disposePeerConnection(prevPcToClose);
+          }
+          return;
         }
 
         if (!useFreshSession) {
           // Existing subPc failed (HTTP 410 or SDP/BUNDLE negotiation error): retry immediately with fresh PC
-          await subscribeBatch(batchItems, true, allowSplitFallback);
+          await subscribeBatch(batchItems, true, allowSplitFallback, sessionSeq);
           return;
         }
 
@@ -4994,7 +5274,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             });
             if (byPeer.size > 1) {
               for (const singlePeerItems of byPeer.values()) {
-                await subscribeBatch(singlePeerItems, false, false);
+                if (isSessionStale()) return;
+                await subscribeBatch(singlePeerItems, false, false, sessionSeq);
               }
               return;
             }
@@ -5008,22 +5289,33 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (subRetryTimerRef.current) clearTimeout(subRetryTimerRef.current);
         subRetryTimerRef.current = setTimeout(() => {
           subRetryTimerRef.current = null;
-          setSubRetryNonce((n) => n + 1);
+          if (activeRoomIdRef.current && roomSessionSeqRef.current === sessionSeq) {
+            setSubRetryNonce((n) => n + 1);
+          }
         }, 1500);
         console.warn('[Meeting/SFU] Remote subscribe failed:', err);
       }
     };
 
     // Coalesce rapid track announcements (220ms) into ONE single batched Vercel API call
+    const scheduledSessionSeq = roomSessionSeqRef.current;
     if (subBatchTimerRef.current) {
       clearTimeout(subBatchTimerRef.current);
     }
     subBatchTimerRef.current = setTimeout(() => {
       subBatchTimerRef.current = null;
+      if (
+        !activeRoomIdRef.current ||
+        !myPeerIdRef.current ||
+        roomSessionSeqRef.current !== scheduledSessionSeq
+      ) {
+        pendingSubItemsRef.current = [];
+        return;
+      }
       const batch = pendingSubItemsRef.current.splice(0, pendingSubItemsRef.current.length);
       if (batch.length === 0) return;
       enqueueSubOp(async () => {
-        await subscribeBatch(batch, false, true);
+        await subscribeBatch(batch, false, true, scheduledSessionSeq);
       });
     }, 220);
   }, [
@@ -5034,6 +5326,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     currentUser?.account,
     enqueueSubOp,
     createSubscribePcInstance,
+    disposePeerConnection,
     unregisterAudioStreamForPeer,
   ]);
 
@@ -5123,8 +5416,21 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const scheduleDecision = options?.scheduleDecision ?? 'auto';
     stopLocalRecording();
 
+    // Immediately invalidate the current room session and cut ALL WebRTC + remote audio
+    // synchronously BEFORE any async await (AI recorder flush / Firebase remove) so zero ghost audio can linger.
+    roomSessionSeqRef.current += 1;
+
     const leavingRoomId = activeRoomIdRef.current;
     const leavingPeerId = myPeerIdRef.current;
+    const closingPubSid = pubSessionIdRef.current;
+    const closingMids = Object.values(localTransceiversRef.current)
+      .map((tx) => tx?.mid)
+      .filter((m): m is string => Boolean(m))
+      .map((mid) => ({ mid }));
+    const remainingOtherPeersCount = Object.keys(activeParticipantsByPeerRef.current || {}).filter(
+      (peerKey) => peerKey !== leavingPeerId
+    ).length;
+    const myPeerObj = leavingPeerId ? activeParticipantsByPeerRef.current?.[leavingPeerId] : undefined;
     const hadAiRecording = Boolean(
       aiAudioRecorderRef.current ||
         aiAudioSegmentsRef.current.length > 0 ||
@@ -5134,29 +5440,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       ([peerKey, peer]) => peerKey !== leavingPeerId && Boolean(peer?.isAiRecording)
     ).length;
 
-    let leaveDraftSnapshot: PendingAiMeetingDraft | null = null;
-    if (hadAiRecording) {
-      await stopAiAudioCapture().catch(() => {});
-      if (leavingRoomId) {
-        leaveDraftSnapshot = buildCurrentAiDraftSnapshotRef.current?.(false) || null;
-        if (leaveDraftSnapshot && leaveDraftSnapshot.segments.length > 0) {
-          if (otherAiRecordersCount === 0) {
-            void savePendingMeetingDraft(leaveDraftSnapshot);
-          } else {
-            void deletePendingMeetingDraft(leaveDraftSnapshot.id);
-            leaveDraftSnapshot = null;
-          }
-        } else {
-          leaveDraftSnapshot = null;
-        }
-      }
-    } else {
-      void stopAiAudioCapture();
-    }
-
-    setSoloWaitPrompt(null);
-    setLeaveScheduleConfirm(null);
-    setSoloWaitCycle(0);
+    activeRoomIdRef.current = null;
+    myPeerIdRef.current = null;
+    isJoiningRef.current = false;
+    hasConfirmedPresenceRef.current = false;
+    hasRemotePeersRef.current = false;
+    pubSessionIdRef.current = null;
+    subSessionIdRef.current = null;
 
     if (heartbeatIntervalRef.current) {
       clearInterval(heartbeatIntervalRef.current);
@@ -5219,11 +5509,6 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     // Explicitly close published tracks on Cloudflare SFU immediately so zero server resources linger
-    const closingPubSid = pubSessionIdRef.current;
-    const closingMids = Object.values(localTransceiversRef.current)
-      .map((tx) => tx?.mid)
-      .filter((m): m is string => Boolean(m))
-      .map((mid) => ({ mid }));
     if (closingPubSid && closingMids.length > 0) {
       callSfuApi({
         action: 'close-tracks',
@@ -5233,28 +5518,49 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }).catch(() => {});
     }
 
-    const rId = activeRoomIdRef.current;
-    const pId = myPeerIdRef.current;
-    const remainingOtherPeersCount = Object.keys(activeParticipantsByPeerRef.current || {}).filter(
-      (peerKey) => peerKey !== pId
-    ).length;
+    // Instant 0ms remote silence: dispose every tracked RTCPeerConnection and clear every <audio> element
+    closeAllTrackedPeerConnections();
+    clearAllRemoteAudioElements();
+    pubExtmapRef.current.clear();
+    subExtmapRef.current.clear();
+    subscribedTrackKeysRef.current.clear();
+    midToRemoteMetaRef.current.clear();
+    remoteMediaRef.current = {};
+    setRemoteMediaMap({});
+    setSpeakingPeerIds(new Set());
+    setAudioPlaybackBlocked(false);
 
-    activeRoomIdRef.current = null;
-    myPeerIdRef.current = null;
-    isJoiningRef.current = false;
-    hasConfirmedPresenceRef.current = false;
-    hasRemotePeersRef.current = false;
-    pubSessionIdRef.current = null;
-    subSessionIdRef.current = null;
+    let leaveDraftSnapshot: PendingAiMeetingDraft | null = null;
+    if (hadAiRecording) {
+      await stopAiAudioCapture().catch(() => {});
+      if (leavingRoomId) {
+        leaveDraftSnapshot = buildCurrentAiDraftSnapshotRef.current?.(false) || null;
+        if (leaveDraftSnapshot && leaveDraftSnapshot.segments.length > 0) {
+          if (otherAiRecordersCount === 0) {
+            void savePendingMeetingDraft(leaveDraftSnapshot);
+          } else {
+            void deletePendingMeetingDraft(leaveDraftSnapshot.id);
+            leaveDraftSnapshot = null;
+          }
+        } else {
+          leaveDraftSnapshot = null;
+        }
+      }
+    } else {
+      void stopAiAudioCapture();
+    }
 
-    if (rId && pId) {
+    setSoloWaitPrompt(null);
+    setLeaveScheduleConfirm(null);
+    setSoloWaitCycle(0);
+
+    if (leavingRoomId && leavingPeerId) {
       const leaveNow = Date.now();
-      const myPeerObj = activeParticipantsByPeerRef.current?.[pId];
       const activeSched =
-        getActiveScheduleForRoom(rId, schedulesRef.current, leaveNow) ||
+        getActiveScheduleForRoom(leavingRoomId, schedulesRef.current, leaveNow) ||
         (scheduleDecision !== 'auto'
           ? getBookedWaitingScheduleForRoom(
-              rId,
+              leavingRoomId,
               schedulesRef.current,
               leaveNow,
               BOOKED_EARLY_WAIT_MINUTES
@@ -5263,19 +5569,21 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const toSafeKey = (acc: string) => acc.trim().toLowerCase().replace(/[.#$/\[\]]/g, '_');
 
       try {
-        await remove(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`));
+        await remove(
+          ref(database, `${MEETINGS_ROOT_NODE}/rooms/${leavingRoomId}/participants/${leavingPeerId}`)
+        );
       } catch {}
 
       // Auto-close the collaborative whiteboard once the last participant leaves the room
       // or when the user currently presenting/sharing the whiteboard leaves the room.
       if (remainingOtherPeersCount === 0) {
-        update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/whiteboardMeta`), {
+        update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${leavingRoomId}/whiteboardMeta`), {
           isOpen: false,
           updatedAt: leaveNow,
         }).catch(() => {});
       } else if (currentUser?.account) {
         const myAccLower = currentUser.account.trim().toLowerCase();
-        get(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/whiteboardMeta`))
+        get(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${leavingRoomId}/whiteboardMeta`))
           .then((snap) => {
             const meta = snap.val() as MeetingWhiteboardMeta | null;
             if (
@@ -5283,7 +5591,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               meta.openedByAccount?.trim().toLowerCase() === myAccLower
             ) {
               return update(
-                ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/whiteboardMeta`),
+                ref(database, `${MEETINGS_ROOT_NODE}/rooms/${leavingRoomId}/whiteboardMeta`),
                 {
                   isOpen: false,
                   updatedAt: Date.now(),
@@ -5469,22 +5777,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }
 
-    if (pubPcRef.current) {
-      try {
-        pubPcRef.current.oniceconnectionstatechange = null;
-        pubPcRef.current.close();
-      } catch {}
-      pubPcRef.current = null;
-    }
-
-    if (subPcRef.current) {
-      try {
-        subPcRef.current.ontrack = null;
-        subPcRef.current.oniceconnectionstatechange = null;
-        subPcRef.current.close();
-      } catch {}
-      subPcRef.current = null;
-    }
+    closeAllTrackedPeerConnections();
 
     stopMicTest();
     if (rnnoiseNodeRef.current) {
@@ -5526,9 +5819,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       localCameraStreamRef.current = null;
     }
 
-    Array.from(audioElementsRef.current.keys()).forEach((pid) => {
-      unregisterAudioStreamForPeer(pid);
-    });
+    clearAllRemoteAudioElements();
     if (audioContextRef.current) {
       try {
         await audioContextRef.current.close();
@@ -5570,7 +5861,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setHasCapturedAiAudio(false);
     setPeerVolumes({});
     setLocallyMutedPeers({});
-    if (rId && !isSpeakerMutedRef.current) {
+    if (leavingRoomId && !isSpeakerMutedRef.current) {
       playMeetingLeaveSound();
     }
     prevHandRaisedPeersRef.current = new Set();
@@ -5590,7 +5881,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [
     stopLocalRecording,
     stopAiAudioCapture,
-    unregisterAudioStreamForPeer,
+    closeAllTrackedPeerConnections,
+    clearAllRemoteAudioElements,
     buildFinalizedAttendeesUpdates,
     createAutoMeetingTasksIfEnabled,
   ]);
@@ -5689,6 +5981,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Clean up on tab close AND on React unmount / Next.js Fast Refresh so old PCs & Firebase presence never leak
   useEffect(() => {
     const teardownOnExit = () => {
+      roomSessionSeqRef.current += 1;
       const rId = activeRoomIdRef.current;
       const pId = myPeerIdRef.current;
       if (heartbeatIntervalRef.current) {
@@ -5741,6 +6034,15 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         clearTimeout(soloWaitPromptTimeoutRef.current);
         soloWaitPromptTimeoutRef.current = null;
       }
+      if (subBatchTimerRef.current) {
+        clearTimeout(subBatchTimerRef.current);
+        subBatchTimerRef.current = null;
+      }
+      if (subRetryTimerRef.current) {
+        clearTimeout(subRetryTimerRef.current);
+        subRetryTimerRef.current = null;
+      }
+      pendingSubItemsRef.current = [];
       if (pubRetryTimerRef.current) {
         clearTimeout(pubRetryTimerRef.current);
         pubRetryTimerRef.current = null;
@@ -5778,23 +6080,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (rId && pId) {
         remove(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${rId}/participants/${pId}`)).catch(() => {});
       }
-      try {
-        pubPcRef.current?.close();
-      } catch {}
-      try {
-        subPcRef.current?.close();
-      } catch {}
+      closeAllTrackedPeerConnections();
       rawMicStreamRef.current?.getTracks().forEach((t) => t.stop());
       localAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
       localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
       localCameraStreamRef.current?.getTracks().forEach((t) => t.stop());
-      audioElementsRef.current.forEach((el) => {
-        try {
-          el.pause();
-          el.srcObject = null;
-        } catch {}
-      });
-      audioElementsRef.current.clear();
+      clearAllRemoteAudioElements();
       try {
         audioContextRef.current?.close();
       } catch {}
@@ -5817,7 +6108,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       window.removeEventListener('beforeunload', handleBeforeUnload);
       teardownOnExit();
     };
-  }, []);
+  }, [closeAllTrackedPeerConnections, clearAllRemoteAudioElements]);
 
   // Detect if our active peer was replaced by a newer tab/session of the same account and cleanly disconnect
   useEffect(() => {
@@ -5895,6 +6186,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       hasConfirmedPresenceRef.current = false;
 
       const peerId = `peer-${currentUser.account.toLowerCase().replace(/[^a-z0-9]/g, '')}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const sessionSeq = ++roomSessionSeqRef.current;
       activeRoomIdRef.current = roomId;
       myPeerIdRef.current = peerId;
       setActiveRoomId(roomId);
@@ -5960,7 +6252,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
 
         // Abort safely if unmounted or left room during async setup
-        if (myPeerIdRef.current !== peerId) {
+        if (roomSessionSeqRef.current !== sessionSeq || myPeerIdRef.current !== peerId) {
           isJoiningRef.current = false;
           return false;
         }
@@ -5980,6 +6272,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             createdAt: roomMeta?.createdAt || fallbackRoom?.createdAt || Date.now(),
             updatedAt: Date.now(),
           });
+          if (roomSessionSeqRef.current !== sessionSeq || myPeerIdRef.current !== peerId) {
+            isJoiningRef.current = false;
+            return false;
+          }
         }
 
         // 1. Pre-fetch & cache ICE servers (Cloudflare TURN + STUN).
@@ -5988,7 +6284,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const iceServers = await fetchIceServers();
         iceServersRef.current = iceServers;
 
-        if (myPeerIdRef.current !== peerId) {
+        if (roomSessionSeqRef.current !== sessionSeq || myPeerIdRef.current !== peerId) {
           isJoiningRef.current = false;
           return false;
         }
@@ -6012,8 +6308,11 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
 
         // Abort safely if unmounted or left room while requesting microphone
-        if (myPeerIdRef.current !== peerId) {
+        if (roomSessionSeqRef.current !== sessionSeq || myPeerIdRef.current !== peerId) {
+          rawMicStreamRef.current?.getTracks().forEach((t) => t.stop());
+          rawMicStreamRef.current = null;
           micStream?.getTracks().forEach((t) => t.stop());
+          localAudioStreamRef.current = null;
           isJoiningRef.current = false;
           return false;
         }
@@ -6026,6 +6325,15 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         try {
           await onDisconnect(participantRef).remove();
         } catch {}
+
+        if (roomSessionSeqRef.current !== sessionSeq || myPeerIdRef.current !== peerId) {
+          rawMicStreamRef.current?.getTracks().forEach((t) => t.stop());
+          rawMicStreamRef.current = null;
+          micStream?.getTracks().forEach((t) => t.stop());
+          localAudioStreamRef.current = null;
+          isJoiningRef.current = false;
+          return false;
+        }
 
         const initialParticipant: MeetingParticipant = {
           peerId,
@@ -6045,6 +6353,16 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
         await set(participantRef, initialParticipant);
 
+        if (roomSessionSeqRef.current !== sessionSeq || myPeerIdRef.current !== peerId) {
+          remove(participantRef).catch(() => {});
+          rawMicStreamRef.current?.getTracks().forEach((t) => t.stop());
+          rawMicStreamRef.current = null;
+          localAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
+          localAudioStreamRef.current = null;
+          isJoiningRef.current = false;
+          return false;
+        }
+
         // 4. Mark connected — SFU publish/subscribe activates automatically ONLY when >= 1 other peer is present
         setCallStartedAt(Date.now());
         setConnectionState('connected');
@@ -6056,6 +6374,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         // 6. Start heartbeat & voice-activity detection loop
         heartbeatIntervalRef.current = setInterval(() => {
+          if (roomSessionSeqRef.current !== sessionSeq || !activeRoomIdRef.current) return;
           const rId = activeRoomIdRef.current;
           const pId = myPeerIdRef.current;
           if (!rId || !pId) return;
@@ -6066,6 +6385,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         const dataBuf = new Uint8Array(128);
         speakingIntervalRef.current = setInterval(() => {
+          if (roomSessionSeqRef.current !== sessionSeq || !activeRoomIdRef.current) return;
           const nextSpeaking = new Set<string>();
           analyserMapRef.current.forEach((analyser, pid) => {
             analyser.getByteFrequencyData(dataBuf);
@@ -6117,10 +6437,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       } catch (err: any) {
         isJoiningRef.current = false;
         console.error('[Meeting] Failed to join room:', err);
-        const msg = err?.message || 'Không thể kết nối phòng họp.';
-        setConnectionError(msg);
-        setConnectionState('error');
-        await leaveRoom();
+        if (roomSessionSeqRef.current === sessionSeq) {
+          const msg = err?.message || 'Không thể kết nối phòng họp.';
+          setConnectionError(msg);
+          setConnectionState('error');
+          await leaveRoom();
+        }
         return false;
       }
     },
