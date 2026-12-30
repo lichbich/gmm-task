@@ -13,6 +13,8 @@ import {
   getUserRoleInSpec,
   isUserAdminOrPO,
   isUserDisabled,
+  formatDateOnlyDisplay,
+  normalizeOnboardDate,
   type Task,
 } from '../types/task';
 import {
@@ -50,6 +52,7 @@ import {
 } from 'lucide-react';
 import { UserAvatar } from './common/UserAvatar';
 import { Dropdown } from './common/Dropdown';
+import { DatePicker } from './common/DatePicker';
 import { Modal } from './common/Modal';
 import { SahoTooltip } from './common/SahoTooltip';
 import {
@@ -81,6 +84,7 @@ interface SavedSnapshot {
   telegramAccount: string;
   cccd: string;
   birthDate: string;
+  onboardDate: string;
   bankAccount: string;
   technologies: string;
 }
@@ -124,6 +128,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
   const [userTelegramAccount, setUserTelegramAccount] = useState('');
   const [userCccd, setUserCccd] = useState('');
   const [userBirthDate, setUserBirthDate] = useState('');
+  const [userOnboardDate, setUserOnboardDate] = useState('');
   const [userBankAccount, setUserBankAccount] = useState('');
   const [userTechnologies, setUserTechnologies] = useState('');
 
@@ -144,6 +149,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
       telegramAccount: liveUser.telegramAccount || '',
       cccd: liveUser.cccd || '',
       birthDate: liveUser.birthDate ? String(liveUser.birthDate) : '',
+      onboardDate: normalizeOnboardDate(liveUser.onboardDate),
       bankAccount: liveUser.bankAccount || '',
       technologies: liveUser.technologies || '',
     };
@@ -157,6 +163,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
         userTelegramAccount.trim().replace(/^@+/, '') !== snapshot.telegramAccount ||
         userCccd.trim() !== snapshot.cccd ||
         userBirthDate.trim() !== snapshot.birthDate ||
+        normalizeOnboardDate(userOnboardDate) !== snapshot.onboardDate ||
         userBankAccount.trim() !== snapshot.bankAccount ||
         userTechnologies.trim() !== snapshot.technologies;
     }
@@ -202,6 +209,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
     userTelegramAccount,
     userCccd,
     userBirthDate,
+    userOnboardDate,
     userBankAccount,
     userTechnologies,
     userRole,
@@ -305,6 +313,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
     const initialTelegramAccount = liveUser.telegramAccount || '';
     const initialCccd = liveUser.cccd || '';
     const initialBirthDate = liveUser.birthDate ? String(liveUser.birthDate) : '';
+    const initialOnboardDate = normalizeOnboardDate(liveUser.onboardDate);
     const initialBankAccount = liveUser.bankAccount || '';
     const initialTechnologies = liveUser.technologies || '';
 
@@ -314,6 +323,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
     setUserTelegramAccount(initialTelegramAccount);
     setUserCccd(initialCccd);
     setUserBirthDate(initialBirthDate);
+    setUserOnboardDate(initialOnboardDate);
     setUserBankAccount(initialBankAccount);
     setUserTechnologies(initialTechnologies);
     setIsEditingProfile(Boolean(initialEditMode));
@@ -331,6 +341,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
       telegramAccount: initialTelegramAccount,
       cccd: initialCccd,
       birthDate: initialBirthDate,
+      onboardDate: initialOnboardDate,
       bankAccount: initialBankAccount,
       technologies: initialTechnologies,
     };
@@ -647,6 +658,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
         telegramAccount: cleanTelegramAcc,
         cccd: userCccd.trim(),
         birthDate: userBirthDate.trim(),
+        onboardDate: normalizeOnboardDate(userOnboardDate),
         bankAccount: userBankAccount.trim(),
         technologies: userTechnologies.trim(),
       });
@@ -661,6 +673,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
         telegramAccount: cleanTelegramAcc,
         cccd: userCccd.trim(),
         birthDate: userBirthDate.trim(),
+        onboardDate: normalizeOnboardDate(userOnboardDate),
         bankAccount: userBankAccount.trim(),
         technologies: userTechnologies.trim(),
       };
@@ -1017,6 +1030,21 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
                 </div>
               )}
 
+              {(() => {
+                const effOnboard = normalizeOnboardDate(userOnboardDate || liveUser.onboardDate);
+                if (!effOnboard) return null;
+                return (
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                      Ngày onboard
+                    </div>
+                    <div className="text-[13px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                      {formatDateOnlyDisplay(effOnboard)}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {(userTelegramAccount || liveUser.telegramAccount) && (
                 <div className="min-w-0">
                   <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
@@ -1352,6 +1380,20 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
                       </div>
                     </div>
                   )}
+                  {(() => {
+                    const effOnboard = normalizeOnboardDate(userOnboardDate || liveUser.onboardDate);
+                    if (!effOnboard) return null;
+                    return (
+                      <div>
+                        <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                          <Calendar className="w-3 h-3" /> Ngày onboard
+                        </div>
+                        <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                          {formatDateOnlyDisplay(effOnboard)}
+                        </div>
+                      </div>
+                    );
+                  })()}
                   {(userEmail || liveUser.email) && (
                     <div className="min-w-0">
                       <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
@@ -1510,6 +1552,8 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
                     userCccd.trim() !== (baseUser.cccd || '') ||
                     userBirthDate.trim() !==
                       (baseUser.birthDate ? String(baseUser.birthDate) : '') ||
+                    normalizeOnboardDate(userOnboardDate) !==
+                      normalizeOnboardDate(baseUser.onboardDate) ||
                     userBankAccount.trim() !== (baseUser.bankAccount || '') ||
                     userTechnologies.trim() !== (baseUser.technologies || '');
 
@@ -1519,6 +1563,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
                     setUserEmail(baseUser.email || '');
                     setUserCccd(baseUser.cccd || '');
                     setUserBirthDate(baseUser.birthDate ? String(baseUser.birthDate) : '');
+                    setUserOnboardDate(normalizeOnboardDate(baseUser.onboardDate));
                     setUserBankAccount(baseUser.bankAccount || '');
                     setUserTechnologies(baseUser.technologies || '');
                     setIsEditingProfile(false);
@@ -1566,6 +1611,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
                       if (parsed.email) setUserEmail(parsed.email);
                       if (parsed.cccd) setUserCccd(parsed.cccd);
                       if (parsed.birthDate) setUserBirthDate(parsed.birthDate);
+                      if (parsed.onboardDate) setUserOnboardDate(parsed.onboardDate);
                       if (parsed.bankAccount) setUserBankAccount(parsed.bankAccount);
                       if (parsed.technologies) setUserTechnologies(parsed.technologies);
                       if (parsed.specializations.length > 0)
@@ -1596,6 +1642,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
                         if (parsed.email) setUserEmail(parsed.email);
                         if (parsed.cccd) setUserCccd(parsed.cccd);
                         if (parsed.birthDate) setUserBirthDate(parsed.birthDate);
+                        if (parsed.onboardDate) setUserOnboardDate(parsed.onboardDate);
                         if (parsed.bankAccount) setUserBankAccount(parsed.bankAccount);
                         if (parsed.technologies) setUserTechnologies(parsed.technologies);
                         if (parsed.specializations.length > 0)
@@ -1686,7 +1733,19 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
                   className={`${inputBaseClass} font-mono`}
                 />
               </div>
-              <div className="sm:col-span-2">
+              <div>
+                <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                  Ngày onboard
+                </label>
+                <DatePicker
+                  value={userOnboardDate}
+                  onChange={setUserOnboardDate}
+                  placeholder="Chọn ngày onboard..."
+                  size="lg"
+                  buttonClassName="h-[38px] text-[13px]"
+                />
+              </div>
+              <div>
                 <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
                   Tài khoản ngân hàng thụ hưởng
                 </label>

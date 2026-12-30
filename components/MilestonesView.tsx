@@ -26,6 +26,7 @@ import {
   getTodayDateOnlyString,
 } from '../types/task';
 import { TaskModal } from './TaskModal';
+import { roundEffortStat } from '../lib/taskEffortHelper';
 import { TaskDetailModal } from './TaskDetailModal';
 import { TaskDiscussionModal } from './TaskDiscussionModal';
 import { TicketDetailModal } from './TicketDetailModal';
@@ -1879,12 +1880,12 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
     );
     const doneTasks = allMsTasks.filter((t) => isTaskDoneInMilestone(t));
     const activeTasksCount = allMsTasks.length - doneTasks.length;
-    const totalEffort = allMsTasks.reduce((sum, t) => sum + (t.estimatedEffort || 0), 0);
+    const totalEffort = roundEffortStat(allMsTasks.reduce((sum, t) => sum + (t.estimatedEffort || 0), 0));
     const pctDone = allMsTasks.length > 0 ? Math.round((doneTasks.length / allMsTasks.length) * 100) : 0;
 
     const adhocDone = filteredAdhocTasks.filter((t) => isTaskDoneInMilestone(t));
     const adhocActiveCount = filteredAdhocTasks.length - adhocDone.length;
-    const adhocEffort = filteredAdhocTasks.reduce((sum, t) => sum + (t.estimatedEffort || 0), 0);
+    const adhocEffort = roundEffortStat(filteredAdhocTasks.reduce((sum, t) => sum + (t.estimatedEffort || 0), 0));
     const adhocPctDone =
       filteredAdhocTasks.length > 0 ? Math.round((adhocDone.length / filteredAdhocTasks.length) * 100) : 0;
 
@@ -2425,7 +2426,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
               const activeMsTasks = sortActiveTasks(msTasksAll.filter((t) => !isTaskDoneInMilestone(t)));
               const doneMsTasks = msTasksAll.filter((t) => isTaskDoneInMilestone(t));
 
-              const totalHours = msTasksAll.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0);
+              const totalHours = roundEffortStat(msTasksAll.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0));
               const doneCount = doneMsTasks.length;
               const progress = msTasksAll.length > 0 ? Math.round((doneCount / msTasksAll.length) * 100) : 0;
               const isEditing = editingMilestoneId === ms.id;
@@ -2776,7 +2777,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
                                 Đã hoàn thành ({doneMsTasks.length})
                               </span>
                               <SahoStatusTag variant="success" size="sm">
-                                {doneMsTasks.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0)}h effort
+                                {roundEffortStat(doneMsTasks.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0))}h effort
                               </SahoStatusTag>
                             </div>
 
@@ -2817,7 +2818,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
           filteredAdhocTasks.length > 0
             ? Math.round((adhocDoneTasks.length / filteredAdhocTasks.length) * 100)
             : 0;
-        const adhocTotalEffort = filteredAdhocTasks.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0);
+        const adhocTotalEffort = roundEffortStat(filteredAdhocTasks.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0));
         const visibleAdhocActiveRoot = adhocActiveTasks.filter(
           (t) => !t.subtaskParentId || !adhocActiveTasks.some((p) => p.id === t.subtaskParentId)
         );
@@ -3005,7 +3006,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
                           Đã hoàn thành ({adhocDoneTasks.length})
                         </span>
                         <SahoStatusTag variant="success" size="sm">
-                          {adhocDoneTasks.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0)}h effort
+                          {roundEffortStat(adhocDoneTasks.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0))}h effort
                         </SahoStatusTag>
                       </div>
 

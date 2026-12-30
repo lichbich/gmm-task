@@ -10,7 +10,7 @@ import { TaskShareButton } from './common/TaskShareButton';
 import { TaskSupportersBadge } from './common/TaskSupportersBadge';
 import { FormattedTaskTitle } from './common/FormattedTaskTitle';
 import { stripMarkdownForSearch } from '../lib/textFormattingHelper';
-import { calculateTaskAccumulatedEffort, getTaskForWeekView, getWeeklyHistoryKey, normalizeActivityLogsList } from '../lib/taskEffortHelper';
+import { calculateTaskAccumulatedEffort, getTaskForWeekView, getWeeklyHistoryKey, normalizeActivityLogsList, roundEffortStat } from '../lib/taskEffortHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
 import { resolveTaskDisplayRole } from '../lib/taskPrefixHelper';
 import { readUrlFilterParam, useSyncFilterUrl } from '../lib/sahoUrl';
@@ -998,7 +998,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
 
                         if (accountGroups.length === 0) return null;
 
-                        const roleTotalEffort = Math.round(
+                        const roleTotalEffort = roundEffortStat(
                           accountGroups.reduce((accTotal, [acc, accTasks]) => {
                             return (
                               accTotal +
@@ -1012,8 +1012,8 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                                 );
                               }, 0)
                             );
-                          }, 0) * 100
-                        ) / 100;
+                          }, 0)
+                        );
 
                         const totalRoleTaskCount = accountGroups.reduce((accTotal, [_, accTasks]) => accTotal + accTasks.length, 0);
 
@@ -1362,7 +1362,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
 
                     if (accountGroups.length === 0) return null;
 
-                    const roleTotalEffort = Math.round(
+                    const roleTotalEffort = roundEffortStat(
                       accountGroups.reduce((accTotal, [acc, accTasks]) => {
                         return (
                           accTotal +
@@ -1376,8 +1376,8 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                             );
                           }, 0)
                         );
-                      }, 0) * 100
-                    ) / 100;
+                      }, 0)
+                    );
 
                     const totalRoleTaskCount = accountGroups.reduce((accTotal, [_, accTasks]) => accTotal + accTasks.length, 0);
 

@@ -12,6 +12,7 @@ import { FormattedTaskTitle } from './common/FormattedTaskTitle';
 import { stripMarkdownForSearch } from '../lib/textFormattingHelper';
 import { getWeekDateRangeStr } from './WorkHistoryView';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
+import { roundEffortStat } from '../lib/taskEffortHelper';
 import {
   ClipboardList,
   CalendarPlus,
@@ -337,8 +338,9 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
     });
   }, [tasks, currentUser, roleFilter]);
 
-  const totalNextWeekEffort =
-    Math.round(nextWeekAssignedTasks.reduce((acc, curr) => acc + (curr.estimatedEffort || 0), 0) * 100) / 100;
+  const totalNextWeekEffort = roundEffortStat(
+    nextWeekAssignedTasks.reduce((acc, curr) => acc + (curr.estimatedEffort || 0), 0)
+  );
 
   const handleTransferToNextWeek = (t: Task) => {
     transferTaskToNextWeek(t.id, selectedWeek, nextWeek, selectedYear);
@@ -752,7 +754,7 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
                           {group.tasks.length} task dở
                         </span>
                         <span className="px-2.5 py-1 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold rounded-lg border border-indigo-200 dark:border-indigo-800">
-                          Tổng Effort: <strong className="font-mono">{group.totalHours}h</strong>
+                          Tổng Effort: <strong className="font-mono">{roundEffortStat(group.totalHours)}h</strong>
                         </span>
                         <span className="text-[11px] text-slate-400 font-medium">
                           ({isExpanded ? 'Bấm để thu gọn' : 'Bấm để xem danh sách'})
@@ -1010,7 +1012,7 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
                                 </span>
                               </div>
                               <span className="text-[11px] text-indigo-600 font-bold font-mono">
-                                Tổng Effort Kế Hoạch: {roleTasks.reduce((acc, curr) => acc + (curr.estimatedEffort || 0), 0)}h
+                                Tổng Effort Kế Hoạch: {roundEffortStat(roleTasks.reduce((acc, curr) => acc + (curr.estimatedEffort || 0), 0))}h
                               </span>
                             </div>
                           </td>
@@ -1021,7 +1023,7 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
                           const userObj = users.find((u) => u.account.toLowerCase() === acc.toLowerCase());
                           const displayName = userObj ? userObj.name : acc;
                           const isMe = acc.toLowerCase() === myAcc;
-                          const totalEst = accTasks.reduce((acc, curr) => acc + (curr.estimatedEffort || 0), 0);
+                          const totalEst = roundEffortStat(accTasks.reduce((acc, curr) => acc + (curr.estimatedEffort || 0), 0));
 
                           return (
                             <React.Fragment key={`acc-group-${roleCode}-${acc}`}>
@@ -1245,7 +1247,7 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
                         </span>
                       </div>
                       <span className="text-[11px] text-indigo-600 font-bold font-mono">
-                        {roleTasks.reduce((acc, curr) => acc + (curr.estimatedEffort || 0), 0)}h
+                        {roundEffortStat(roleTasks.reduce((acc, curr) => acc + (curr.estimatedEffort || 0), 0))}h
                       </span>
                     </div>
 
@@ -1255,7 +1257,7 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
                         const userObj = users.find((u) => u.account.toLowerCase() === acc.toLowerCase());
                         const displayName = userObj ? userObj.name : acc;
                         const isMe = acc.toLowerCase() === myAcc;
-                        const totalEst = accTasks.reduce((sum, curr) => sum + (curr.estimatedEffort || 0), 0);
+                        const totalEst = roundEffortStat(accTasks.reduce((sum, curr) => sum + (curr.estimatedEffort || 0), 0));
 
                         return (
                           <div key={`mobile-acc-${roleCode}-${acc}`} className="space-y-2">
@@ -1518,7 +1520,7 @@ export const NextWeekDefineView: React.FC<NextWeekDefineViewProps> = ({ onOpenTa
                           {group.tasks.length} task
                         </span>
                         <span className="px-2.5 py-0.5 rounded-lg text-xs font-mono font-bold bg-white text-slate-700 border border-slate-200 shadow-2xs">
-                          {group.totalEffort}h
+                          {roundEffortStat(group.totalEffort)}h
                         </span>
                       </div>
 

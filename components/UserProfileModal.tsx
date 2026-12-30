@@ -39,6 +39,7 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import { Modal } from './common/Modal';
+import { DatePicker } from './common/DatePicker';
 import { UserAvatar } from './common/UserAvatar';
 import { ActionMenu, type ActionMenuItem } from './common/ActionMenu';
 import { SahoTooltip } from './common/SahoTooltip';
@@ -47,6 +48,8 @@ import {
   buildNormalizedSpecRoles,
   getUserRoleInSpec,
   isUserDisabled,
+  formatDateOnlyDisplay,
+  normalizeOnboardDate,
   type Task,
   type WeeklyAwardSummary,
 } from '../types/task';
@@ -378,6 +381,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const [editTelegramAccount, setEditTelegramAccount] = useState('');
   const [editTechnologies, setEditTechnologies] = useState('');
   const [editBirthDate, setEditBirthDate] = useState('');
+  const [editOnboardDate, setEditOnboardDate] = useState('');
   const [editSpecializations, setEditSpecializations] = useState<string[]>(['BA']);
 
   // Change password states
@@ -438,7 +442,9 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
         editPhone.trim() !== (userRecord?.phone || '') ||
         editTelegramAccount.trim().replace(/^@+/, '') !== (userRecord?.telegramAccount || '') ||
         editTechnologies.trim() !== (userRecord?.technologies || '') ||
-        editBirthDate.trim() !== (userRecord?.birthDate ? String(userRecord.birthDate) : '');
+        editBirthDate.trim() !== (userRecord?.birthDate ? String(userRecord.birthDate) : '') ||
+        (currentUser?.role === 'Admin' &&
+          normalizeOnboardDate(editOnboardDate) !== normalizeOnboardDate(userRecord?.onboardDate));
     } else if (activeTab === 'SECURITY') {
       isDirty =
         currentPassword.trim() !== '' ||
@@ -470,6 +476,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     editTelegramAccount,
     editTechnologies,
     editBirthDate,
+    editOnboardDate,
+    currentUser?.role,
     userRecord,
     currentPassword,
     newPassword,
@@ -705,6 +713,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     setEditTelegramAccount(userRecord.telegramAccount || '');
     setEditTechnologies(userRecord.technologies || '');
     setEditBirthDate(userRecord.birthDate ? String(userRecord.birthDate) : '');
+    setEditOnboardDate(normalizeOnboardDate(userRecord.onboardDate));
     setEditSpecializations(userSpecs);
     setActiveTab('PERSONAL');
     setIsEditingInfo(true);
@@ -744,6 +753,9 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
         telegramAccount: cleanTelegramAcc,
         technologies: editTechnologies.trim(),
         birthDate: editBirthDate.trim(),
+        ...(currentUser?.role === 'Admin'
+          ? { onboardDate: normalizeOnboardDate(editOnboardDate) }
+          : {}),
         specializations: editSpecializations,
         specializationRoles: nextSpecRoles,
         role: nextRole,
@@ -1114,6 +1126,21 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                 </div>
               )}
 
+              {(() => {
+                const effOnboard = normalizeOnboardDate(userRecord.onboardDate);
+                if (!effOnboard) return null;
+                return (
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
+                      Ngày onboard
+                    </div>
+                    <div className="text-[13px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                      {formatDateOnlyDisplay(effOnboard)}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {userRecord.telegramAccount && (
                 <div className="min-w-0">
                   <div className="text-[11px] font-medium text-[#838899] dark:text-slate-400">
@@ -1418,6 +1445,21 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                   </div>
                 )}
 
+                {(() => {
+                  const effOnboard = normalizeOnboardDate(userRecord.onboardDate);
+                  if (!effOnboard) return null;
+                  return (
+                    <div>
+                      <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
+                        <Calendar className="w-3 h-3" /> Ngày onboard
+                      </div>
+                      <div className="text-[13.5px] font-semibold text-[#1D202A] dark:text-slate-100 font-mono tabular-nums">
+                        {formatDateOnlyDisplay(effOnboard)}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {userRecord.email && (
                   <div className="min-w-0">
                     <div className="text-[11.5px] text-[#838899] dark:text-slate-400 mb-0.5 inline-flex items-center gap-1">
@@ -1600,6 +1642,21 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               />
             </div>
 
+            {currentUser?.role === 'Admin' && (
+              <div>
+                <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
+                  Ngày onboard
+                </label>
+                <DatePicker
+                  value={editOnboardDate}
+                  onChange={setEditOnboardDate}
+                  placeholder="Chọn ngày onboard..."
+                  size="lg"
+                  buttonClassName="h-[38px] text-[13px]"
+                />
+              </div>
+            )}
+
             <div>
               <label className="text-[11.5px] font-semibold text-[#5B6070] dark:text-slate-300 block mb-1">
                 Số điện thoại
@@ -1749,7 +1806,10 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                   editPhone.trim() !== (userRecord?.phone || '') ||
                   editTechnologies.trim() !== (userRecord?.technologies || '') ||
                   editBirthDate.trim() !==
-                    (userRecord?.birthDate ? String(userRecord.birthDate) : '');
+                    (userRecord?.birthDate ? String(userRecord.birthDate) : '') ||
+                  (currentUser?.role === 'Admin' &&
+                    normalizeOnboardDate(editOnboardDate) !==
+                      normalizeOnboardDate(userRecord?.onboardDate));
 
                 if (isInfoDirty) {
                   confirmDialog({

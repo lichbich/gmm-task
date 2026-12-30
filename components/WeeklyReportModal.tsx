@@ -10,7 +10,7 @@ import { getWeekDeadline, getWeekSundayNoon } from './WorkHistoryView';
 import { UserAvatar } from './common/UserAvatar';
 import { DatePicker } from './common/DatePicker';
 import { FormattedTaskTitle } from './common/FormattedTaskTitle';
-import { calculateTaskAccumulatedEffort, findWeeklyHistoryEntry, normalizeWeekNumberForYear } from '../lib/taskEffortHelper';
+import { calculateTaskAccumulatedEffort, findWeeklyHistoryEntry, normalizeWeekNumberForYear, roundEffortStat } from '../lib/taskEffortHelper';
 import { formatUntaggedNoteLines } from '../lib/notesHelper';
 
 interface WeeklyReportModalProps {
@@ -585,10 +585,10 @@ export const WeeklyReportModal: React.FC<WeeklyReportModalProps> = ({
                 <div className="mt-2 p-2.5 bg-indigo-50/80 border border-indigo-200/90 rounded-xl text-xs text-indigo-900 flex flex-wrap items-center justify-between gap-1.5 shadow-2xs">
                   <span className="flex items-center gap-1.5 font-medium">
                     <Clock className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                    <span>Các tuần trước đã tích lũy: <b className="font-mono text-indigo-700">{priorWeeksEffort}h</b></span>
+                    <span>Các tuần trước đã tích lũy: <b className="font-mono text-indigo-700">{roundEffortStat(priorWeeksEffort)}h</b></span>
                   </span>
                   <span className="font-mono font-bold text-xs text-indigo-700 bg-white px-2 py-0.5 rounded-lg border border-indigo-200">
-                    Dự kiến tổng: {priorWeeksEffort + (Number(actualEffort) || 0)}h
+                    Dự kiến tổng: {roundEffortStat(priorWeeksEffort + (Number(actualEffort) || 0))}h
                   </span>
                 </div>
               )}

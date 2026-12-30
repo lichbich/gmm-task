@@ -28,6 +28,7 @@ import { BonusMinusView } from './BonusMinusView';
 import { getWeekDateRangeStr, getWeekDeadline } from './WorkHistoryView';
 import { readUrlFilterParam, useSyncFilterUrl } from '../lib/sahoUrl';
 import { WeeklyAwardSummary } from '../types/task';
+import { roundEffortStat } from '../lib/taskEffortHelper';
 
 interface AwardLeaderboardProps {
   isActive?: boolean;
@@ -767,7 +768,7 @@ export const AwardLeaderboard: React.FC<AwardLeaderboardProps> = ({
       const prev = prevRankMap.get(item.account.trim().toLowerCase());
       const rankDelta = prev ? prev.rank - currRank : null;
       const effortDelta = prev
-        ? Math.round((item.totalEffort - prev.effort) * 100) / 100
+        ? roundEffortStat(item.totalEffort - prev.effort)
         : null;
 
       return {
@@ -800,8 +801,9 @@ export const AwardLeaderboard: React.FC<AwardLeaderboardProps> = ({
   // Summary KPIs for Top 3 cards
   const summaryStats = useMemo(() => {
     const activeWithTasks = enrichedAwards.filter((w) => w.totalTasks > 0);
-    const totalEffort =
-      Math.round(enrichedAwards.reduce((sum, w) => sum + (w.totalEffort || 0), 0) * 100) / 100;
+    const totalEffort = roundEffortStat(
+      enrichedAwards.reduce((sum, w) => sum + (w.totalEffort || 0), 0)
+    );
     const totalTasks = enrichedAwards.reduce((sum, w) => sum + (w.totalTasks || 0), 0);
     const totalReported = enrichedAwards.reduce((sum, w) => sum + (w.submittedCount || 0), 0);
     const onTimeMembers = activeWithTasks.filter(
@@ -1168,7 +1170,7 @@ export const AwardLeaderboard: React.FC<AwardLeaderboardProps> = ({
                                 : 'text-[#1D202A] dark:text-white'
                             }`}
                           >
-                            {leader.totalEffort}h
+                            {roundEffortStat(leader.totalEffort)}h
                           </span>
                           <span
                             className={`text-[11px] font-medium ${
@@ -1649,7 +1651,7 @@ export const AwardLeaderboard: React.FC<AwardLeaderboardProps> = ({
                         {/* Right-aligned Total Effort (Skillex Total points style) */}
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <span className="font-mono font-bold text-[14px] text-[#1D202A] dark:text-white tabular-nums">
-                            {item.totalEffort}h
+                            {roundEffortStat(item.totalEffort)}h
                           </span>
                         </td>
                       </tr>
@@ -1712,7 +1714,7 @@ export const AwardLeaderboard: React.FC<AwardLeaderboardProps> = ({
 
                       <div className="text-right shrink-0">
                         <span className="font-mono font-bold text-sm text-[#1D202A] dark:text-white block tabular-nums">
-                          {item.totalEffort}h
+                          {roundEffortStat(item.totalEffort)}h
                         </span>
                         {item.effortDelta !== null && item.effortDelta !== 0 && (
                           <span

@@ -447,6 +447,21 @@ export function getEffectiveRolePermission(
 }
 
 /**
+ * A team-wide override is redundant when all three non-admin global roles
+ * already resolve to the exact same boolean value for this feature.
+ */
+export function isTeamOverrideRedundant(
+  featureKey: string,
+  explicitVal: boolean,
+  matrix?: SystemPermissionsMatrix | null
+): boolean {
+  const levels: UserRole[] = ['Leader', 'Advisor', 'Member'];
+  return levels.every(
+    (lvl) => getEffectiveRolePermission(lvl, featureKey, matrix) === explicitVal
+  );
+}
+
+/**
  * Resolve a team-wide permission (Tier 2a) with fallback to a global role (default: Leader or specified fallbackRole).
  */
 export function getEffectiveTeamPermission(
@@ -459,7 +474,9 @@ export function getEffectiveTeamPermission(
   const teamEntry = findCaseInsensitiveEntry(currentMatrix.teamOverrides, specCode)?.[1];
   if (teamEntry && teamEntry[featureKey] !== undefined) {
     const val = Boolean(teamEntry[featureKey]);
-    return { allowed: val, source: 'team', explicit: val };
+    if (!isTeamOverrideRedundant(featureKey, val, currentMatrix)) {
+      return { allowed: val, source: 'team', explicit: val };
+    }
   }
   return {
     allowed: getEffectiveRolePermission(fallbackRole, featureKey, currentMatrix),
@@ -482,22 +499,19 @@ export function getEffectiveTeamRolePermission(
     return { allowed: !isRootAdminOnlyFeature(featureKey), source: 'role', explicit: undefined };
   }
   const currentMatrix = matrix || getDefaultPermissionsMatrix();
+  const teamRes = getEffectiveTeamPermission(specCode, featureKey, roleLevel, currentMatrix);
   const teamRoleMap = findCaseInsensitiveEntry(currentMatrix.teamRoleOverrides, specCode)?.[1];
   const levelMap = teamRoleMap ? teamRoleMap[roleLevel] : undefined;
   if (levelMap && levelMap[featureKey] !== undefined) {
     const val = Boolean(levelMap[featureKey]);
-    return { allowed: val, source: 'team-role', explicit: val };
-  }
-
-  const teamEntry = findCaseInsensitiveEntry(currentMatrix.teamOverrides, specCode)?.[1];
-  if (teamEntry && teamEntry[featureKey] !== undefined) {
-    const val = Boolean(teamEntry[featureKey]);
-    return { allowed: val, source: 'team', explicit: undefined };
+    if (val !== teamRes.allowed) {
+      return { allowed: val, source: 'team-role', explicit: val };
+    }
   }
 
   return {
-    allowed: getEffectiveRolePermission(roleLevel, featureKey, currentMatrix),
-    source: 'role',
+    allowed: teamRes.allowed,
+    source: teamRes.source,
     explicit: undefined,
   };
 }
@@ -548,13 +562,15 @@ export function resolveUserFeaturePermission(
     const userOverride = findCaseInsensitiveEntry(currentMatrix.userOverrides, lowerAcc)?.[1];
     if (userOverride && userOverride[featureKey] !== undefined) {
       const explicitVal = Boolean(userOverride[featureKey]);
-      return {
-        allowed: explicitVal,
-        source: 'member-override',
-        sourceDetail: 'Mặc định: Tắt (Chỉ @admin)',
-        inheritedAllowed: false,
-        explicitOverride: explicitVal,
-      };
+      if (explicitVal !== false) {
+        return {
+          allowed: explicitVal,
+          source: 'member-override',
+          sourceDetail: 'Mặc định: Tắt (Chỉ @admin)',
+          inheritedAllowed: false,
+          explicitOverride: explicitVal,
+        };
+      }
     }
     return {
       allowed: false,
@@ -567,7 +583,7 @@ export function resolveUserFeaturePermission(
 
   const currentMatrix = matrix || getDefaultPermissionsMatrix();
 
-  // Compute Tier 2 inherited overrides across all user's specializations
+  // Compute Tier 2 inherited overrides across all user's specializations (ignoring redundant overrides)
   const specs = Array.isArray(user.specializations) ? user.specializations.filter(Boolean) : [];
   const tier2Matches: Array<{
     allowed: boolean;
@@ -577,21 +593,16 @@ export function resolveUserFeaturePermission(
 
   for (const spec of specs) {
     const specRole = getUserRoleInSpec(user, spec);
-    const teamRoleMap = findCaseInsensitiveEntry(currentMatrix.teamRoleOverrides, spec)?.[1];
-    const levelMap = teamRoleMap ? teamRoleMap[specRole] : undefined;
-    if (levelMap && levelMap[featureKey] !== undefined) {
+    const eff = getEffectiveTeamRolePermission(spec, specRole, featureKey, currentMatrix);
+    if (eff.source === 'team-role') {
       tier2Matches.push({
-        allowed: Boolean(levelMap[featureKey]),
+        allowed: eff.allowed,
         source: 'team-role',
         detail: `${spec} · ${specRole}`,
       });
-      continue;
-    }
-
-    const teamMap = findCaseInsensitiveEntry(currentMatrix.teamOverrides, spec)?.[1];
-    if (teamMap && teamMap[featureKey] !== undefined) {
+    } else if (eff.source === 'team') {
       tier2Matches.push({
-        allowed: Boolean(teamMap[featureKey]),
+        allowed: eff.allowed,
         source: 'team',
         detail: spec,
       });
@@ -626,17 +637,19 @@ export function resolveUserFeaturePermission(
     }
   }
 
-  // Tier 3: Individual member override takes highest precedence
+  // Tier 3: Individual member override takes highest precedence (only when differing from inherited value)
   const userOverride = findCaseInsensitiveEntry(currentMatrix.userOverrides, lowerAcc)?.[1];
   if (userOverride && userOverride[featureKey] !== undefined) {
     const explicitVal = Boolean(userOverride[featureKey]);
-    return {
-      allowed: explicitVal,
-      source: 'member-override',
-      sourceDetail: inheritedDetail,
-      inheritedAllowed,
-      explicitOverride: explicitVal,
-    };
+    if (explicitVal !== inheritedAllowed) {
+      return {
+        allowed: explicitVal,
+        source: 'member-override',
+        sourceDetail: inheritedDetail,
+        inheritedAllowed,
+        explicitOverride: explicitVal,
+      };
+    }
   }
 
   return {
@@ -646,6 +659,114 @@ export function resolveUserFeaturePermission(
     inheritedAllowed,
     explicitOverride: undefined,
   };
+}
+
+/**
+ * Clean up redundant overrides top-down (Tier 2a -> Tier 2b -> Tier 3)
+ * whenever a child override matches what it already inherits from its parent.
+ */
+export function pruneRedundantOverrides(
+  matrix: SystemPermissionsMatrix,
+  users: User[]
+): SystemPermissionsMatrix {
+  const next: SystemPermissionsMatrix = {
+    rolePermissions: JSON.parse(JSON.stringify(matrix.rolePermissions || {})),
+    teamOverrides: JSON.parse(JSON.stringify(matrix.teamOverrides || {})),
+    teamRoleOverrides: JSON.parse(JSON.stringify(matrix.teamRoleOverrides || {})),
+    userOverrides: JSON.parse(JSON.stringify(matrix.userOverrides || {})),
+    auditLogs: Array.isArray(matrix.auditLogs) ? [...matrix.auditLogs] : [],
+    updatedAt: matrix.updatedAt,
+    updatedBy: matrix.updatedBy,
+  };
+
+  // Tier 2a: teamOverrides
+  if (next.teamOverrides) {
+    Object.keys(next.teamOverrides).forEach((specCode) => {
+      const featMap = next.teamOverrides![specCode];
+      if (!featMap) {
+        delete next.teamOverrides![specCode];
+        return;
+      }
+      Object.keys(featMap).forEach((fk) => {
+        const rawVal = featMap[fk];
+        if (rawVal === undefined || isTeamOverrideRedundant(fk, Boolean(rawVal), next)) {
+          delete featMap[fk];
+        }
+      });
+      if (Object.keys(featMap).length === 0) {
+        delete next.teamOverrides![specCode];
+      }
+    });
+  }
+
+  // Tier 2b: teamRoleOverrides
+  if (next.teamRoleOverrides) {
+    Object.keys(next.teamRoleOverrides).forEach((specCode) => {
+      const levelMap = next.teamRoleOverrides![specCode];
+      if (!levelMap) {
+        delete next.teamRoleOverrides![specCode];
+        return;
+      }
+      Object.keys(levelMap).forEach((lvl) => {
+        const featMap = levelMap[lvl];
+        if (!featMap) {
+          delete levelMap[lvl];
+          return;
+        }
+        Object.keys(featMap).forEach((fk) => {
+          const rawVal = featMap[fk];
+          if (rawVal === undefined) {
+            delete featMap[fk];
+            return;
+          }
+          const parent = getEffectiveTeamPermission(specCode, fk, lvl as UserRole, next);
+          if (Boolean(rawVal) === parent.allowed) {
+            delete featMap[fk];
+          }
+        });
+        if (Object.keys(featMap).length === 0) {
+          delete levelMap[lvl];
+        }
+      });
+      if (Object.keys(levelMap).length === 0) {
+        delete next.teamRoleOverrides![specCode];
+      }
+    });
+  }
+
+  // Tier 3: userOverrides
+  const userByLowerAccount = new Map<string, User>();
+  users.forEach((u) => {
+    const lower = (u.account || '').trim().toLowerCase();
+    if (lower) userByLowerAccount.set(lower, u);
+  });
+
+  if (next.userOverrides) {
+    Object.keys(next.userOverrides).forEach((accKey) => {
+      const featMap = next.userOverrides[accKey];
+      if (!featMap) {
+        delete next.userOverrides[accKey];
+        return;
+      }
+      const user = userByLowerAccount.get(accKey.trim().toLowerCase());
+      if (!user) return; // Leave entries for unknown/unloaded accounts untouched
+      Object.keys(featMap).forEach((fk) => {
+        const rawVal = featMap[fk];
+        if (
+          isRootAdminAccount(user) ||
+          rawVal === undefined ||
+          resolveUserFeaturePermission(user, fk, next).source !== 'member-override'
+        ) {
+          delete featMap[fk];
+        }
+      });
+      if (Object.keys(featMap).length === 0) {
+        delete next.userOverrides[accKey];
+      }
+    });
+  }
+
+  return next;
 }
 
 export function checkUserSystemPermission(
@@ -724,14 +845,12 @@ export function computePermissionsDiffLogs(
     if (!teamCodeMap.has(lower)) teamCodeMap.set(lower, k);
   });
   teamCodeMap.forEach((displayCode, lowerCode) => {
-    const prevMap = findCaseInsensitiveEntry(prevMatrix.teamOverrides, lowerCode)?.[1] || {};
-    const nextMap = findCaseInsensitiveEntry(nextMatrix.teamOverrides, lowerCode)?.[1] || {};
     const changes: PermissionAuditChange[] = [];
     features.forEach((feat) => {
-      const prevVal: boolean | 'inherit' =
-        prevMap[feat.key] !== undefined ? Boolean(prevMap[feat.key]) : 'inherit';
-      const nextVal: boolean | 'inherit' =
-        nextMap[feat.key] !== undefined ? Boolean(nextMap[feat.key]) : 'inherit';
+      const prevEff = getEffectiveTeamPermission(displayCode, feat.key, 'Member', prevMatrix);
+      const nextEff = getEffectiveTeamPermission(displayCode, feat.key, 'Member', nextMatrix);
+      const prevVal: boolean | 'inherit' = prevEff.source === 'team' ? prevEff.allowed : 'inherit';
+      const nextVal: boolean | 'inherit' = nextEff.source === 'team' ? nextEff.allowed : 'inherit';
       if (prevVal !== nextVal) {
         changes.push({
           featureKey: feat.key,
@@ -770,18 +889,16 @@ export function computePermissionsDiffLogs(
     const lower = k.trim().toLowerCase();
     if (!teamRoleCodeMap.has(lower)) teamRoleCodeMap.set(lower, k);
   });
-  teamRoleCodeMap.forEach((displayCode, lowerCode) => {
-    const prevTeamRole = findCaseInsensitiveEntry(prevMatrix.teamRoleOverrides, lowerCode)?.[1];
-    const nextTeamRole = findCaseInsensitiveEntry(nextMatrix.teamRoleOverrides, lowerCode)?.[1];
+  teamRoleCodeMap.forEach((displayCode) => {
     (['Leader', 'Advisor', 'Member'] as UserRole[]).forEach((level) => {
-      const prevMap = prevTeamRole?.[level] || {};
-      const nextMap = nextTeamRole?.[level] || {};
       const changes: PermissionAuditChange[] = [];
       features.forEach((feat) => {
+        const prevEff = getEffectiveTeamRolePermission(displayCode, level, feat.key, prevMatrix);
+        const nextEff = getEffectiveTeamRolePermission(displayCode, level, feat.key, nextMatrix);
         const prevVal: boolean | 'inherit' =
-          prevMap[feat.key] !== undefined ? Boolean(prevMap[feat.key]) : 'inherit';
+          prevEff.source === 'team-role' ? prevEff.allowed : 'inherit';
         const nextVal: boolean | 'inherit' =
-          nextMap[feat.key] !== undefined ? Boolean(nextMap[feat.key]) : 'inherit';
+          nextEff.source === 'team-role' ? nextEff.allowed : 'inherit';
         if (prevVal !== nextVal) {
           changes.push({
             featureKey: feat.key,
@@ -817,15 +934,24 @@ export function computePermissionsDiffLogs(
     const lower = k.trim().toLowerCase();
     if (!accountMap.has(lower)) accountMap.set(lower, k);
   });
+  const userByLowerAcc = new Map(users.map((u) => [u.account.trim().toLowerCase(), u]));
   accountMap.forEach((displayAcc, lowerAcc) => {
+    const userObj = userByLowerAcc.get(lowerAcc);
     const prevMap = findCaseInsensitiveEntry(prevMatrix.userOverrides, lowerAcc)?.[1] || {};
     const nextMap = findCaseInsensitiveEntry(nextMatrix.userOverrides, lowerAcc)?.[1] || {};
     const changes: PermissionAuditChange[] = [];
     features.forEach((feat) => {
-      const prevVal: boolean | 'inherit' =
-        prevMap[feat.key] !== undefined ? Boolean(prevMap[feat.key]) : 'inherit';
-      const nextVal: boolean | 'inherit' =
-        nextMap[feat.key] !== undefined ? Boolean(nextMap[feat.key]) : 'inherit';
+      let prevVal: boolean | 'inherit';
+      let nextVal: boolean | 'inherit';
+      if (userObj) {
+        const prevEff = resolveUserFeaturePermission(userObj, feat.key, prevMatrix);
+        const nextEff = resolveUserFeaturePermission(userObj, feat.key, nextMatrix);
+        prevVal = prevEff.source === 'member-override' ? prevEff.allowed : 'inherit';
+        nextVal = nextEff.source === 'member-override' ? nextEff.allowed : 'inherit';
+      } else {
+        prevVal = prevMap[feat.key] !== undefined ? Boolean(prevMap[feat.key]) : 'inherit';
+        nextVal = nextMap[feat.key] !== undefined ? Boolean(nextMap[feat.key]) : 'inherit';
+      }
       if (prevVal !== nextVal) {
         changes.push({
           featureKey: feat.key,

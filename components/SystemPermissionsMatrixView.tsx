@@ -19,6 +19,8 @@ import {
   getEffectiveRolePermission,
   getEffectiveTeamPermission,
   getEffectiveTeamRolePermission,
+  isTeamOverrideRedundant,
+  pruneRedundantOverrides,
   resolveUserFeaturePermission,
   checkUserSystemPermission,
   isAdminOnlyGovernanceFeature,
@@ -151,53 +153,45 @@ function formatDateTimeVi(ts?: number): string {
   return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function countNonEmptyOverrides(
-  map?: Record<string, boolean>,
-  allowedFeatureKeys?: Set<string>
+function countTeamRoleEffectiveOverrides(
+  specCode: string,
+  roleLevel: UserRole,
+  matrix: SystemPermissionsMatrix,
+  features: SystemFeatureDefinition[]
 ): number {
-  if (!map) return 0;
-  return Object.entries(map).filter(
-    ([k, v]) => v !== undefined && (!allowedFeatureKeys || allowedFeatureKeys.has(k))
+  return features.filter(
+    (f) => getEffectiveTeamRolePermission(specCode, roleLevel, f.key, matrix).source === 'team-role'
   ).length;
 }
 
 function countTeamTotalOverrides(
   specCode: string,
   matrix: SystemPermissionsMatrix,
-  allowedFeatureKeys?: Set<string>
+  features: SystemFeatureDefinition[]
 ): { teamCount: number; levelCount: number; total: number } {
-  const teamEntry = Object.entries(matrix.teamOverrides || {}).find(
-    ([k]) => k.trim().toLowerCase() === specCode.trim().toLowerCase()
-  )?.[1];
-  const teamCount = countNonEmptyOverrides(teamEntry, allowedFeatureKeys);
+  const teamCount = features.filter(
+    (f) => getEffectiveTeamPermission(specCode, f.key, 'Member', matrix).source === 'team'
+  ).length;
 
-  const teamRoleEntry = Object.entries(matrix.teamRoleOverrides || {}).find(
-    ([k]) => k.trim().toLowerCase() === specCode.trim().toLowerCase()
-  )?.[1];
   let levelCount = 0;
-  if (teamRoleEntry) {
-    NON_ADMIN_LEVELS.forEach((lvl) => {
-      levelCount += countNonEmptyOverrides(teamRoleEntry[lvl], allowedFeatureKeys);
-    });
-  }
+  NON_ADMIN_LEVELS.forEach((lvl) => {
+    levelCount += countTeamRoleEffectiveOverrides(specCode, lvl, matrix, features);
+  });
   return { teamCount, levelCount, total: teamCount + levelCount };
 }
 
 function getUserOverrideStats(
-  account: string,
+  user: User,
   matrix: SystemPermissionsMatrix,
-  allowedFeatureKeys?: Set<string>
+  features: SystemFeatureDefinition[]
 ): { granted: number; revoked: number; total: number } {
-  const entry = Object.entries(matrix.userOverrides || {}).find(
-    ([k]) => k.trim().toLowerCase() === account.trim().toLowerCase()
-  )?.[1];
-  if (!entry) return { granted: 0, revoked: 0, total: 0 };
   let granted = 0;
   let revoked = 0;
-  Object.entries(entry).forEach(([k, v]) => {
-    if (allowedFeatureKeys && !allowedFeatureKeys.has(k)) return;
-    if (v === true) granted++;
-    else if (v === false) revoked++;
+  features.forEach((feat) => {
+    const res = resolveUserFeaturePermission(user, feat.key, matrix);
+    if (res.source !== 'member-override') return;
+    if (res.allowed) granted++;
+    else revoked++;
   });
   return { granted, revoked, total: granted + revoked };
 }
@@ -389,8 +383,12 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
     setIsSaving(true);
     try {
       const nextLogs = [...pendingDiffLogs, ...(matrixState.auditLogs || [])].slice(0, 100);
+      const pruned = pruneRedundantOverrides(matrixState, users);
+      const finalMatrix = isRootAdmin
+        ? pruned
+        : preserveRootAdminOnlyPermissions(baseSavedMatrix, pruned);
       const payload: SystemPermissionsMatrix = {
-        ...matrixState,
+        ...finalMatrix,
         auditLogs: nextLogs,
       };
       await updateSystemPermissions(payload);
@@ -413,6 +411,9 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
     isDirty,
     pendingDiffLogs,
     matrixState,
+    users,
+    isRootAdmin,
+    baseSavedMatrix,
     updateSystemPermissions,
   ]);
 
@@ -585,7 +586,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
       } else if (target.kind === 'team') {
         if (!next.teamOverrides) next.teamOverrides = {};
         if (!next.teamOverrides[target.specCode]) next.teamOverrides[target.specCode] = {};
-        if (nextVal === 'inherit') {
+        if (nextVal === 'inherit' || isTeamOverrideRedundant(featureKey, nextVal, next)) {
           delete next.teamOverrides[target.specCode][featureKey];
           if (Object.keys(next.teamOverrides[target.specCode]).length === 0) {
             delete next.teamOverrides[target.specCode];
@@ -601,7 +602,13 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
         if (!next.teamRoleOverrides[target.specCode][target.roleLevel]) {
           next.teamRoleOverrides[target.specCode][target.roleLevel] = {};
         }
-        if (nextVal === 'inherit') {
+        const parentAllowed = getEffectiveTeamPermission(
+          target.specCode,
+          featureKey,
+          target.roleLevel,
+          next
+        ).allowed;
+        if (nextVal === 'inherit' || nextVal === parentAllowed) {
           delete next.teamRoleOverrides[target.specCode][target.roleLevel][featureKey];
           if (
             Object.keys(next.teamRoleOverrides[target.specCode][target.roleLevel]).length === 0
@@ -803,7 +810,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
       const { teamCount, levelCount } = countTeamTotalOverrides(
         selectedTarget.specCode,
         matrixState,
-        visibleFeatureKeys
+        visibleFeatures
       );
       return {
         badgeText: selectedTarget.specCode.slice(0, 3).toUpperCase(),
@@ -826,10 +833,12 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
     }
 
     const rObj = sortedRoles.find((r) => r.code === selectedTarget.specCode);
-    const entry = Object.entries(matrixState.teamRoleOverrides || {}).find(
-      ([k]) => k.trim().toLowerCase() === selectedTarget.specCode.trim().toLowerCase()
-    )?.[1]?.[selectedTarget.roleLevel];
-    const overrideCount = countNonEmptyOverrides(entry, visibleFeatureKeys);
+    const overrideCount = countTeamRoleEffectiveOverrides(
+      selectedTarget.specCode,
+      selectedTarget.roleLevel,
+      matrixState,
+      visibleFeatures
+    );
     return {
       badgeText: selectedTarget.specCode.slice(0, 2).toUpperCase(),
       accent: getLevelColorHex(selectedTarget.roleLevel),
@@ -847,7 +856,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
       grantedCount: 0,
       overrideCount,
     };
-  }, [selectedTarget, matrixState, sortedRoles]);
+  }, [selectedTarget, matrixState, sortedRoles, visibleFeatures]);
 
   // Filtered member directory list (Tab 2)
   const filteredDirectoryUsers = useMemo(() => {
@@ -860,7 +869,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
         if (!hasTeam) return false;
       }
       if (memberFilter === 'OVERRIDDEN') {
-        if (getUserOverrideStats(u.account, matrixState, visibleFeatureKeys).total === 0) return false;
+        if (getUserOverrideStats(u, matrixState, visibleFeatures).total === 0) return false;
       } else if (memberFilter === 'AI_ALLOWED') {
         if (!resolveUserFeaturePermission(u, 'ai_assistant', matrixState).allowed) return false;
       } else if (memberFilter === 'MEETING_ALLOWED') {
@@ -873,7 +882,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
         (u.specializations || []).some((s) => s.toLowerCase().includes(q))
       );
     });
-  }, [activeUsers, memberSearch, memberTeamFilter, memberFilter, matrixState]);
+  }, [activeUsers, memberSearch, memberTeamFilter, memberFilter, matrixState, visibleFeatures]);
 
   // Filtered audit logs (Tab 3)
   const filteredAuditLogs = useMemo(() => {
@@ -905,7 +914,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
   const renderMemberOverrideEditor = (member: User, onBack: () => void) => {
     const isTargetRootAdmin = isRootAdminAccount(member);
     const isTargetAdmin = member.role === 'Admin' || isTargetRootAdmin;
-    const overrideStats = getUserOverrideStats(member.account, matrixState, visibleFeatureKeys);
+    const overrideStats = getUserOverrideStats(member, matrixState, visibleFeatures);
 
     return (
       <div className="space-y-4">
@@ -1434,7 +1443,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                   selectedTarget.kind === 'team' && selectedTarget.specCode === r.code;
                 const isExpanded = expandedTeams.has(r.code);
                 const teamMembersCount = getUsersForTeam(r.code).length;
-                const ov = countTeamTotalOverrides(r.code, matrixState, visibleFeatureKeys);
+                const ov = countTeamTotalOverrides(r.code, matrixState, visibleFeatures);
 
                 return (
                   <div key={r.id} className="space-y-1">
@@ -1511,12 +1520,12 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                             selectedTarget.specCode === r.code &&
                             selectedTarget.roleLevel === lvl;
                           const subMembersCount = getUsersForTeamRole(r.code, lvl).length;
-                          const subEntry = Object.entries(
-                            matrixState.teamRoleOverrides || {}
-                          ).find(
-                            ([k]) => k.trim().toLowerCase() === r.code.trim().toLowerCase()
-                          )?.[1]?.[lvl];
-                          const subOvCount = countNonEmptyOverrides(subEntry, visibleFeatureKeys);
+                          const subOvCount = countTeamRoleEffectiveOverrides(
+                            r.code,
+                            lvl,
+                            matrixState,
+                            visibleFeatures
+                          );
 
                           return (
                             <button
@@ -1902,7 +1911,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                     ) : (
                       <div className="divide-y divide-[#F1F5F9] dark:divide-slate-800 rounded-[10px] border border-[#E8E9EF] dark:border-slate-800 overflow-hidden">
                         {selectedTargetMembers.map((member) => {
-                          const ov = getUserOverrideStats(member.account, matrixState, visibleFeatureKeys);
+                          const ov = getUserOverrideStats(member, matrixState, visibleFeatures);
                           const isTargetRootAdmin = isRootAdminAccount(member);
                           const isTargetAdmin = member.role === 'Admin' || isTargetRootAdmin;
                           const canCustomizeThisMember =
@@ -2036,7 +2045,7 @@ export const SystemPermissionsMatrixView: React.FC<SystemPermissionsMatrixViewPr
                   </div>
                 ) : (
                   filteredDirectoryUsers.map((member) => {
-                    const ov = getUserOverrideStats(member.account, matrixState, visibleFeatureKeys);
+                    const ov = getUserOverrideStats(member, matrixState, visibleFeatures);
                     const totalAllowed = visibleFeatures.filter(
                       (f) => resolveUserFeaturePermission(member, f.key, matrixState).allowed
                     ).length;

@@ -27,6 +27,7 @@ export interface User {
   telegramUserId?: string; // ID số cố định của Telegram (tự động liên kết khi tương tác với Bot)
   technologies?: string; // Công nghệ / Kỹ năng
   birthDate?: string | number; // Năm sinh
+  onboardDate?: string; // Ngày onboard (YYYY-MM-DD) để theo dõi và tính thâm niên
   totalEffort?: number; // Tổng giờ Effort tích lũy
   avatarUrl?: string;
   password?: string;
@@ -655,6 +656,129 @@ export const formatDateOnlyDisplay = (dateStr?: string): string => {
   } catch {
     return dateStr;
   }
+};
+
+/**
+ * Chuẩn hóa chuỗi ngày onboard (YYYY-MM-DD, YYYY/MM/DD, DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY)
+ * về định dạng chuẩn YYYY-MM-DD. Trả về '' nếu trống hoặc ngày không hợp lệ.
+ */
+export const normalizeOnboardDate = (raw?: string | null): string => {
+  if (!raw) return '';
+  const trimmed = String(raw).trim();
+  if (!trimmed) return '';
+
+  let y = 0;
+  let m = 0;
+  let d = 0;
+
+  const isoMatch = trimmed.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  const dmyMatch = trimmed.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+
+  if (isoMatch) {
+    y = Number(isoMatch[1]);
+    m = Number(isoMatch[2]);
+    d = Number(isoMatch[3]);
+  } else if (dmyMatch) {
+    d = Number(dmyMatch[1]);
+    m = Number(dmyMatch[2]);
+    y = Number(dmyMatch[3]);
+  } else {
+    return '';
+  }
+
+  if (y < 1990 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return '';
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) {
+    return '';
+  }
+
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+};
+
+export interface TenureInfo {
+  totalDays: number;
+  years: number;
+  months: number;
+  days: number;
+  shortLabel: string;
+  fullLabel: string;
+  isFuture: boolean;
+}
+
+/**
+ * Tính thâm niên dựa trên ngày onboard (chuẩn hóa YYYY-MM-DD) so với refDate (mặc định hôm nay).
+ */
+export const calculateTenureInfo = (
+  onboardDate?: string | null,
+  refDate: Date = new Date()
+): TenureInfo | null => {
+  const normalized = normalizeOnboardDate(onboardDate);
+  if (!normalized) return null;
+
+  const [startY, startM, startD] = normalized.split('-').map(Number);
+  const refY = refDate.getFullYear();
+  const refM = refDate.getMonth();
+  const refD = refDate.getDate();
+
+  const startMs = new Date(startY, startM - 1, startD).getTime();
+  const todayMs = new Date(refY, refM, refD).getTime();
+  const totalDays = Math.round((todayMs - startMs) / 86400000);
+
+  if (totalDays < 0) {
+    const remaining = Math.abs(totalDays);
+    return {
+      totalDays,
+      years: 0,
+      months: 0,
+      days: remaining,
+      shortLabel: 'Chưa onboard',
+      fullLabel: `Còn ${remaining} ngày nữa`,
+      isFuture: true,
+    };
+  }
+
+  let years = refY - startY;
+  let months = refM - (startM - 1);
+  let days = refD - startD;
+
+  if (days < 0) {
+    const daysInPrevMonth = new Date(refY, refM, 0).getDate();
+    days += daysInPrevMonth;
+    months -= 1;
+  }
+  if (months < 0) {
+    months += 12;
+    years -= 1;
+  }
+
+  let shortLabel = '';
+  let fullLabel = '';
+  if (years > 0) {
+    shortLabel = months > 0 ? `${years} năm ${months} tháng` : `${years} năm`;
+    if (months > 0 && days > 0) {
+      fullLabel = `${years} năm ${months} tháng ${days} ngày`;
+    } else if (months === 0 && days > 0) {
+      fullLabel = `${years} năm ${days} ngày`;
+    } else {
+      fullLabel = shortLabel;
+    }
+  } else if (months > 0) {
+    shortLabel = `${months} tháng`;
+    fullLabel = days > 0 ? `${months} tháng ${days} ngày` : `${months} tháng`;
+  } else {
+    shortLabel = totalDays === 0 ? 'Hôm nay' : `${totalDays} ngày`;
+    fullLabel = totalDays === 0 ? 'Onboard hôm nay' : `${totalDays} ngày`;
+  }
+
+  return {
+    totalDays,
+    years,
+    months,
+    days,
+    shortLabel,
+    fullLabel,
+    isFuture: false,
+  };
 };
 
 export type ResourceLevel =

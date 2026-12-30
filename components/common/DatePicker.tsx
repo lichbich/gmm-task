@@ -79,6 +79,10 @@ export const DatePicker: React.FC<DatePickerProps> = ({
 
   const [viewYear, setViewYear] = useState<number>(initialDate.getFullYear());
   const [viewMonth, setViewMonth] = useState<number>(initialDate.getMonth()); // 0-11
+  const [showYearPicker, setShowYearPicker] = useState(false);
+  const [yearPageStart, setYearPageStart] = useState<number>(
+    () => Math.floor(initialDate.getFullYear() / 12) * 12
+  );
 
   const containerRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -87,6 +91,10 @@ export const DatePicker: React.FC<DatePickerProps> = ({
   useEffect(() => {
     setMounted(true);
   }, []);
+
+  useEffect(() => {
+    if (!isOpen) setShowYearPicker(false);
+  }, [isOpen]);
 
   // When value changes from outside, sync view year/month if opened
   useEffect(() => {
@@ -388,69 +396,139 @@ export const DatePicker: React.FC<DatePickerProps> = ({
       >
         {/* Month & Year Navigator */}
         <div className="flex items-center justify-between px-1">
-          <div className="font-bold text-xs text-[#1D202A] dark:text-slate-100 flex items-center gap-1">
-            <span>{MONTH_NAMES[viewMonth]}</span>
-            <span className="text-[#1890FF] dark:text-sky-400 font-mono">{viewYear}</span>
-          </div>
+          {showYearPicker ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowYearPicker(false);
+              }}
+              className="font-bold text-xs text-[#1890FF] dark:text-sky-400 font-mono px-1.5 py-0.5 rounded-[6px] hover:bg-[rgba(64,169,255,0.08)] transition cursor-pointer"
+              title="Quay lại chọn ngày"
+            >
+              {yearPageStart} – {yearPageStart + 11}
+            </button>
+          ) : (
+            <div className="font-bold text-xs text-[#1D202A] dark:text-slate-100 flex items-center gap-1">
+              <span>{MONTH_NAMES[viewMonth]}</span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setYearPageStart(Math.floor(viewYear / 12) * 12);
+                  setShowYearPicker(true);
+                }}
+                className="text-[#1890FF] dark:text-sky-400 font-mono px-1.5 py-0.5 rounded-[6px] hover:bg-[rgba(64,169,255,0.10)] transition cursor-pointer"
+                title="Chọn nhanh năm"
+              >
+                {viewYear}
+              </button>
+            </div>
+          )}
 
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={handlePrevMonth}
+              onClick={(e) => {
+                if (showYearPicker) {
+                  e.stopPropagation();
+                  setYearPageStart((y) => y - 12);
+                } else {
+                  handlePrevMonth(e);
+                }
+              }}
               className="w-6 h-6 rounded-[6px] hover:bg-[rgba(64,169,255,0.08)] text-[#838899] hover:text-[#1890FF] dark:text-slate-400 dark:hover:text-sky-300 flex items-center justify-center transition cursor-pointer"
-              title="Tháng trước"
+              title={showYearPicker ? '12 năm trước' : 'Tháng trước'}
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
             <button
               type="button"
-              onClick={handleNextMonth}
+              onClick={(e) => {
+                if (showYearPicker) {
+                  e.stopPropagation();
+                  setYearPageStart((y) => y + 12);
+                } else {
+                  handleNextMonth(e);
+                }
+              }}
               className="w-6 h-6 rounded-[6px] hover:bg-[rgba(64,169,255,0.08)] text-[#838899] hover:text-[#1890FF] dark:text-slate-400 dark:hover:text-sky-300 flex items-center justify-center transition cursor-pointer"
-              title="Tháng sau"
+              title={showYearPicker ? '12 năm sau' : 'Tháng sau'}
             >
               <ChevronRight className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {/* Days of Week Header */}
-        <div className="grid grid-cols-7 gap-1 text-center">
-          {DAYS_OF_WEEK.map((dw, i) => (
-            <div
-              key={dw}
-              className={`text-[10px] font-bold py-0.5 ${
-                i >= 5 ? 'text-[#FF7A45] dark:text-amber-400' : 'text-[#838899] dark:text-slate-500'
-              }`}
-            >
-              {dw}
+        {showYearPicker ? (
+          <div className="grid grid-cols-3 gap-1.5 py-1">
+            {Array.from({ length: 12 }, (_, idx) => yearPageStart + idx).map((yr) => {
+              const isSelectedYear = yr === viewYear;
+              const isCurrentYear = yr === new Date().getFullYear();
+              return (
+                <button
+                  key={yr}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setViewYear(yr);
+                    setShowYearPicker(false);
+                  }}
+                  className={`h-9 rounded-[8px] text-xs font-mono font-semibold transition cursor-pointer ${
+                    isSelectedYear
+                      ? 'bg-[#1890FF] text-white shadow-xs'
+                      : isCurrentYear
+                      ? 'border border-[#1890FF] text-[#1890FF] dark:text-sky-300 bg-[rgba(24,144,255,0.08)] hover:bg-[rgba(24,144,255,0.16)]'
+                      : 'text-[#1D202A] dark:text-slate-200 hover:bg-[#F3F4F7] dark:hover:bg-slate-800 hover:text-[#1890FF]'
+                  }`}
+                >
+                  {yr}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <>
+            {/* Days of Week Header */}
+            <div className="grid grid-cols-7 gap-1 text-center">
+              {DAYS_OF_WEEK.map((dw, i) => (
+                <div
+                  key={dw}
+                  className={`text-[10px] font-bold py-0.5 ${
+                    i >= 5 ? 'text-[#FF7A45] dark:text-amber-400' : 'text-[#838899] dark:text-slate-500'
+                  }`}
+                >
+                  {dw}
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
 
-        {/* Days Grid */}
-        <div className="grid grid-cols-7 gap-1">
-          {calendarCells.map((cell, idx) => (
-            <button
-              key={idx}
-              type="button"
-              disabled={cell.isDisabled}
-              onClick={() => handleSelectDate(cell.year, cell.month, cell.day)}
-              className={`w-8 h-7.5 rounded-[8px] text-xs flex items-center justify-center font-medium transition-all duration-150 cursor-pointer ${
-                cell.isDisabled
-                  ? 'opacity-25 cursor-not-allowed text-[#A2A6B4] dark:text-slate-600 line-through pointer-events-none'
-                  : cell.isSelected
-                  ? 'bg-[#1890FF] text-white font-bold shadow-xs scale-105'
-                  : cell.isToday
-                  ? 'border border-[#1890FF] text-[#1890FF] dark:text-sky-300 font-bold bg-[rgba(24,144,255,0.08)] hover:bg-[rgba(24,144,255,0.16)]'
-                  : cell.isCurrentMonth
-                  ? 'text-[#1D202A] dark:text-slate-200 hover:bg-[#F3F4F7] dark:hover:bg-slate-800 hover:text-[#1890FF] dark:hover:text-sky-400'
-                  : 'text-[#A2A6B4] dark:text-slate-600 hover:text-[#838899] hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
-              }`}
-            >
-              {cell.day}
-            </button>
-          ))}
-        </div>
+            {/* Days Grid */}
+            <div className="grid grid-cols-7 gap-1">
+              {calendarCells.map((cell, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  disabled={cell.isDisabled}
+                  onClick={() => handleSelectDate(cell.year, cell.month, cell.day)}
+                  className={`w-8 h-7.5 rounded-[8px] text-xs flex items-center justify-center font-medium transition-all duration-150 cursor-pointer ${
+                    cell.isDisabled
+                      ? 'opacity-25 cursor-not-allowed text-[#A2A6B4] dark:text-slate-600 line-through pointer-events-none'
+                      : cell.isSelected
+                      ? 'bg-[#1890FF] text-white font-bold shadow-xs scale-105'
+                      : cell.isToday
+                      ? 'border border-[#1890FF] text-[#1890FF] dark:text-sky-300 font-bold bg-[rgba(24,144,255,0.08)] hover:bg-[rgba(24,144,255,0.16)]'
+                      : cell.isCurrentMonth
+                      ? 'text-[#1D202A] dark:text-slate-200 hover:bg-[#F3F4F7] dark:hover:bg-slate-800 hover:text-[#1890FF] dark:hover:text-sky-400'
+                      : 'text-[#A2A6B4] dark:text-slate-600 hover:text-[#838899] hover:bg-[#F8FAFB] dark:hover:bg-slate-800/40'
+                  }`}
+                >
+                  {cell.day}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
 
         {/* Footer Quick Actions */}
         <div className="pt-2 border-t border-[#E8E9EF] dark:border-slate-800 flex items-center justify-between gap-1 text-[11px]">

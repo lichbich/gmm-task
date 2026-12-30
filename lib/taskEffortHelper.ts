@@ -31,6 +31,17 @@ export interface TaskAccumulatedEffortResult {
   hasMultiWeekHistory: boolean;
 }
 
+/**
+ * Làm tròn số giờ Effort thống kê đến tối đa 1 chữ số thập phân (tránh lỗi cộng dồn số thực IEEE-754).
+ * VD: 825.0799999999999 -> 825.1, 10.0 -> 10, 3.61 -> 3.6, -0 -> 0.
+ */
+export const roundEffortStat = (value?: number | null): number => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  const rounded = Math.round(num * 10 + Math.sign(num) * 1e-9) / 10;
+  return Object.is(rounded, -0) ? 0 : rounded;
+};
+
 export const normalizeWeekNumberForYear = (weekNumber?: number, year: number = 2026): number => {
   if (!weekNumber || Number.isNaN(weekNumber)) return 0;
   if (weekNumber > 0 && weekNumber <= 53 && year === 2026) {
@@ -935,28 +946,25 @@ export const calculateUserCumulativeEffortStats = ({
   ).length;
   const activeTasksCount = currentWeekLeafTasks.length - completedTasksCount;
 
-  const liveCurrentWeekEffort =
-    Math.round(
-      currentWeekLeafTasks.reduce((acc, t) => acc + getMemberTaskEffort(t, account!), 0) * 100
-    ) / 100;
+  const liveCurrentWeekEffort = roundEffortStat(
+    currentWeekLeafTasks.reduce((acc, t) => acc + getMemberTaskEffort(t, account!), 0)
+  );
 
-  const currentWeekEffort = isSelectedWeekArchived
-    ? selectedWeekArchivedEffort
-    : liveCurrentWeekEffort;
+  const currentWeekEffort = roundEffortStat(
+    isSelectedWeekArchived ? selectedWeekArchivedEffort : liveCurrentWeekEffort
+  );
 
   // Avoid double-counting when selectedWeek is already part of archivedWeeksEffort
-  const totalEffortCumulative =
-    Math.round(
-      (archivedWeeksEffort +
-        extraUnarchivedPastEffort +
-        (isSelectedWeekArchived ? 0 : currentWeekEffort)) *
-        100
-    ) / 100;
+  const totalEffortCumulative = roundEffortStat(
+    archivedWeeksEffort +
+      extraUnarchivedPastEffort +
+      (isSelectedWeekArchived ? 0 : currentWeekEffort)
+  );
 
   return {
     totalEffortCumulative,
     currentWeekEffort,
-    archivedWeeksEffort,
+    archivedWeeksEffort: roundEffortStat(archivedWeeksEffort),
     activeTasksCount,
     completedTasksCount,
     archivedWeeksCount,

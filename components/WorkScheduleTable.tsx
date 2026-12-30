@@ -23,7 +23,7 @@ import { WeeklyReportModal } from './WeeklyReportModal';
 import { TaskDetailModal } from './TaskDetailModal';
 import { TaskDiscussionModal } from './TaskDiscussionModal';
 import { TicketDetailModal } from './TicketDetailModal';
-import { calculateTaskAccumulatedEffort, getTaskForWeekView } from '../lib/taskEffortHelper';
+import { calculateTaskAccumulatedEffort, getTaskForWeekView, roundEffortStat } from '../lib/taskEffortHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
 import { resolveTaskDisplayRole } from '../lib/taskPrefixHelper';
 import {
@@ -1146,32 +1146,30 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     }, 40);
   }, []);
 
-  const totalEstimatedEffort =
-    Math.round(
-      filteredTasks.reduce((acc, t) => {
-        const hasSubtasksInFiltered = filteredTasks.some((st) => st.subtaskParentId === t.id);
-        if (hasSubtasksInFiltered) return acc;
-        if (subTab === 'MY_TASKS' && currentUser?.account) {
-          const isPrimary = t.assigneeAccount?.toLowerCase() === currentUser.account.toLowerCase();
-          if (!isPrimary) {
-            return acc + getMemberTaskEffort(t, currentUser.account);
-          }
-        }
-        return acc + (t.estimatedEffort || 0);
-      }, 0) * 100
-    ) / 100;
-
-  const totalActualEffort =
-    Math.round(
-      filteredTasks.reduce((acc, t) => {
-        const hasSubtasksInFiltered = filteredTasks.some((st) => st.subtaskParentId === t.id);
-        if (hasSubtasksInFiltered) return acc;
-        if (subTab === 'MY_TASKS' && currentUser?.account) {
+  const totalEstimatedEffort = roundEffortStat(
+    filteredTasks.reduce((acc, t) => {
+      const hasSubtasksInFiltered = filteredTasks.some((st) => st.subtaskParentId === t.id);
+      if (hasSubtasksInFiltered) return acc;
+      if (subTab === 'MY_TASKS' && currentUser?.account) {
+        const isPrimary = t.assigneeAccount?.toLowerCase() === currentUser.account.toLowerCase();
+        if (!isPrimary) {
           return acc + getMemberTaskEffort(t, currentUser.account);
         }
-        return acc + (t.actualEffort || 0);
-      }, 0) * 100
-    ) / 100;
+      }
+      return acc + (t.estimatedEffort || 0);
+    }, 0)
+  );
+
+  const totalActualEffort = roundEffortStat(
+    filteredTasks.reduce((acc, t) => {
+      const hasSubtasksInFiltered = filteredTasks.some((st) => st.subtaskParentId === t.id);
+      if (hasSubtasksInFiltered) return acc;
+      if (subTab === 'MY_TASKS' && currentUser?.account) {
+        return acc + getMemberTaskEffort(t, currentUser.account);
+      }
+      return acc + (t.actualEffort || 0);
+    }, 0)
+  );
 
   // Single-source precomputed data for Desktop Table, Mobile Cards, and STT numbering
   const preparedScheduleData = useMemo(() => {
@@ -1181,10 +1179,12 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     if (subTab === 'ALL_TASKS') {
       const preparedGroups = groupedTasksByRole.map((group) => {
         const cfg = getRoleConfig(group.role);
-        const groupTotalEst =
-          Math.round(group.tasks.reduce((sum, item) => sum + (item.estimatedEffort || 0), 0) * 100) / 100;
-        const groupTotalActual =
-          Math.round(group.tasks.reduce((sum, item) => sum + (item.actualEffort || 0), 0) * 100) / 100;
+        const groupTotalEst = roundEffortStat(
+          group.tasks.reduce((sum, item) => sum + (item.estimatedEffort || 0), 0)
+        );
+        const groupTotalActual = roundEffortStat(
+          group.tasks.reduce((sum, item) => sum + (item.actualEffort || 0), 0)
+        );
         const { unassignedMembers, unassignedTasks } = getRoleUnassignedData(group.role);
 
         const tasksByAccountMap = new Map<string, Task[]>();
@@ -2407,14 +2407,12 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
                 groupedTasksByRole.find((g) => g.role === activeRoleInView) || groupedTasksByRole[0];
               if (!activeGroup) return null;
               const cfg = getRoleConfig(activeGroup.role);
-              const groupTotalEst =
-                Math.round(
-                  activeGroup.tasks.reduce((sum, item) => sum + (item.estimatedEffort || 0), 0) * 100
-                ) / 100;
-              const groupTotalActual =
-                Math.round(
-                  activeGroup.tasks.reduce((sum, item) => sum + (item.actualEffort || 0), 0) * 100
-                ) / 100;
+              const groupTotalEst = roundEffortStat(
+                activeGroup.tasks.reduce((sum, item) => sum + (item.estimatedEffort || 0), 0)
+              );
+              const groupTotalActual = roundEffortStat(
+                activeGroup.tasks.reduce((sum, item) => sum + (item.actualEffort || 0), 0)
+              );
               const displayEffort = activeGroup.tasks.some((item) => !!item.lastSubmittedAt)
                 ? groupTotalActual
                 : groupTotalEst;

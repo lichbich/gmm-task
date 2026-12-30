@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { User, Milestone, Task, TaskStatus, TaskWeeklyHistoryEntry, WeeklyAwardSummary, WeeklyHistoryArchive, RoleItem, ProjectResource, TaskActivityLog, TicketActivityLog, UserRole, Specialization, isTaskUnworked, Ticket, TicketComment, TicketPriority, TicketStatus, getUserRoleInSpec, buildNormalizedSpecRoles, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, isUserAdminOrPO, getMemberTaskEffort, isRoleMatched, getUserLevelRank, isUserDisabled, DeletedTaskRecord, TRASH_RETENTION_DAYS } from '../types/task';
+import { User, Milestone, Task, TaskStatus, TaskWeeklyHistoryEntry, WeeklyAwardSummary, WeeklyHistoryArchive, RoleItem, ProjectResource, TaskActivityLog, TicketActivityLog, UserRole, Specialization, isTaskUnworked, Ticket, TicketComment, TicketPriority, TicketStatus, getUserRoleInSpec, buildNormalizedSpecRoles, getTodayDateOnlyString, formatDateOnlyDisplay, normalizeOnboardDate, isUserPM, isUserAdminOrPM, isUserAdminOrPO, getMemberTaskEffort, isRoleMatched, getUserLevelRank, isUserDisabled, DeletedTaskRecord, TRASH_RETENTION_DAYS } from '../types/task';
 import { sahoToast } from '../components/common/SahoToast';
 import { triggerSeasonalBurst } from '../lib/seasonalEvents';
 import {
@@ -36,6 +36,7 @@ import {
   checkUserSystemPermission,
   isRootAdminAccount,
   preserveRootAdminOnlyPermissions,
+  pruneRedundantOverrides,
 } from '../lib/permissionsHelper';
 import { nativeReplaceHistoryUrl } from '../lib/sahoUrl';
 import { ensureTaskTitlePrefix, resolveTaskDisplayRole } from '../lib/taskPrefixHelper';
@@ -165,6 +166,7 @@ interface AppContextType {
         specializations: Specialization[];
         technologies: string;
         birthDate: string;
+        onboardDate?: string;
       };
       existingUserId?: string;
     }[]
@@ -2598,6 +2600,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         specializations: Specialization[];
         technologies: string;
         birthDate: string;
+        onboardDate?: string;
       };
       existingUserId?: string;
     }[]
@@ -2643,6 +2646,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             phone: m.phone || existingUser.phone,
             technologies: m.technologies || existingUser.technologies,
             birthDate: m.birthDate ? Number(m.birthDate) || m.birthDate : existingUser.birthDate,
+            onboardDate: normalizeOnboardDate(m.onboardDate) || existingUser.onboardDate,
             status: 'active',
             disabled: false,
           };
@@ -2665,6 +2669,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             phone: m.phone || '',
             technologies: m.technologies || '',
             birthDate: m.birthDate ? Number(m.birthDate) || m.birthDate : undefined,
+            onboardDate: normalizeOnboardDate(m.onboardDate) || undefined,
             password: hashedPassword,
             tempPassword: tempPassword,
             firstLoginCompleted: false,
@@ -7034,10 +7039,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateSystemPermissions = async (matrix: SystemPermissionsMatrix) => {
     try {
+      const prunedMatrix = pruneRedundantOverrides(matrix, users);
       const guardedMatrix =
         !isRootAdminAccount(authSession) && systemPermissions
-          ? preserveRootAdminOnlyPermissions(systemPermissions, matrix)
-          : matrix;
+          ? preserveRootAdminOnlyPermissions(systemPermissions, prunedMatrix)
+          : prunedMatrix;
       const cleanMatrix = sanitizeForFirebase<SystemPermissionsMatrix>({
         rolePermissions: guardedMatrix.rolePermissions || {},
         teamOverrides: guardedMatrix.teamOverrides || {},

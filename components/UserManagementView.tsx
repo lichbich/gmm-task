@@ -14,6 +14,8 @@ import {
   getUserRoleInSpec,
   calculateHighestRole,
   isUserAdminOrPO,
+  formatDateOnlyDisplay,
+  normalizeOnboardDate,
 } from '../types/task';
 import {
   Users,
@@ -53,6 +55,7 @@ import {
   Send,
 } from 'lucide-react';
 import { Dropdown } from './common/Dropdown';
+import { DatePicker } from './common/DatePicker';
 import { Modal } from './common/Modal';
 import { UserDetailModal } from './UserDetailModal';
 import { TaskDetailModal } from './TaskDetailModal';
@@ -74,6 +77,7 @@ export type SheetFieldKey =
   | 'level'
   | 'technologies'
   | 'birthDate'
+  | 'onboardDate'
   | 'effort'
   | 'effortTotal'
   | 'skip';
@@ -112,6 +116,7 @@ export const AVAILABLE_SHEET_FIELDS: { key: SheetFieldKey; label: string; defaul
   { key: 'phone', label: 'Phone (Số điện thoại)', defaultName: 'Phone' },
   { key: 'technologies', label: 'Technology (Công nghệ)', defaultName: 'Technology' },
   { key: 'birthDate', label: 'BirthDate (Năm sinh)', defaultName: 'BirthDate' },
+  { key: 'onboardDate', label: 'OnboardDate (Ngày onboard)', defaultName: 'OnboardDate' },
   { key: 'effort', label: 'Effort (Giờ tuần)', defaultName: 'Effort' },
   { key: 'effortTotal', label: 'Effort Total (Tổng giờ)', defaultName: 'Effort Total' },
   { key: 'skip', label: 'Cột bỏ qua / Cột trống (Skip)', defaultName: 'Bỏ Qua' },
@@ -130,6 +135,7 @@ export interface ParsedSheetMember {
   specializations: Specialization[];
   technologies: string;
   birthDate: string;
+  onboardDate: string;
 }
 
 export const parseSheetRowWithColumns = (
@@ -156,6 +162,7 @@ export const parseSheetRowWithColumns = (
     specializations: [],
     technologies: '',
     birthDate: '',
+    onboardDate: '',
   };
 
   let roleRaw = '';
@@ -187,6 +194,9 @@ export const parseSheetRowWithColumns = (
         break;
       case 'birthDate':
         result.birthDate = val;
+        break;
+      case 'onboardDate':
+        result.onboardDate = normalizeOnboardDate(val);
         break;
       case 'role':
         roleRaw = val;
@@ -394,10 +404,10 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   }, [activeSubTabProp, resolveAllowedSubTab]);
 
   // SORT STATE FOR USER TABLE
-  const [sortField, setSortField] = useState<'account' | 'name' | 'role' | 'level' | null>(null);
+  const [sortField, setSortField] = useState<'account' | 'name' | 'role' | 'level' | 'onboardDate' | null>(null);
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
 
-  const handleSort = (field: 'account' | 'name' | 'role' | 'level') => {
+  const handleSort = (field: 'account' | 'name' | 'role' | 'level' | 'onboardDate') => {
     if (sortField === field) {
       if (sortOrder === 'asc') {
         setSortOrder('desc');
@@ -553,6 +563,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const [userTelegramAccount, setUserTelegramAccount] = useState('');
   const [userTechnologies, setUserTechnologies] = useState('');
   const [userBirthDate, setUserBirthDate] = useState('');
+  const [userOnboardDate, setUserOnboardDate] = useState('');
   const [sendWelcomeEmail, setSendWelcomeEmail] = useState(true);
   const [isCreatingUser, setIsCreatingUser] = useState(false);
   const [isTelegramSettingsOpen, setIsTelegramSettingsOpen] = useState(false);
@@ -793,6 +804,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     setUserPhone(parsed.phone || (existingUser?.phone ?? ''));
     setUserTechnologies(parsed.technologies || (existingUser?.technologies ?? ''));
     setUserBirthDate(parsed.birthDate || (existingUser?.birthDate ? String(existingUser.birthDate) : ''));
+    setUserOnboardDate(parsed.onboardDate || normalizeOnboardDate(existingUser?.onboardDate));
 
     if (existingUser) {
       setEditingUserId(existingUser.id);
@@ -965,6 +977,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     setUserTelegramAccount('');
     setUserTechnologies('');
     setUserBirthDate('');
+    setUserOnboardDate('');
     setSendWelcomeEmail(true);
     setQuickPasteInput('');
     setPasteFeedback(null);
@@ -1002,6 +1015,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     setUserTelegramAccount(user.telegramAccount || '');
     setUserTechnologies(user.technologies || '');
     setUserBirthDate(user.birthDate ? String(user.birthDate) : '');
+    setUserOnboardDate(normalizeOnboardDate(user.onboardDate));
     setQuickPasteInput('');
     setPasteFeedback(null);
     setMultiParsedList([]);
@@ -1134,6 +1148,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       telegramAccount: cleanTelegramAcc,
       technologies: userTechnologies.trim(),
       birthDate: userBirthDate.trim(),
+      onboardDate: normalizeOnboardDate(userOnboardDate),
     };
 
     if (editingUserId) {
@@ -1219,6 +1234,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
           userTelegramAccount.trim().replace(/^@+/, '') !== (orig.telegramAccount || '') ||
           userTechnologies.trim() !== (orig.technologies || '') ||
           userBirthDate.trim() !== (orig.birthDate ? String(orig.birthDate) : '') ||
+          normalizeOnboardDate(userOnboardDate) !== normalizeOnboardDate(orig.onboardDate) ||
           JSON.stringify(selectedSpecs) !== JSON.stringify(orig.specializations || ['BA']);
       }
     } else {
@@ -1231,7 +1247,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         userPhone.trim() !== '' ||
         userTelegramAccount.trim() !== '' ||
         userTechnologies.trim() !== '' ||
-        userBirthDate.trim() !== '';
+        userBirthDate.trim() !== '' ||
+        userOnboardDate.trim() !== '';
     }
 
     if (isDirty) {
@@ -1261,6 +1278,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     userTelegramAccount,
     userTechnologies,
     userBirthDate,
+    userOnboardDate,
     selectedSpecs,
     confirmDialog,
   ]);
@@ -1828,6 +1846,26 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                       </div>
                     </th>
 
+                    {/* ONBOARD Header */}
+                    <th
+                      onClick={() => handleSort('onboardDate')}
+                      className="py-3 px-3 cursor-pointer select-none hover:text-[#1890FF] transition group whitespace-nowrap"
+                      title="Bấm để sắp xếp theo ngày onboard"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span>ONBOARD</span>
+                        {sortField === 'onboardDate' ? (
+                          sortOrder === 'asc' ? (
+                            <ArrowUp className="w-3.5 h-3.5 text-[#1890FF] shrink-0" />
+                          ) : (
+                            <ArrowDown className="w-3.5 h-3.5 text-[#1890FF] shrink-0" />
+                          )
+                        ) : (
+                          <ArrowUpDown className="w-3 h-3 text-[#A2A6B4] opacity-60 group-hover:opacity-100 shrink-0" />
+                        )}
+                      </div>
+                    </th>
+
                     <th className="py-3 px-3">TECHNOLOGY</th>
                     {isAdmin && <th className="py-3 px-3 text-right">THAO TÁC</th>}
                   </tr>
@@ -1871,6 +1909,14 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                         }
                         valA = a.role || '';
                         valB = b.role || '';
+                      } else if (sortField === 'onboardDate') {
+                        const normA = normalizeOnboardDate(a.onboardDate);
+                        const normB = normalizeOnboardDate(b.onboardDate);
+                        if (!normA && !normB) return 0;
+                        if (!normA) return 1;
+                        if (!normB) return -1;
+                        const cmp = normA.localeCompare(normB);
+                        return sortOrder === 'asc' ? cmp : -cmp;
                       }
 
                       const cmp = valA.localeCompare(valB, 'vi', { sensitivity: 'base' });
@@ -1977,6 +2023,17 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                             >
                               {u.role}
                             </span>
+                          </td>
+                          <td className="py-3 px-3 text-[11px] whitespace-nowrap">
+                            {(() => {
+                              const effOnboard = normalizeOnboardDate(u.onboardDate);
+                              if (!effOnboard) return <span className="text-slate-400">—</span>;
+                              return (
+                                <span className="font-mono font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                                  {formatDateOnlyDisplay(effOnboard)}
+                                </span>
+                              );
+                            })()}
                           </td>
                           <td className="py-3 px-3 text-[11px] text-slate-600 font-semibold">{u.technologies || '—'}</td>
                           {isAdmin && (
@@ -2103,6 +2160,15 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                             {u.technologies}
                           </span>
                         )}
+                        {(() => {
+                          const effOnboard = normalizeOnboardDate(u.onboardDate);
+                          if (!effOnboard) return null;
+                          return (
+                            <span className="text-[10px] font-semibold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded font-mono tabular-nums">
+                              Onboard: {formatDateOnlyDisplay(effOnboard)}
+                            </span>
+                          );
+                        })()}
                       </div>
 
                       {/* Contact Info & Actions */}
@@ -3222,6 +3288,19 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               />
             </div>
 
+            <div>
+              <label className="text-[13px] font-medium text-[#1D202A] dark:text-slate-200 block mb-1.5">
+                Ngày Onboard:
+              </label>
+              <DatePicker
+                value={userOnboardDate}
+                onChange={setUserOnboardDate}
+                placeholder="Chọn ngày onboard..."
+                size="lg"
+                buttonClassName="h-[38px] text-xs"
+              />
+            </div>
+
             {/* Row 4: CCCD | Technology */}
             <div>
               <label className="text-[13px] font-medium text-[#1D202A] dark:text-slate-200 block mb-1.5">
@@ -4058,6 +4137,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                   <th className="px-3 py-2.5">Gmail / SĐT</th>
                   <th className="px-3 py-2.5">Công Nghệ</th>
                   <th className="px-3 py-2.5">Năm Sinh</th>
+                  <th className="px-3 py-2.5">Ngày Onboard</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white">
@@ -4142,6 +4222,9 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                       </td>
                       <td className="px-3 py-2 font-mono text-[11px] text-slate-600 text-center">
                         {item.member.birthDate || '-'}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-600 text-center whitespace-nowrap">
+                        {item.member.onboardDate ? formatDateOnlyDisplay(item.member.onboardDate) : '-'}
                       </td>
                     </tr>
                   );

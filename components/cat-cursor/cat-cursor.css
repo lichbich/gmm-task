@@ -1,5 +1,6 @@
 /* Ẩn con trỏ hệ thống khi bật chế độ chấm tròn trên thiết bị có chuột */
 @media (pointer: fine) {
+
   html.cat-dot-cursor,
   html.cat-dot-cursor * {
     cursor: none !important;
@@ -16,7 +17,7 @@
   }
 }
 
-/* Chấm tròn giống ảnh mẫu: lõi đen đặc viền trắng sắc nét */
+/* Chấm tròn pointer */
 .cat-cursor-dot {
   position: fixed;
   top: 0;
@@ -57,6 +58,7 @@
     opacity: 0.95;
     transform: translate(-50%, -50%) scale(0.22, 0.0825);
   }
+
   100% {
     opacity: 0;
     transform: translate(-50%, -50%) scale(1, 0.375);
