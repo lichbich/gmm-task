@@ -317,6 +317,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     rooms,
     isRoomsLoaded,
     summaries,
+    acquireSummariesSubscription,
     schedules,
     activeRoomId,
     activeRoom,
@@ -406,6 +407,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     completeSchedule,
     reopenSchedule,
   } = useMeeting();
+
+  // Subscribe to meeting summaries ONLY while MeetingsView is mounted (saves RAM on task tabs)
+  useEffect(() => acquireSummariesSubscription(), [acquireSummariesSubscription]);
 
   // Only the user who created the booked meeting, Admin, or Role Leader (for Sunday role weekly meeting) can manually end a scheduled meeting
   const canEndSchedule = useCallback(

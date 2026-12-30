@@ -117,7 +117,7 @@ function getRoleGradient(role?: string): string {
   }
 }
 
-export const UserAvatar: React.FC<UserAvatarProps> = ({
+const UserAvatarInner: React.FC<UserAvatarProps> = ({
   user,
   account,
   name,
@@ -155,38 +155,42 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
 
   const initials = effectiveAccount.slice(0, 2).toUpperCase();
   const seedName = (effectiveName || effectiveAccount || 'NV').trim() || 'NV';
+  const accLower = effectiveAccount.trim().toLowerCase();
+  const precomputedProfile = app?.memberAvatarProfiles?.get(accLower);
 
-  // 1. Collision-free traits: ensure every member has a distinctive (face, color) combination
+  // 1. Collision-free traits: O(1) lookup from precomputed profile map when available
   const { face: autoFace, color: autoColor } = React.useMemo(() => {
+    if (face && color) return { face, color };
+    if (precomputedProfile) return { face: precomputedProfile.face, color: precomputedProfile.color };
     return getMemberUniqueTraits(effectiveAccount, app?.users);
-  }, [effectiveAccount, app?.users]);
+  }, [face, color, precomputedProfile, effectiveAccount, app?.users]);
 
   const resolvedFace = face ?? autoFace;
   const resolvedColor = color ?? autoColor;
 
-  // 2. Dynamic emotion based on task state
-  const todayStr = React.useMemo(() => {
-    return getTodayDateOnlyString(app?.simulatedTime);
-  }, [app?.simulatedTime]);
-
+  // 2. Dynamic emotion based on task state (O(1) lookup from precomputed profile map)
   const emotionResult = React.useMemo(() => {
     if (expression) {
       return { expression, reason: '' };
+    }
+    if (precomputedProfile) {
+      return { expression: precomputedProfile.expression, reason: precomputedProfile.reason };
     }
     return computeMemberEmotion(
       effectiveAccount,
       app?.tasks,
       app?.users,
-      todayStr,
+      getTodayDateOnlyString(app?.simulatedTime),
       app?.selectedWeek,
       app?.selectedYear
     );
   }, [
     expression,
+    precomputedProfile,
     effectiveAccount,
     app?.tasks,
     app?.users,
-    todayStr,
+    app?.simulatedTime,
     app?.selectedWeek,
     app?.selectedYear,
   ]);
@@ -220,7 +224,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
     }`;
 
   const effectiveAnimate = animate || (animateOnHover && isHovered);
-  const effectiveGaze = gaze ?? (animateOnHover && isHovered ? 'pointer' : undefined);
+  const effectiveGaze = effectiveAnimate ? (gaze ?? 'pointer') : undefined;
 
   const emotionAnimClass =
     animateEmotion && !effectiveAvatarUrl
@@ -288,4 +292,6 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
     </div>
   );
 };
+
+export const UserAvatar = React.memo(UserAvatarInner);
 

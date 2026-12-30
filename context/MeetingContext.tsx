@@ -155,6 +155,7 @@ interface MeetingContextValue {
   rooms: MeetingRoomRecord[];
   isRoomsLoaded: boolean;
   summaries: MeetingSummaryRecord[];
+  acquireSummariesSubscription: () => () => void;
   schedules: MeetingScheduleRecord[];
   totalActiveParticipants: number;
   activeRoomsCount: number;
@@ -1274,6 +1275,16 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
   const [isRoomsLoaded, setIsRoomsLoaded] = useState<boolean>(false);
   const [summaries, setSummaries] = useState<MeetingSummaryRecord[]>([]);
+  const [summariesSubCount, setSummariesSubCount] = useState<number>(0);
+  const acquireSummariesSubscription = useCallback(() => {
+    setSummariesSubCount((c) => c + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      setSummariesSubCount((c) => Math.max(0, c - 1));
+    };
+  }, []);
   const [dbSchedulesMap, setDbSchedulesMap] = useState<
     Record<string, Partial<MeetingScheduleRecord>>
   >({});
@@ -1755,41 +1766,6 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       saveLocalMeetingRoomsCache(cleaned);
     });
 
-    const summariesRef = ref(database, `${MEETINGS_ROOT_NODE}/summaries`);
-    const unsubSummaries = onValue(summariesRef, (snap) => {
-      if (!snap.exists()) {
-        setSummaries([]);
-        return;
-      }
-      const rawMap = snap.val() as Record<string, Partial<MeetingSummaryRecord>>;
-      const toArray = <T,>(val: unknown): T[] => {
-        if (Array.isArray(val)) return val.filter(Boolean) as T[];
-        if (val && typeof val === 'object') return Object.values(val).filter(Boolean) as T[];
-        return [];
-      };
-      const list: MeetingSummaryRecord[] = Object.entries(rawMap || {})
-        .filter(([, item]) => Boolean(item && typeof item === 'object'))
-        .map(([key, item]) => ({
-          ...(item as MeetingSummaryRecord),
-          id: item.id || key,
-          summary: typeof item.summary === 'string' ? item.summary : '',
-          dialogueHighlights: toArray(item.dialogueHighlights),
-          decisions: toArray(item.decisions),
-          actionItems: toArray(item.actionItems),
-          participants: toArray(item.participants),
-          comments:
-            item.comments && typeof item.comments === 'object'
-              ? (item.comments as Record<string, MeetingSummaryComment>)
-              : {},
-          editLogs:
-            item.editLogs && typeof item.editLogs === 'object'
-              ? (item.editLogs as Record<string, MeetingSummaryEditLog>)
-              : {},
-        }));
-      list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      setSummaries(list);
-    });
-
     const schedulesRef = ref(database, `${MEETINGS_ROOT_NODE}/schedules`);
     const unsubSchedules = onValue(schedulesRef, (snap) => {
       if (!snap.exists()) {
@@ -1892,12 +1868,59 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     return () => {
       unsubRooms();
-      unsubSummaries();
       unsubSchedules();
       unsubDeletedDefaults();
       unsubDeletedSystemScheds();
     };
   }, [currentUser, canUseMeetings]);
+
+  // Lazy-subscribe to `/saho-meetings/summaries` ONLY when MeetingsView is open,
+  // a schedule detail modal is open, or user is in an active call (saves RAM across task tabs).
+  useEffect(() => {
+    if (!currentUser || !canUseMeetings || (summariesSubCount <= 0 && !activeRoomId)) {
+      setSummaries([]);
+      return;
+    }
+
+    const summariesRef = ref(database, `${MEETINGS_ROOT_NODE}/summaries`);
+    const unsubSummaries = onValue(summariesRef, (snap) => {
+      if (!snap.exists()) {
+        setSummaries([]);
+        return;
+      }
+      const rawMap = snap.val() as Record<string, Partial<MeetingSummaryRecord>>;
+      const toArray = <T,>(val: unknown): T[] => {
+        if (Array.isArray(val)) return val.filter(Boolean) as T[];
+        if (val && typeof val === 'object') return Object.values(val).filter(Boolean) as T[];
+        return [];
+      };
+      const list: MeetingSummaryRecord[] = Object.entries(rawMap || {})
+        .filter(([, item]) => Boolean(item && typeof item === 'object'))
+        .map(([key, item]) => ({
+          ...(item as MeetingSummaryRecord),
+          id: item.id || key,
+          summary: typeof item.summary === 'string' ? item.summary : '',
+          dialogueHighlights: toArray(item.dialogueHighlights),
+          decisions: toArray(item.decisions),
+          actionItems: toArray(item.actionItems),
+          participants: toArray(item.participants),
+          comments:
+            item.comments && typeof item.comments === 'object'
+              ? (item.comments as Record<string, MeetingSummaryComment>)
+              : {},
+          editLogs:
+            item.editLogs && typeof item.editLogs === 'object'
+              ? (item.editLogs as Record<string, MeetingSummaryEditLog>)
+              : {},
+        }));
+      list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      setSummaries(list);
+    });
+
+    return () => {
+      unsubSummaries();
+    };
+  }, [currentUser, canUseMeetings, summariesSubCount, activeRoomId]);
 
   // Build unified, equal list of all meeting rooms (pinned first, then custom shared sortOrder for everyone)
   const rooms = useMemo<MeetingRoomRecord[]>(() => {
@@ -9683,6 +9706,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       canUseMeetings,
       schedules,
       summaries,
+      acquireSummariesSubscription,
       rooms,
       stopAiAudioCapture,
       parseScheduleStartMs,
@@ -9713,6 +9737,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         rooms,
         isRoomsLoaded,
         summaries,
+        acquireSummariesSubscription,
         schedules,
         totalActiveParticipants,
         activeRoomsCount,

@@ -14,6 +14,7 @@ interface TaskSupportersBadgeProps {
   primaryAssignee?: string;
   currentViewingAccount?: string;
   className?: string;
+  disableAvatarAnimation?: boolean;
 }
 
 interface PopoverCoords {
@@ -32,6 +33,7 @@ export const TaskSupportersBadge: React.FC<TaskSupportersBadgeProps> = ({
   primaryAssignee,
   currentViewingAccount,
   className = '',
+  disableAvatarAnimation = false,
 }) => {
   const { authSession, currentUser } = useApp();
   const loggedInAccount = authSession?.account || currentUser?.account;
@@ -240,7 +242,15 @@ export const TaskSupportersBadge: React.FC<TaskSupportersBadgeProps> = ({
                     ? 'text-amber-200 bg-amber-950/40 border-amber-500/50'
                     : 'text-amber-200 bg-slate-800/80 border-amber-500/30'
                 }`}>
-                  <UserAvatar user={primaryUser} account={primaryAssignee} size="xs" shape="circle" />
+                  <UserAvatar
+                    user={primaryUser}
+                    account={primaryAssignee}
+                    size="xs"
+                    shape="circle"
+                    animate={false}
+                    animateOnHover={!disableAvatarAnimation}
+                    animateEmotion={false}
+                  />
                   <div className="flex flex-col min-w-0 leading-tight">
                     <span className="font-bold text-white truncate max-w-[145px]">
                       {primaryUser?.name || primaryAssignee} {isPrimaryMe && '(Bạn)'}
@@ -274,7 +284,15 @@ export const TaskSupportersBadge: React.FC<TaskSupportersBadgeProps> = ({
                   isMe ? 'bg-indigo-950/80 border border-indigo-500/50 text-indigo-200' : 'text-slate-200'
                 }`}
               >
-                <UserAvatar user={supUser} account={supAcc} size="xs" shape="circle" />
+                <UserAvatar
+                  user={supUser}
+                  account={supAcc}
+                  size="xs"
+                  shape="circle"
+                  animate={false}
+                  animateOnHover={!disableAvatarAnimation}
+                  animateEmotion={false}
+                />
                 <div className="flex flex-col min-w-0 leading-tight">
                   <span className="font-semibold text-white truncate max-w-[140px]">
                     {supUser?.name || supAcc} {isMe && '(Bạn)'}

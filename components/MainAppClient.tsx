@@ -17,7 +17,6 @@ import { TaskModal } from './TaskModal';
 import { TaskDetailModal } from './TaskDetailModal';
 import { TaskDiscussionModal } from './TaskDiscussionModal';
 import { WeeklyReportModal } from './WeeklyReportModal';
-import { LoginModal } from './LoginModal';
 import { QuickResourceFloatingButton } from './QuickResourceFloatingButton';
 import { ScrollToTopButton } from './ScrollToTopButton';
 import { AutoUpdateBanner } from './AutoUpdateBanner';
@@ -80,18 +79,9 @@ const AIAssistantDrawer = dynamic(
   () => import('./AIAssistantDrawer').then((m) => ({ default: m.AIAssistantDrawer })),
   { ssr: false }
 );
-
-const KeepAliveTab = React.memo(
-  function KeepAliveTab({
-    isActive,
-    children,
-  }: {
-    isActive: boolean;
-    children: React.ReactNode;
-  }) {
-    return <div className={isActive ? 'block' : 'hidden'}>{children}</div>;
-  },
-  (prev, next) => !prev.isActive && !next.isActive
+const LoginModal = dynamic(
+  () => import('./LoginModal').then((m) => ({ default: m.LoginModal })),
+  { ssr: false }
 );
 
 const FrozenWhenClosed = React.memo(
@@ -198,9 +188,6 @@ function MainApp() {
     return 'USERS';
   };
   const effectiveUserSubTab: UserSubTabType = resolveAllowedUserSubTab(activeUserSubTab);
-  const [scheduleWarm, setScheduleWarm] = useState<boolean>(
-    () => getInitialMainSection() === 'tasks' && getInitialTaskTab() === 'schedule'
-  );
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       try {
@@ -224,14 +211,6 @@ function MainApp() {
       return next;
     });
   };
-
-  useEffect(() => {
-    if (activeMainSection !== 'tasks') {
-      setScheduleWarm(false);
-    } else if (activeTaskTab === 'schedule') {
-      setScheduleWarm(true);
-    }
-  }, [activeMainSection, activeTaskTab]);
 
   const [selectedTaskForEdit, setSelectedTaskForEdit] = useState<Task | null>(null);
   const [selectedTaskForDetail, setSelectedTaskForDetail] = useState<Task | null>(null);
@@ -890,13 +869,11 @@ function MainApp() {
               {/* MAIN SECTION 1: TASK MANAGEMENT */}
               {activeMainSection === 'tasks' && (
                 <div>
-                  {(scheduleWarm || activeTaskTab === 'schedule') && (
-                    <KeepAliveTab isActive={activeTaskTab === 'schedule'}>
-                      <WorkScheduleTable
-                        onOpenTaskModal={handleOpenTaskModal}
-                        isActive={activeMainSection === 'tasks' && activeTaskTab === 'schedule'}
-                      />
-                    </KeepAliveTab>
+                  {activeTaskTab === 'schedule' && (
+                    <WorkScheduleTable
+                      onOpenTaskModal={handleOpenTaskModal}
+                      isActive={activeMainSection === 'tasks' && activeTaskTab === 'schedule'}
+                    />
                   )}
                   {activeTaskTab === 'milestones' && (
                     <MilestonesView

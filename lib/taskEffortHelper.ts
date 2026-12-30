@@ -861,7 +861,12 @@ export const calculateUserCumulativeEffortStats = ({
     });
   };
   registerContainerIds(tasks);
-  weeklyArchives.forEach((a) => registerContainerIds(a.tasksSnapshot));
+  weeklyArchives.forEach((a) => {
+    registerContainerIds(a.tasksSnapshot);
+    (a.containerParentIds || []).forEach((pid) => {
+      if (pid) mainTaskIdSet.add(pid);
+    });
+  });
 
   // 2. Deduplicate finalized archives by (year, normalizedWeek) keeping latest archivedAt
   const uniqueArchivesMap = new Map<string, WeeklyHistoryArchive>();

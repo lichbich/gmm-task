@@ -17,7 +17,19 @@ import {
 } from '../lib/taskEffortHelper';
 import { INITIAL_PROJECT_RESOURCES } from '../lib/mockData';
 import { database, ref, onValue, set, update, remove, get, DB_ROOT_NODE } from '../lib/firebase';
-import { readCachedWeeklyArchives, writeCachedWeeklyArchives } from '../lib/weeklyArchivesCache';
+import {
+  buildLiteArchiveMeta,
+  readCachedWeeklyArchivesMeta,
+  readCachedArchiveWeekSnapshot,
+  writeCachedWeeklyArchivesSplit,
+  writeCachedSingleArchiveWeek,
+  writeCachedArchiveWeekSnapshotOnly,
+  deleteCachedArchiveWeeks,
+} from '../lib/weeklyArchivesCache';
+import {
+  MemberAvatarProfile,
+  computeAllMemberAvatarProfiles,
+} from '../lib/avatarHelper';
 import { hashPassword, verifyPassword, generateTemporaryPassword } from '../lib/crypto';
 import { ConfirmModal, ConfirmDialogOptions } from '../components/ConfirmModal';
 import { AppNotification } from '../types/notification';
@@ -271,6 +283,10 @@ interface AppContextType {
   setSelectedYear: (year: number) => void;
   
   weeklyArchives: WeeklyHistoryArchive[];
+  loadArchiveWeekSnapshot: (archiveId: string) => Promise<Task[]>;
+  loadTaskAuditLogs: (taskId: string) => Promise<TaskActivityLog[]>;
+  acquireTrashSubscription: () => () => void;
+  memberAvatarProfiles: Map<string, MemberAvatarProfile>;
   finishWeekAndRollover: () => void;
   rollbackWeekArchive: (targetWeek: number, targetYear?: number) => void;
   transferTaskToNextWeek: (taskId: string, fromWeek: number, toWeek: number, year?: number) => void;
@@ -676,6 +692,174 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const healedSubtaskMilestoneIdsRef = useRef<Set<string>>(new Set());
   const purgedExpiredTrashRef = useRef<Set<string>>(new Set());
   const purgedExpiredNotifsRef = useRef<Set<string>>(new Set());
+  const rolesRef = useRef<RoleItem[]>(roles);
+  const milestonesRef = useRef<Milestone[]>(milestones);
+  const weeklyArchivesRef = useRef<WeeklyHistoryArchive[]>(weeklyArchives);
+  rolesRef.current = roles;
+  milestonesRef.current = milestones;
+  weeklyArchivesRef.current = weeklyArchives;
+  const hasRunIntegrityShieldRef = useRef<boolean>(false);
+  const localTasksSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onDemandAuditLogsCacheRef = useRef<Map<string, TaskActivityLog[]>>(new Map());
+  const [trashSubCount, setTrashSubCount] = useState<number>(0);
+
+  const scheduleLocalTasksCacheSave = useCallback((taskList: Task[]) => {
+    if (localTasksSaveTimerRef.current) clearTimeout(localTasksSaveTimerRef.current);
+    localTasksSaveTimerRef.current = setTimeout(() => {
+      localTasksSaveTimerRef.current = null;
+      saveLocalTasksCache(taskList);
+    }, 600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (localTasksSaveTimerRef.current) {
+        clearTimeout(localTasksSaveTimerRef.current);
+        localTasksSaveTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const acquireTrashSubscription = useCallback(() => {
+    setTrashSubCount((c) => c + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      setTrashSubCount((c) => Math.max(0, c - 1));
+    };
+  }, []);
+
+  const loadArchiveWeekSnapshot = useCallback(async (archiveId: string): Promise<Task[]> => {
+    if (!archiveId) return [];
+    try {
+      const cached = await readCachedArchiveWeekSnapshot(DB_ROOT_NODE, archiveId);
+      if (cached) return cached;
+    } catch {}
+    try {
+      const snap = await get(ref(database, `${DB_ROOT_NODE}/weeklyArchives/${archiveId}/tasksSnapshot`));
+      if (!snap.exists()) return [];
+      const raw = snap.val();
+      const list: Task[] = Array.isArray(raw)
+        ? raw.filter(Boolean)
+        : raw && typeof raw === 'object'
+        ? (Object.values(raw).filter(Boolean) as Task[])
+        : [];
+      void writeCachedArchiveWeekSnapshotOnly(DB_ROOT_NODE, archiveId, list, 0);
+      return list;
+    } catch (err) {
+      console.warn('Failed to load archive week snapshot:', archiveId, err);
+      return [];
+    }
+  }, []);
+
+  const loadTaskAuditLogs = useCallback(async (taskId: string): Promise<TaskActivityLog[]> => {
+    if (!taskId) return [];
+    const cached = onDemandAuditLogsCacheRef.current.get(taskId);
+    if (cached) {
+      onDemandAuditLogsCacheRef.current.delete(taskId);
+      onDemandAuditLogsCacheRef.current.set(taskId, cached);
+      return cached;
+    }
+    try {
+      const snap = await get(ref(database, `${DB_ROOT_NODE}/taskAuditLogs/${taskId}`));
+      const entries = snap.exists() ? normalizeActivityLogsList(snap.val()) : [];
+      entries.forEach((entry) => {
+        syncedAuditLogKeysRef.current.add(`${taskId}::${toSafeActivityLogKey(entry)}`);
+      });
+      const merged = mergeTaskActivityLogs(entries, taskAuditVaultRef.current[taskId]);
+      // Bounded LRU cache (max 24 opened tasks) so audit history never bloats RAM
+      const MAX_AUDIT_CACHE = 24;
+      onDemandAuditLogsCacheRef.current.set(taskId, merged);
+      taskAuditVaultRef.current[taskId] = merged;
+      while (onDemandAuditLogsCacheRef.current.size > MAX_AUDIT_CACHE) {
+        const oldestKey = onDemandAuditLogsCacheRef.current.keys().next().value;
+        if (!oldestKey) break;
+        onDemandAuditLogsCacheRef.current.delete(oldestKey);
+        delete taskAuditVaultRef.current[oldestKey];
+      }
+      return merged;
+    } catch (err) {
+      console.warn('Failed to load task audit logs:', taskId, err);
+      return taskAuditVaultRef.current[taskId] || [];
+    }
+  }, []);
+
+  // Lazy-subscribe to `deletedTasks` ONLY while TrashView is mounted; release RAM immediately on leave
+  useEffect(() => {
+    if (trashSubCount <= 0) {
+      setDeletedTasks([]);
+      return;
+    }
+    const trashRef = ref(database, `${DB_ROOT_NODE}/deletedTasks`);
+    const unsub = onValue(
+      trashRef,
+      (snap) => {
+        const remoteDeletedTasks: Record<string, any> = snap.exists() ? snap.val() || {} : {};
+        const localDeletedSet = getLocalDeletedTaskIds();
+        const retentionMs = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+        const nowMs = Date.now();
+        const expiredPurgeUpdates: Record<string, null> = {};
+        const activeTrashRecords: DeletedTaskRecord[] = [];
+
+        Object.entries(remoteDeletedTasks).forEach(([id, rawRec]) => {
+          if (!rawRec || typeof rawRec !== 'object') return;
+          const deletedMs = rawRec.deletedAt ? new Date(rawRec.deletedAt).getTime() : 0;
+          const isExpired =
+            deletedMs > 0 && !Number.isNaN(deletedMs) && nowMs - deletedMs >= retentionMs;
+
+          if (isExpired) {
+            if (!purgedExpiredTrashRef.current.has(id)) {
+              purgedExpiredTrashRef.current.add(id);
+              expiredPurgeUpdates[`${DB_ROOT_NODE}/deletedTasks/${id}`] = null;
+            }
+            localDeletedSet.delete(id);
+            return;
+          }
+
+          localDeletedSet.add(id);
+          if (rawRec.taskSnapshot && typeof rawRec.taskSnapshot === 'object') {
+            activeTrashRecords.push({
+              id: rawRec.id || id,
+              deletedAt: rawRec.deletedAt || new Date().toISOString(),
+              deletedBy: rawRec.deletedBy || 'user',
+              deletedByName: rawRec.deletedByName,
+              expiresAt:
+                rawRec.expiresAt ||
+                new Date((deletedMs || nowMs) + retentionMs).toISOString(),
+              taskSnapshot: rawRec.taskSnapshot as Task,
+            });
+          }
+        });
+
+        if (Object.keys(expiredPurgeUpdates).length > 0) {
+          update(ref(database), expiredPurgeUpdates).catch((err) =>
+            console.warn('Auto-purge expired trash entries failed:', err)
+          );
+        }
+
+        activeTrashRecords.sort(
+          (a, b) => new Date(b.deletedAt).getTime() - new Date(a.deletedAt).getTime()
+        );
+        setDeletedTasks(activeTrashRecords);
+
+        if (typeof window !== 'undefined') {
+          try {
+            localStorage.setItem(
+              LOCAL_STORAGE_DELETED_TASKS,
+              JSON.stringify(Array.from(localDeletedSet))
+            );
+          } catch (_) {}
+        }
+      },
+      (err) => {
+        console.warn('Trash listener warning:', err);
+      }
+    );
+    return () => {
+      unsub();
+    };
+  }, [trashSubCount]);
 
   // Cross-Role Request Tickets State
   const [tickets, setTickets] = useState<Ticket[]>([]);
@@ -1035,531 +1219,458 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     try {
-      // Split listeners per branch instead of subscribing to the entire multi-MB DB_ROOT_NODE.
-      // Heavy/cold branches (`weeklyArchives` with `tasksSnapshot`, `taskAuditLogs`, and global
-      // `notifications`) are excluded from the root listener so editing a task/user or sending a
-      // notification never re-downloads multi-MB history trees across all clients.
-      const branchData: Record<string, any> = {
-        users: null,
-        milestones: null,
-        roles: null,
-        tasks: null,
-        tickets: null,
-        resources: null,
-        aiPermissions: null,
-        systemPermissions: null,
-        deletedTasks: null,
-        weeklyArchives: null,
-        taskAuditLogs: null,
-      };
-      const receivedBranches = new Set<string>();
+      // Independent per-branch listeners (NO retained raw `branchData` closure copy, NO boot `deletedTasks`,
+      // NO boot `taskAuditLogs`, and `weeklyArchives` stores ONLY lite metadata in RAM while full per-week
+      // snapshots live in split IndexedDB entries loaded strictly on demand).
+      const receivedCore = new Set<string>();
       let hasCheckedSeed = false;
-      let processTimer: ReturnType<typeof setTimeout> | null = null;
+      let coreUsersPresent = false;
+      let coreTasksPresent = false;
+      let coreMilestonesPresent = false;
+      let pendingInitialRawTasks: Record<string, any> | null = null;
       let activeArchivesRequestId = 0;
 
-      const REQUIRED_INITIAL_BRANCHES = [
-        'users',
-        'milestones',
-        'roles',
-        'tasks',
-        'tickets',
-        'resources',
-        'aiPermissions',
-        'systemPermissions',
-        'deletedTasks',
-        'weeklyArchives',
-      ];
-
-      const scheduleApply = () => {
-        if (isCancelled) return;
-        const allReady = REQUIRED_INITIAL_BRANCHES.every((k) => receivedBranches.has(k));
-        if (!allReady) return;
-        if (processTimer) return;
-        processTimer = setTimeout(() => {
-          processTimer = null;
-          if (isCancelled) return;
-          applySnapshotData(branchData);
-        }, 40);
-      };
-
-      const applySnapshotData = (data: Record<string, any>) => {
-        // Only treat DB as completely empty after core branches arrived
+      const markFirebaseReadyIfCoreLoaded = () => {
         if (
-          !hasCheckedSeed &&
-          receivedBranches.has('users') &&
-          receivedBranches.has('tasks') &&
-          receivedBranches.has('milestones')
+          receivedCore.has('users') &&
+          receivedCore.has('roles') &&
+          receivedCore.has('milestones') &&
+          receivedCore.has('tasks')
         ) {
-          hasCheckedSeed = true;
-          if (!data.users && !data.tasks && !data.milestones) {
-            seedFirebaseMockData();
-            return;
-          }
-        }
-        hasRootSnapshotRef.current = true;
-        setIsFirebaseConnected(true);
-        if (true) {
-          if (data.users) {
-            const userList = Object.values(data.users) as User[];
-            // Ensure specializations array format
-            const formattedUsers = userList.map((u: any) => ({
-              ...u,
-              specializations: Array.isArray(u.specializations)
-                ? u.specializations
-                : u.specialization
-                ? [u.specialization]
-                : [],
-            }));
-            setUsers(formattedUsers);
-            saveLocalUsersCache(formattedUsers);
-          }
-          let activeMilestones: Milestone[] = [];
-          if (data.milestones) {
-            const milestoneList = Object.values(data.milestones) as Milestone[];
-            const { renumbered, changed } = renumberMilestonesByRole(milestoneList);
-            activeMilestones = renumbered;
-            setMilestones(renumbered);
-            saveLocalMilestonesCache(renumbered);
-            if (changed) {
-              syncMilestonesToFirebase(renumbered);
-            }
-          } else {
-            setMilestones([]);
-            saveLocalMilestonesCache([]);
-          }
-
-          let activeRoles: RoleItem[] = [];
-          if (data.roles) {
-            const roleList = Object.values(data.roles) as RoleItem[];
-            activeRoles = roleList.sort((a, b) => (a.order || 0) - (b.order || 0));
-            setRoles(activeRoles);
-            saveLocalRolesCache(activeRoles);
-          } else {
-            setRoles([]);
-            saveLocalRolesCache([]);
-          }
-
-          let deduplicatedArchives: WeeklyHistoryArchive[] = [];
-          if (data.weeklyArchives) {
-            const archivesList = Object.values(data.weeklyArchives) as WeeklyHistoryArchive[];
-            const uniqueMap = new Map<string, WeeklyHistoryArchive>();
-            archivesList.forEach((a) => {
-              const key = `${a.weekNumber}_${a.year || 2026}`;
-              const existing = uniqueMap.get(key);
-              if (!existing || (a.archivedAt && existing.archivedAt && new Date(a.archivedAt).getTime() > new Date(existing.archivedAt).getTime())) {
-                uniqueMap.set(key, a);
-              }
-            });
-            deduplicatedArchives = Array.from(uniqueMap.values()).sort((a, b) => a.weekNumber - b.weekNumber);
-            setWeeklyArchives(deduplicatedArchives);
-          } else if (receivedBranches.has('weeklyArchives')) {
-            setWeeklyArchives([]);
-          }
-
-          // Immediately sync active operational week for ALL users based on finalized archives:
-          // Once the current calendar week is archived (Chốt Tuần), the whole system immediately
-          // advances to next week without waiting until Monday 00:00!
-          const activeBaseDate = isManualSimulatedTimeRef.current
-            ? new Date(simulatedTimeRef.current)
-            : new Date();
-          const resolvedWeekYear = resolveActiveOperationalWeek(
-            deduplicatedArchives,
-            Number.isNaN(activeBaseDate.getTime()) ? new Date() : activeBaseDate
-          );
-          setSelectedWeek(resolvedWeekYear.week);
-          setSelectedYear(resolvedWeekYear.year);
-
-          // 1. Process explicit deletion tombstones & Trash (30-day retention with auto-purge)
-          const remoteDeletedTasks: Record<string, any> = data.deletedTasks || {};
-          const localDeletedSet = getLocalDeletedTaskIds();
-          const retentionMs = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-          const nowMs = Date.now();
-          const expiredPurgeUpdates: Record<string, null> = {};
-          const activeTrashRecords: DeletedTaskRecord[] = [];
-
-          Object.entries(remoteDeletedTasks).forEach(([id, rawRec]) => {
-            if (!rawRec || typeof rawRec !== 'object') return;
-            const deletedMs = rawRec.deletedAt ? new Date(rawRec.deletedAt).getTime() : 0;
-            const isExpired =
-              deletedMs > 0 && !Number.isNaN(deletedMs) && nowMs - deletedMs >= retentionMs;
-
-            if (isExpired) {
-              if (!purgedExpiredTrashRef.current.has(id)) {
-                purgedExpiredTrashRef.current.add(id);
-                expiredPurgeUpdates[`${DB_ROOT_NODE}/deletedTasks/${id}`] = null;
-              }
-              localDeletedSet.delete(id);
+          if (!hasCheckedSeed) {
+            hasCheckedSeed = true;
+            if (!coreUsersPresent && !coreTasksPresent && !coreMilestonesPresent) {
+              seedFirebaseMockData();
               return;
             }
+          }
+          hasRootSnapshotRef.current = true;
+          setIsFirebaseConnected(true);
+        }
+      };
 
-            localDeletedSet.add(id);
-            if (rawRec.taskSnapshot && typeof rawRec.taskSnapshot === 'object') {
-              activeTrashRecords.push({
-                id: rawRec.id || id,
-                deletedAt: rawRec.deletedAt || new Date().toISOString(),
-                deletedBy: rawRec.deletedBy || 'user',
-                deletedByName: rawRec.deletedByName,
-                expiresAt:
-                  rawRec.expiresAt ||
-                  new Date((deletedMs || nowMs) + retentionMs).toISOString(),
-                taskSnapshot: rawRec.taskSnapshot as Task,
-              });
-            }
-          });
+      const applyTasksBranch = (rawTasksVal: Record<string, any> | null) => {
+        const activeMilestones = milestonesRef.current;
+        const activeRoles = rolesRef.current;
+        const archivesMeta = weeklyArchivesRef.current;
 
-          if (Object.keys(expiredPurgeUpdates).length > 0) {
-            update(ref(database), expiredPurgeUpdates).catch((err) =>
-              console.warn('Auto-purge expired trash entries failed:', err)
-            );
+        const rawRemoteTasks: Task[] = rawTasksVal ? (Object.values(rawTasksVal) as Task[]) : [];
+        const formattedRemoteTasks: Task[] = rawRemoteTasks.map((t: any) => {
+          const weekNo =
+            typeof t.weekNumber === 'number' && t.weekNumber <= 53 && (!t.year || t.year === 2026)
+              ? t.weekNumber + 55
+              : t.weekNumber;
+
+          const pct = typeof t.completionPercentage === 'number' ? t.completionPercentage : 0;
+          let taskStatus: TaskStatus = t.status || 'To do';
+          if (pct >= 100) {
+            if (taskStatus !== 'Done') taskStatus = 'Done';
+          } else if (pct > 0) {
+            if (taskStatus === 'To do') taskStatus = 'In Progress';
+          } else if (pct === 0) {
+            if (taskStatus === 'Done') taskStatus = 'To do';
           }
 
-          activeTrashRecords.sort(
-            (a, b) => new Date(b.deletedAt).getTime() - new Date(a.deletedAt).getTime()
-          );
-          setDeletedTasks(activeTrashRecords);
+          const rawLogs = normalizeActivityLogsList(t.activityLogs);
+          const cachedVault = taskAuditVaultRef.current[t.id];
+          const finalLogs = cachedVault ? mergeTaskActivityLogs(rawLogs, cachedVault) : rawLogs;
 
-          if (typeof window !== 'undefined') {
-            try {
-              localStorage.setItem(LOCAL_STORAGE_DELETED_TASKS, JSON.stringify(Array.from(localDeletedSet)));
-            } catch (_) {}
-          }
+          return {
+            ...t,
+            weekNumber: weekNo,
+            status: taskStatus,
+            completionPercentage: pct,
+            activityLogs: finalLogs,
+          };
+        });
 
-          // 2. Process remote tasks from Firebase + append-only taskAuditLogs vault
-          const rawAuditVault: Record<string, any> =
-            data.taskAuditLogs && typeof data.taskAuditLogs === 'object' ? data.taskAuditLogs : {};
-          const nextAuditVault: Record<string, TaskActivityLog[]> = {};
-
-          // Pre-index logs from taskAuditLogs (source of truth that never drops logs)
-          Object.entries(rawAuditVault).forEach(([taskId, rawEntries]) => {
-            const entries = normalizeActivityLogsList(rawEntries);
-            entries.forEach((entry) => {
-              syncedAuditLogKeysRef.current.add(`${taskId}::${toSafeActivityLogKey(entry)}`);
-            });
-            if (entries.length > 0) {
-              nextAuditVault[taskId] = mergeTaskActivityLogs(nextAuditVault[taskId], entries);
-            }
-          });
-
-          // Recover any historical logs preserved inside finalized weeklyArchives snapshots
-          const archiveLogsByTaskId = new Map<string, TaskActivityLog[]>();
-          deduplicatedArchives.forEach((arch) => {
-            (arch.tasksSnapshot || []).forEach((st) => {
-              const snapLogs = normalizeActivityLogsList(st?.activityLogs);
-              if (snapLogs.length > 0 && st?.id) {
-                archiveLogsByTaskId.set(
-                  st.id,
-                  mergeTaskActivityLogs(archiveLogsByTaskId.get(st.id), snapLogs)
-                );
-              }
-            });
-          });
-
-          const rawRemoteTasks: Task[] = data.tasks ? (Object.values(data.tasks) as Task[]) : [];
-          const formattedRemoteTasks: Task[] = rawRemoteTasks.map((t: any) => {
-            const weekNo =
-              typeof t.weekNumber === 'number' && t.weekNumber <= 53 && (!t.year || t.year === 2026)
-                ? t.weekNumber + 55
-                : t.weekNumber;
-
-            const pct = typeof t.completionPercentage === 'number' ? t.completionPercentage : 0;
-            let taskStatus: TaskStatus = t.status || 'To do';
-
-            // Auto-normalize status in memory:
-            // - 100% -> Done
-            // - 0% < pct < 100% -> In Progress (even if legacy database had it as 'To do')
-            // - 0% -> To do (cannot be Done if 0%)
-            if (pct >= 100) {
-              if (taskStatus !== 'Done') {
-                taskStatus = 'Done';
-              }
-            } else if (pct > 0) {
-              if (taskStatus === 'To do') {
-                taskStatus = 'In Progress';
-              }
-            } else if (pct === 0) {
-              if (taskStatus === 'Done') {
-                taskStatus = 'To do';
-              }
-            }
-            const rawLogs = normalizeActivityLogsList(t.activityLogs);
-            const finalLogs = mergeTaskActivityLogs(
-              rawLogs,
-              nextAuditVault[t.id],
-              archiveLogsByTaskId.get(t.id),
-              taskAuditVaultRef.current[t.id]
-            );
-            nextAuditVault[t.id] = finalLogs;
-
-            return {
-              ...t,
-              weekNumber: weekNo,
-              status: taskStatus,
-              completionPercentage: pct,
-              activityLogs: finalLogs,
-            };
-          });
-
-          taskAuditVaultRef.current = nextAuditVault;
-
-          // 3. TASK INTEGRITY & ANTI-DATA-LOSS SHIELD:
-          // Check if any task in local cache is missing from remote DB WITHOUT an explicit deletion record
+        // One-time anti-data-loss shield per session (without pinning localStorage JSON on every task edit).
+        // Because `deletedTasks` is lazy-loaded, verify deletion tombstone on server before restoring.
+        let localCachedCount = 0;
+        if (!hasRunIntegrityShieldRef.current) {
+          hasRunIntegrityShieldRef.current = true;
           const localCached = getLocalTasksCache();
-          const remoteMap = new Map<string, Task>();
-          formattedRemoteTasks.forEach((t) => remoteMap.set(t.id, t));
+          localCachedCount = localCached.length;
+          if (localCached.length > 0) {
+            const localDeletedSet = getLocalDeletedTaskIds();
+            const remoteIds = new Set(formattedRemoteTasks.map((t) => t.id));
+            localCached.forEach((cachedTask) => {
+              if (!remoteIds.has(cachedTask.id) && !localDeletedSet.has(cachedTask.id)) {
+                void get(ref(database, `${DB_ROOT_NODE}/deletedTasks/${cachedTask.id}`))
+                  .then((snap) => {
+                    if (isCancelled) return;
+                    if (snap.exists()) {
+                      addDeletedTaskId(cachedTask.id);
+                    } else {
+                      console.warn(
+                        `🛡️ [DATA INTEGRITY SHIELD] Task "${cachedTask.title}" (${cachedTask.id}) was missing from database without deletion record. Auto-restoring to Firebase...`
+                      );
+                      set(
+                        ref(database, `${DB_ROOT_NODE}/tasks/${cachedTask.id}`),
+                        sanitizeForFirebase(cachedTask)
+                      ).catch(console.error);
+                    }
+                  })
+                  .catch(() => {});
+              }
+            });
+          }
+        }
 
-          const mergedTasks: Task[] = [...formattedRemoteTasks];
-          let restoredCount = 0;
+        if (formattedRemoteTasks.length > 0) {
+          const { enrichedTasks } = enrichTasksWithHierarchicalCodes(
+            formattedRemoteTasks,
+            activeMilestones,
+            activeRoles
+          );
 
-          localCached.forEach((cachedTask) => {
-            if (!remoteMap.has(cachedTask.id) && !localDeletedSet.has(cachedTask.id)) {
-              console.warn(
-                `🛡️ [DATA INTEGRITY SHIELD] Task "${cachedTask.title}" (${cachedTask.id}) was missing from database without deletion record. Auto-restoring to Firebase...`
-              );
-              mergedTasks.push(cachedTask);
-              restoredCount++;
-              // Restore to Firebase RTDB immediately
-              set(ref(database, `${DB_ROOT_NODE}/tasks/${cachedTask.id}`), sanitizeForFirebase(cachedTask)).catch(console.error);
-            }
+          const normalizedTasks = enrichedTasks.map((t) => {
+            const safeTitle = ensureTaskTitlePrefix(t.title, t.role, activeRoles);
+            return safeTitle !== t.title ? { ...t, title: safeTitle } : t;
           });
 
-          if (mergedTasks.length > 0) {
-            // Enrich with hierarchical task codes (Enterprise Standard - Dynamic Roles)
-            // Note: onValue is strictly READ-ONLY. We do NOT perform background database writes.
-            const { enrichedTasks } = enrichTasksWithHierarchicalCodes(
-              mergedTasks,
-              activeMilestones,
-              activeRoles
-            );
+          const {
+            consolidatedTasks,
+            removedCloneIds,
+            updatedParentTasks,
+            remappedSubtasks,
+          } = consolidateMultiWeekTaskClones(normalizedTasks, archivesMeta);
 
-            // Also heal task title prefixes in-memory if they mismatch current role (e.g. QA | ... on QC task)
-            const normalizedTasks = enrichedTasks.map((t) => {
-              const safeTitle = ensureTaskTitlePrefix(t.title, t.role, activeRoles);
-              if (safeTitle !== t.title) {
-                return { ...t, title: safeTitle };
-              }
-              return t;
+          if (
+            !hasConsolidatedClonesRef.current &&
+            (removedCloneIds.length > 0 || updatedParentTasks.length > 0 || remappedSubtasks.length > 0)
+          ) {
+            hasConsolidatedClonesRef.current = true;
+            const toPersistMap = new Map<string, Task>();
+            updatedParentTasks.forEach((pt) => toPersistMap.set(pt.id, pt));
+            remappedSubtasks.forEach((st) => toPersistMap.set(st.id, st));
+            toPersistMap.forEach((item) => {
+              saveTaskToFirebase(item).catch(console.error);
             });
-
-            // One-time / self-healing consolidation of legacy multi-week clones into 1 unique Task per lifecycle
-            const {
-              consolidatedTasks,
-              removedCloneIds,
-              updatedParentTasks,
-              remappedSubtasks,
-            } = consolidateMultiWeekTaskClones(normalizedTasks, deduplicatedArchives);
-
-            if (
-              !hasConsolidatedClonesRef.current &&
-              (removedCloneIds.length > 0 || updatedParentTasks.length > 0 || remappedSubtasks.length > 0)
-            ) {
-              hasConsolidatedClonesRef.current = true;
-              const toPersistMap = new Map<string, Task>();
-              updatedParentTasks.forEach((pt) => toPersistMap.set(pt.id, pt));
-              remappedSubtasks.forEach((st) => toPersistMap.set(st.id, st));
-              toPersistMap.forEach((item) => {
-                saveTaskToFirebase(item).catch(console.error);
-              });
-              if (removedCloneIds.length > 0) {
-                deleteMultipleTasksFromFirebase(removedCloneIds, 'system-consolidation').catch(console.error);
-              }
+            if (removedCloneIds.length > 0) {
+              deleteMultipleTasksFromFirebase(removedCloneIds, 'system-consolidation').catch(console.error);
             }
+          }
 
-            // Reconcile parent task metrics & enforce Main task -> Subtask milestone parity in a single O(N) pass
-            const taskByIdMap = new Map<string, Task>();
-            const subtasksByParent = new Map<string, Task[]>();
-            consolidatedTasks.forEach((t) => {
-              taskByIdMap.set(t.id, t);
-              if (t.subtaskParentId) {
-                const list = subtasksByParent.get(t.subtaskParentId) || [];
-                list.push(t);
-                subtasksByParent.set(t.subtaskParentId, list);
-              }
-            });
-            const todayStr = getTodayDateOnlyString(simulatedTime);
-            const subtasksMilestoneToHeal: Task[] = [];
-            const reconciledTasks = consolidatedTasks.map((t) => {
-              // Ensure every subtask stays in the exact same Milestone as its Main task
-              if (t.subtaskParentId) {
-                const parentTask = taskByIdMap.get(t.subtaskParentId);
-                if (parentTask) {
-                  const parentMsId = parentTask.milestoneId || '';
-                  const childMsId = t.milestoneId || '';
-                  if (parentMsId !== childMsId) {
-                    const healedChild: Task = { ...t, milestoneId: parentMsId };
-                    if (!healedSubtaskMilestoneIdsRef.current.has(t.id)) {
-                      healedSubtaskMilestoneIdsRef.current.add(t.id);
-                      subtasksMilestoneToHeal.push(healedChild);
-                    }
-                    return healedChild;
+          const taskByIdMap = new Map<string, Task>();
+          const subtasksByParent = new Map<string, Task[]>();
+          consolidatedTasks.forEach((t) => {
+            taskByIdMap.set(t.id, t);
+            if (t.subtaskParentId) {
+              const list = subtasksByParent.get(t.subtaskParentId) || [];
+              list.push(t);
+              subtasksByParent.set(t.subtaskParentId, list);
+            }
+          });
+          const todayStr = getTodayDateOnlyString(simulatedTimeRef.current);
+          const subtasksMilestoneToHeal: Task[] = [];
+          const reconciledTasks = consolidatedTasks.map((t) => {
+            if (t.subtaskParentId) {
+              const parentTask = taskByIdMap.get(t.subtaskParentId);
+              if (parentTask) {
+                const parentMsId = parentTask.milestoneId || '';
+                const childMsId = t.milestoneId || '';
+                if (parentMsId !== childMsId) {
+                  const healedChild: Task = { ...t, milestoneId: parentMsId };
+                  if (!healedSubtaskMilestoneIdsRef.current.has(t.id)) {
+                    healedSubtaskMilestoneIdsRef.current.add(t.id);
+                    subtasksMilestoneToHeal.push(healedChild);
                   }
+                  return healedChild;
                 }
               }
-
-              const subtasks = subtasksByParent.get(t.id) || [];
-              const isGroupTask = Boolean(t.isParentTask) || subtasks.length > 0;
-              if (!isGroupTask) return t;
-              const metrics = calculateParentMetrics({ ...t, isParentTask: true }, subtasks);
-              const normW = t.weekNumber ? normalizeWeekNumberForYear(t.weekNumber, t.year || 2026) : 0;
-              const isCurrentWeekLocked = Boolean(
-                normW && findWeeklyHistoryEntry(t, normW, t.year || 2026)
-              );
-
-              // Detect legacy own effort recorded directly on this task prior to becoming a Main task
-              const rawActual = Number(t.actualEffort) || 0;
-              const rawMemberSum =
-                t.memberEfforts && typeof t.memberEfforts === 'object'
-                  ? Math.round(
-                      Object.values(t.memberEfforts).reduce((s, v) => s + (Number(v) || 0), 0) * 100
-                    ) / 100
-                  : 0;
-              const prevLegacy = Number(t.legacyParentEffort) || 0;
-              const candidateLegacy = Math.max(prevLegacy, rawActual, rawMemberSum);
-              const legacyParentEffort =
-                !t.legacyEffortResolved && candidateLegacy > metrics.totalActualEffort
-                  ? Math.round(candidateLegacy * 100) / 100
-                  : undefined;
-
-              let nextStartDate = metrics.earliestStartDate || t.startDate;
-              let nextEndDate = metrics.latestEndDate || t.endDate;
-              if (metrics.status === 'In Progress' && !nextStartDate) nextStartDate = todayStr;
-              else if (metrics.status === 'Done') {
-                if (!nextStartDate) nextStartDate = todayStr;
-                if (!nextEndDate) nextEndDate = todayStr;
-              }
-              return {
-                ...t,
-                isParentTask: true,
-                isManualOverride: undefined,
-                completionPercentage: metrics.completionPercentage,
-                status: metrics.status,
-                estimatedEffort: metrics.totalEstimatedEffort,
-                actualEffort: isCurrentWeekLocked ? t.actualEffort : metrics.totalActualEffort,
-                memberEfforts: isCurrentWeekLocked
-                  ? t.memberEfforts
-                  : Object.keys(metrics.memberEfforts).length > 0
-                  ? metrics.memberEfforts
-                  : undefined,
-                legacyParentEffort,
-                startDate: nextStartDate,
-                endDate: nextEndDate,
-                weeklyHistory: t.weeklyHistory,
-                supporterAccounts: metrics.collaboratorAccounts.length > 0 ? metrics.collaboratorAccounts : t.supporterAccounts,
-              };
-            });
-            if (subtasksMilestoneToHeal.length > 0) {
-              subtasksMilestoneToHeal.forEach((st) => {
-                saveTaskToFirebase(st).catch(console.error);
-              });
             }
 
-            setTasks(reconciledTasks);
-            setTimeout(() => {
-              saveLocalTasksCache(reconciledTasks);
-            }, 0);
-          } else if (rawRemoteTasks.length === 0 && localCached.length === 0) {
-            setTasks([]);
-          }
-          if (data.resources) {
-            const resList = Object.values(data.resources) as ProjectResource[];
-            setResources(resList.sort((a, b) => (a.order || 0) - (b.order || 0)));
-          } else {
-            const resObj: Record<string, any> = {};
-            INITIAL_PROJECT_RESOURCES.forEach((r) => { resObj[r.id] = r; });
-            set(ref(database, `${DB_ROOT_NODE}/resources`), resObj).catch(console.error);
-            setResources(INITIAL_PROJECT_RESOURCES as ProjectResource[]);
-          }
-          if (data.tickets) {
-            const ticketList = Object.values(data.tickets) as Ticket[];
-            const formattedTickets = ticketList.map((t: any) => ({
-              ...t,
-              attachments: Array.isArray(t.attachments)
-                ? t.attachments
-                : t.attachments && typeof t.attachments === 'object'
-                ? Object.values(t.attachments)
-                : [],
-              comments: Array.isArray(t.comments)
-                ? t.comments
-                : t.comments && typeof t.comments === 'object'
-                ? Object.values(t.comments)
-                : [],
-              activityLogs: Array.isArray(t.activityLogs)
-                ? t.activityLogs
-                : t.activityLogs && typeof t.activityLogs === 'object'
-                ? Object.values(t.activityLogs)
-                : [],
-            }));
-            setTickets(
-              formattedTickets.sort(
-                (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-              )
+            const subtasks = subtasksByParent.get(t.id) || [];
+            const isGroupTask = Boolean(t.isParentTask) || subtasks.length > 0;
+            if (!isGroupTask) return t;
+            const metrics = calculateParentMetrics({ ...t, isParentTask: true }, subtasks);
+            const normW = t.weekNumber ? normalizeWeekNumberForYear(t.weekNumber, t.year || 2026) : 0;
+            const isCurrentWeekLocked = Boolean(
+              normW && findWeeklyHistoryEntry(t, normW, t.year || 2026)
             );
-          } else {
-            setTickets([]);
-          }
 
-          // AI Permissions sync from Firebase
-          if (data.aiPermissions) {
-            setAiPermissions(data.aiPermissions);
-          } else {
-            setAiPermissions({
-              allowedAccounts: DEFAULT_AI_ALLOWED_ACCOUNTS,
-              updatedAt: Date.now(),
+            const rawActual = Number(t.actualEffort) || 0;
+            const rawMemberSum =
+              t.memberEfforts && typeof t.memberEfforts === 'object'
+                ? Math.round(
+                    Object.values(t.memberEfforts).reduce((s, v) => s + (Number(v) || 0), 0) * 100
+                  ) / 100
+                : 0;
+            const prevLegacy = Number(t.legacyParentEffort) || 0;
+            const candidateLegacy = Math.max(prevLegacy, rawActual, rawMemberSum);
+            const legacyParentEffort =
+              !t.legacyEffortResolved && candidateLegacy > metrics.totalActualEffort
+                ? Math.round(candidateLegacy * 100) / 100
+                : undefined;
+
+            let nextStartDate = metrics.earliestStartDate || t.startDate;
+            let nextEndDate = metrics.latestEndDate || t.endDate;
+            if (metrics.status === 'In Progress' && !nextStartDate) nextStartDate = todayStr;
+            else if (metrics.status === 'Done') {
+              if (!nextStartDate) nextStartDate = todayStr;
+              if (!nextEndDate) nextEndDate = todayStr;
+            }
+            return {
+              ...t,
+              isParentTask: true,
+              isManualOverride: undefined,
+              completionPercentage: metrics.completionPercentage,
+              status: metrics.status,
+              estimatedEffort: metrics.totalEstimatedEffort,
+              actualEffort: isCurrentWeekLocked ? t.actualEffort : metrics.totalActualEffort,
+              memberEfforts: isCurrentWeekLocked
+                ? t.memberEfforts
+                : Object.keys(metrics.memberEfforts).length > 0
+                ? metrics.memberEfforts
+                : undefined,
+              legacyParentEffort,
+              startDate: nextStartDate,
+              endDate: nextEndDate,
+              weeklyHistory: t.weeklyHistory,
+              supporterAccounts:
+                metrics.collaboratorAccounts.length > 0 ? metrics.collaboratorAccounts : t.supporterAccounts,
+            };
+          });
+          if (subtasksMilestoneToHeal.length > 0) {
+            subtasksMilestoneToHeal.forEach((st) => {
+              saveTaskToFirebase(st).catch(console.error);
             });
           }
 
-          // System Permissions Matrix sync from Firebase
-          if (data.systemPermissions) {
-            setSystemPermissions(data.systemPermissions);
-          } else {
-            setSystemPermissions(getDefaultPermissionsMatrix());
-          }
+          setTasks(reconciledTasks);
+          scheduleLocalTasksCacheSave(reconciledTasks);
+        } else if (rawRemoteTasks.length === 0 && localCachedCount === 0) {
+          setTasks([]);
+        }
+      };
+
+      const flushPendingInitialTasks = () => {
+        if (
+          pendingInitialRawTasks !== null &&
+          receivedCore.has('roles') &&
+          receivedCore.has('milestones')
+        ) {
+          const raw = pendingInitialRawTasks;
+          pendingInitialRawTasks = null;
+          applyTasksBranch(raw);
         }
       };
 
       const unsubs: Array<() => void> = [];
-      const subscribeBranch = (branchKey: string) => {
-        const unsub = onValue(
-          ref(database, `${DB_ROOT_NODE}/${branchKey}`),
+
+      unsubs.push(
+        onValue(
+          ref(database, `${DB_ROOT_NODE}/users`),
           (snap) => {
-            branchData[branchKey] = snap.exists() ? snap.val() : null;
-            receivedBranches.add(branchKey);
-            scheduleApply();
+            if (isCancelled) return;
+            const val = snap.exists() ? snap.val() : null;
+            coreUsersPresent = Boolean(val);
+            receivedCore.add('users');
+            if (val) {
+              const userList = Object.values(val) as User[];
+              const formattedUsers = userList.map((u: any) => ({
+                ...u,
+                specializations: Array.isArray(u.specializations)
+                  ? u.specializations
+                  : u.specialization
+                  ? [u.specialization]
+                  : [],
+              }));
+              setUsers(formattedUsers);
+              saveLocalUsersCache(formattedUsers);
+            }
+            markFirebaseReadyIfCoreLoaded();
           },
-          (error) => {
-            console.warn(`Firebase branch listener warning (${branchKey}):`, error);
-          }
+          (error) => console.warn('Firebase branch listener warning (users):', error)
+        )
+      );
+
+      unsubs.push(
+        onValue(
+          ref(database, `${DB_ROOT_NODE}/roles`),
+          (snap) => {
+            if (isCancelled) return;
+            const val = snap.exists() ? snap.val() : null;
+            receivedCore.add('roles');
+            if (val) {
+              const roleList = Object.values(val) as RoleItem[];
+              const activeRoles = roleList.sort((a, b) => (a.order || 0) - (b.order || 0));
+              rolesRef.current = activeRoles;
+              setRoles(activeRoles);
+              saveLocalRolesCache(activeRoles);
+            } else {
+              rolesRef.current = [];
+              setRoles([]);
+              saveLocalRolesCache([]);
+            }
+            flushPendingInitialTasks();
+            markFirebaseReadyIfCoreLoaded();
+          },
+          (error) => console.warn('Firebase branch listener warning (roles):', error)
+        )
+      );
+
+      unsubs.push(
+        onValue(
+          ref(database, `${DB_ROOT_NODE}/milestones`),
+          (snap) => {
+            if (isCancelled) return;
+            const val = snap.exists() ? snap.val() : null;
+            coreMilestonesPresent = Boolean(val);
+            receivedCore.add('milestones');
+            if (val) {
+              const milestoneList = Object.values(val) as Milestone[];
+              const { renumbered, changed } = renumberMilestonesByRole(milestoneList);
+              milestonesRef.current = renumbered;
+              setMilestones(renumbered);
+              saveLocalMilestonesCache(renumbered);
+              if (changed) {
+                syncMilestonesToFirebase(renumbered);
+              }
+            } else {
+              milestonesRef.current = [];
+              setMilestones([]);
+              saveLocalMilestonesCache([]);
+            }
+            flushPendingInitialTasks();
+            markFirebaseReadyIfCoreLoaded();
+          },
+          (error) => console.warn('Firebase branch listener warning (milestones):', error)
+        )
+      );
+
+      unsubs.push(
+        onValue(
+          ref(database, `${DB_ROOT_NODE}/tasks`),
+          (snap) => {
+            if (isCancelled) return;
+            const val = snap.exists() ? (snap.val() as Record<string, any>) : null;
+            coreTasksPresent = Boolean(val);
+            receivedCore.add('tasks');
+            if (!receivedCore.has('roles') || !receivedCore.has('milestones')) {
+              pendingInitialRawTasks = val || {};
+            } else {
+              pendingInitialRawTasks = null;
+              applyTasksBranch(val);
+            }
+            markFirebaseReadyIfCoreLoaded();
+          },
+          (error) => console.warn('Firebase branch listener warning (tasks):', error)
+        )
+      );
+
+      unsubs.push(
+        onValue(
+          ref(database, `${DB_ROOT_NODE}/resources`),
+          (snap) => {
+            if (isCancelled) return;
+            const val = snap.exists() ? snap.val() : null;
+            if (val) {
+              const resList = Object.values(val) as ProjectResource[];
+              setResources(resList.sort((a, b) => (a.order || 0) - (b.order || 0)));
+            } else {
+              const resObj: Record<string, any> = {};
+              INITIAL_PROJECT_RESOURCES.forEach((r) => {
+                resObj[r.id] = r;
+              });
+              set(ref(database, `${DB_ROOT_NODE}/resources`), resObj).catch(console.error);
+              setResources(INITIAL_PROJECT_RESOURCES as ProjectResource[]);
+            }
+          },
+          (error) => console.warn('Firebase branch listener warning (resources):', error)
+        )
+      );
+
+      unsubs.push(
+        onValue(
+          ref(database, `${DB_ROOT_NODE}/tickets`),
+          (snap) => {
+            if (isCancelled) return;
+            const val = snap.exists() ? snap.val() : null;
+            if (val) {
+              const ticketList = Object.values(val) as Ticket[];
+              const formattedTickets = ticketList.map((t: any) => ({
+                ...t,
+                attachments: Array.isArray(t.attachments)
+                  ? t.attachments
+                  : t.attachments && typeof t.attachments === 'object'
+                  ? Object.values(t.attachments)
+                  : [],
+                comments: Array.isArray(t.comments)
+                  ? t.comments
+                  : t.comments && typeof t.comments === 'object'
+                  ? Object.values(t.comments)
+                  : [],
+                activityLogs: Array.isArray(t.activityLogs)
+                  ? t.activityLogs
+                  : t.activityLogs && typeof t.activityLogs === 'object'
+                  ? Object.values(t.activityLogs)
+                  : [],
+              }));
+              setTickets(
+                formattedTickets.sort(
+                  (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+                )
+              );
+            } else {
+              setTickets([]);
+            }
+          },
+          (error) => console.warn('Firebase branch listener warning (tickets):', error)
+        )
+      );
+
+      unsubs.push(
+        onValue(
+          ref(database, `${DB_ROOT_NODE}/aiPermissions`),
+          (snap) => {
+            if (isCancelled) return;
+            if (snap.exists()) {
+              setAiPermissions(snap.val());
+            } else {
+              setAiPermissions({
+                allowedAccounts: DEFAULT_AI_ALLOWED_ACCOUNTS,
+                updatedAt: Date.now(),
+              });
+            }
+          },
+          (error) => console.warn('Firebase branch listener warning (aiPermissions):', error)
+        )
+      );
+
+      unsubs.push(
+        onValue(
+          ref(database, `${DB_ROOT_NODE}/systemPermissions`),
+          (snap) => {
+            if (isCancelled) return;
+            if (snap.exists()) {
+              setSystemPermissions(snap.val());
+            } else {
+              setSystemPermissions(getDefaultPermissionsMatrix());
+            }
+          },
+          (error) => console.warn('Firebase branch listener warning (systemPermissions):', error)
+        )
+      );
+
+      // Listen ONLY to the 13-byte `meta/weeklyArchivesVersion` stamp.
+      // Store ONLY lite metadata (~5 KB/week) in React state; full per-week `tasksSnapshot`
+      // entries live split inside IndexedDB and are fetched strictly on demand in WorkHistoryView!
+      const applyArchivesMetaAndWeek = (archivesMeta: WeeklyHistoryArchive[]) => {
+        weeklyArchivesRef.current = archivesMeta;
+        setWeeklyArchives(archivesMeta);
+        const activeBaseDate = isManualSimulatedTimeRef.current
+          ? new Date(simulatedTimeRef.current)
+          : new Date();
+        const resolvedWeekYear = resolveActiveOperationalWeek(
+          archivesMeta,
+          Number.isNaN(activeBaseDate.getTime()) ? new Date() : activeBaseDate
         );
-        unsubs.push(unsub);
+        setSelectedWeek(resolvedWeekYear.week);
+        setSelectedYear(resolvedWeekYear.year);
       };
 
-      // Subscribe only to compact, actively changing branches (excludes weeklyArchives, taskAuditLogs & global notifications)
-      [
-        'users',
-        'milestones',
-        'roles',
-        'tasks',
-        'tickets',
-        'resources',
-        'aiPermissions',
-        'systemPermissions',
-        'deletedTasks',
-      ].forEach(subscribeBranch);
-
-      // Load append-only audit vault ONCE per page session (avoids re-downloading on every root mutation)
-      get(ref(database, `${DB_ROOT_NODE}/taskAuditLogs`))
-        .then((snap) => {
-          if (isCancelled) return;
-          branchData.taskAuditLogs = snap.exists() ? snap.val() : null;
-          receivedBranches.add('taskAuditLogs');
-          scheduleApply();
-        })
-        .catch(() => {
-          receivedBranches.add('taskAuditLogs');
-        });
-
-      // Listen ONLY to the 13-byte `meta/weeklyArchivesVersion` stamp instead of the multi-MB `weeklyArchives` tree.
-      // When unchanged -> load directly from IndexedDB (0 KB downloaded!).
-      // When Admin finalizes a week or edits an old week -> version bumps -> all clients auto-refresh!
       const unsubArchiveVersion = onValue(
         ref(database, `${DB_ROOT_NODE}/meta/weeklyArchivesVersion`),
         async (verSnap) => {
@@ -1568,17 +1679,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const remoteVersion = Number.isFinite(rawVer) && rawVer > 0 ? rawVer : 0;
 
           try {
-            const cached = await readCachedWeeklyArchives(DB_ROOT_NODE);
+            const cachedMeta = await readCachedWeeklyArchivesMeta(DB_ROOT_NODE);
             if (isCancelled || reqId !== activeArchivesRequestId) return;
 
-            if (remoteVersion > 0 && cached && cached.version === remoteVersion) {
-              const obj: Record<string, WeeklyHistoryArchive> = {};
-              cached.archives.forEach((a) => {
-                obj[a.id] = a;
-              });
-              branchData.weeklyArchives = obj;
-              receivedBranches.add('weeklyArchives');
-              scheduleApply();
+            if (remoteVersion > 0 && cachedMeta && cachedMeta.version === remoteVersion) {
+              applyArchivesMetaAndWeek(cachedMeta.archivesMeta);
               return;
             }
 
@@ -1606,35 +1711,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               (a, b) => a.weekNumber - b.weekNumber
             );
 
-            const cleanObj: Record<string, WeeklyHistoryArchive> = {};
-            deduplicated.forEach((a) => {
-              cleanObj[a.id] = a;
-            });
-            branchData.weeklyArchives = deduplicated.length > 0 ? cleanObj : null;
-            receivedBranches.add('weeklyArchives');
-
             const nextVersion = remoteVersion > 0 ? remoteVersion : Date.now();
-            await writeCachedWeeklyArchives(DB_ROOT_NODE, nextVersion, deduplicated);
+            let finalVersion = nextVersion;
+            let archivesMeta: WeeklyHistoryArchive[];
 
-            // Seed version stamp once for legacy databases, or persist dedup cleanup atomically with bumped version
             if (deduplicated.length < archivesList.length) {
-              const sanitizedObj: Record<string, WeeklyHistoryArchive> = {};
-              deduplicated.forEach((a) => {
-                sanitizedObj[a.id] = sanitizeForFirebase(a);
-              });
               const bumpVer = Date.now();
-              await writeCachedWeeklyArchives(DB_ROOT_NODE, bumpVer, deduplicated);
-              update(ref(database), {
-                [`${DB_ROOT_NODE}/weeklyArchives`]: sanitizedObj,
-                [`${DB_ROOT_NODE}/meta/weeklyArchivesVersion`]: bumpVer,
-              }).catch(console.error);
-            } else if (remoteVersion === 0) {
-              set(ref(database, `${DB_ROOT_NODE}/meta/weeklyArchivesVersion`), nextVersion).catch(
-                console.error
+              finalVersion = bumpVer;
+              archivesMeta = await writeCachedWeeklyArchivesSplit(
+                DB_ROOT_NODE,
+                bumpVer,
+                deduplicated
               );
+              const keepIds = new Set(deduplicated.map((a) => a.id));
+              const removalUpdates: Record<string, any> = {
+                [`${DB_ROOT_NODE}/meta/weeklyArchivesVersion`]: bumpVer,
+              };
+              archivesList.forEach((a) => {
+                if (a.id && !keepIds.has(a.id)) {
+                  removalUpdates[`${DB_ROOT_NODE}/weeklyArchives/${a.id}`] = null;
+                }
+              });
+              update(ref(database), removalUpdates).catch(console.error);
+            } else {
+              archivesMeta = await writeCachedWeeklyArchivesSplit(
+                DB_ROOT_NODE,
+                finalVersion,
+                deduplicated
+              );
+              if (remoteVersion === 0) {
+                set(ref(database, `${DB_ROOT_NODE}/meta/weeklyArchivesVersion`), finalVersion).catch(
+                  console.error
+                );
+              }
             }
 
-            scheduleApply();
+            if (isCancelled || reqId !== activeArchivesRequestId) return;
+            applyArchivesMetaAndWeek(archivesMeta);
           } catch (err) {
             console.warn('Weekly archives version sync warning:', err);
           }
@@ -1647,7 +1760,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       return () => {
         isCancelled = true;
-        if (processTimer) clearTimeout(processTimer);
+        pendingInitialRawTasks = null;
         unsubs.forEach((fn) => fn());
       };
     } catch (e) {
@@ -2410,17 +2523,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await update(ref(database), updatesObj);
   };
 
-  const syncArchivesToFirebase = async (archives: WeeklyHistoryArchive[]) => {
-    const obj: Record<string, WeeklyHistoryArchive> = {};
-    archives.forEach((a) => {
-      obj[a.id] = sanitizeForFirebase(a);
-    });
+  const saveSingleArchiveToFirebase = async (
+    archiveRecord: WeeklyHistoryArchive,
+    replacedIds: string[],
+    updatedArchivesMeta: WeeklyHistoryArchive[]
+  ) => {
     const nextVersion = Date.now();
-    await update(ref(database), {
-      [`${DB_ROOT_NODE}/weeklyArchives`]: obj,
+    const updatesObj: Record<string, any> = {
+      [`${DB_ROOT_NODE}/weeklyArchives/${archiveRecord.id}`]: sanitizeForFirebase(archiveRecord),
       [`${DB_ROOT_NODE}/meta/weeklyArchivesVersion`]: nextVersion,
+    };
+    replacedIds.forEach((id) => {
+      if (id && id !== archiveRecord.id) {
+        updatesObj[`${DB_ROOT_NODE}/weeklyArchives/${id}`] = null;
+      }
     });
-    await writeCachedWeeklyArchives(DB_ROOT_NODE, nextVersion, archives);
+    await update(ref(database), updatesObj);
+    await writeCachedSingleArchiveWeek(
+      DB_ROOT_NODE,
+      nextVersion,
+      archiveRecord,
+      updatedArchivesMeta,
+      replacedIds
+    );
+  };
+
+  const deleteArchivesFromFirebase = async (
+    removedIds: string[],
+    updatedArchivesMeta: WeeklyHistoryArchive[]
+  ) => {
+    const nextVersion = Date.now();
+    const updatesObj: Record<string, any> = {
+      [`${DB_ROOT_NODE}/meta/weeklyArchivesVersion`]: nextVersion,
+    };
+    removedIds.forEach((id) => {
+      if (id) updatesObj[`${DB_ROOT_NODE}/weeklyArchives/${id}`] = null;
+    });
+    await update(ref(database), updatesObj);
+    await deleteCachedArchiveWeeks(DB_ROOT_NODE, nextVersion, removedIds, updatedArchivesMeta);
   };
 
   const syncRolesToFirebase = async (newRoles: RoleItem[]) => {
@@ -4887,12 +5027,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ),
     };
 
+    const replacedArchiveIds = weeklyArchives
+      .filter((a) => a.weekNumber === selectedWeek && a.year === selectedYear)
+      .map((a) => a.id);
+    const liteArchiveRecord = buildLiteArchiveMeta(archiveRecord);
     const updatedArchives = [
       ...weeklyArchives.filter((a) => !(a.weekNumber === selectedWeek && a.year === selectedYear)),
-      archiveRecord,
+      liteArchiveRecord,
     ].sort((a, b) => a.weekNumber - b.weekNumber);
+    weeklyArchivesRef.current = updatedArchives;
     setWeeklyArchives(updatedArchives);
-    syncArchivesToFirebase(updatedArchives);
+    saveSingleArchiveToFirebase(archiveRecord, replacedArchiveIds, updatedArchives).catch(
+      console.error
+    );
 
     // Single unique Task rollover:
     // - Freeze selectedWeek's metrics into `task.weeklyHistory[weekKey]` (immutable once archived).
@@ -5562,15 +5709,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
+    const approxSnapCount =
+      targetArchive.tasksSnapshotCount ??
+      targetArchive.tasksSnapshot?.length ??
+      ((targetArchive.completedTasksCount || 0) + (targetArchive.rolledOverTasksCount || 0));
+
     confirmDialog({
       title: `Rollback / Hoàn tác Chốt Tuần ${targetWeek}`,
-      message: `Bạn có chắc chắn muốn Rollback (Hoàn tác chốt tuần) cho Tuần ${targetWeek}? Toàn bộ dữ liệu task và báo cáo của Tuần ${targetWeek} sẽ được khôi phục nguyên vẹn 100% từ bản lưu trữ snapshot (${targetArchive.tasksSnapshot?.length || 0} task) về chính các task duy nhất ban đầu.`,
+      message: `Bạn có chắc chắn muốn Rollback (Hoàn tác chốt tuần) cho Tuần ${targetWeek}? Toàn bộ dữ liệu task và báo cáo của Tuần ${targetWeek} sẽ được khôi phục nguyên vẹn 100% từ bản lưu trữ snapshot (${approxSnapCount} task) về chính các task duy nhất ban đầu.`,
       type: 'warning',
       confirmText: 'Rollback',
-      onConfirm: () => {
+      onConfirm: async () => {
         const nextWeek = targetWeek + 1;
         const targetWeekKey = getWeeklyHistoryKey(targetWeek, targetYear);
-        const snapshotTasks: Task[] = targetArchive.tasksSnapshot || [];
+        const snapshotTasks: Task[] =
+          targetArchive.tasksSnapshot && targetArchive.tasksSnapshot.length > 0
+            ? targetArchive.tasksSnapshot
+            : await loadArchiveWeekSnapshot(targetArchive.id);
         const snapshotById = new Map<string, Task>();
         const snapshotRootToSnap = new Map<string, Task>();
         snapshotTasks.forEach((st) => {
@@ -5699,6 +5854,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
 
         // Remove targetWeek from weeklyArchives
+        const removedIds = weeklyArchives
+          .filter((a) => a.weekNumber === targetWeek && (a.year || 2026) === targetYear)
+          .map((a) => a.id);
         const updatedArchives = weeklyArchives.filter(
           (a) => !(a.weekNumber === targetWeek && (a.year || 2026) === targetYear)
         );
@@ -5709,8 +5867,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           syncTasksToFirebase(changedTasks).catch(console.error);
         }
 
+        weeklyArchivesRef.current = updatedArchives;
         setWeeklyArchives(updatedArchives);
-        syncArchivesToFirebase(updatedArchives).catch(console.error);
+        deleteArchivesFromFirebase(removedIds, updatedArchives).catch(console.error);
 
         setSelectedWeek(targetWeek);
       },
@@ -5976,6 +6135,104 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // stored inside `task.weeklyHistory[weekKey]`. Merging both guarantees <100% reported tasks
       // are NEVER dropped and legacy consolidated clones are NEVER double-counted.
       const snapshot = Array.isArray(archive.tasksSnapshot) ? archive.tasksSnapshot : [];
+      const hasFullSnapshot = snapshot.length > 0;
+      const precomputedStats = archive.snapshotAwardStats;
+      const useLiteMetadata = !hasFullSnapshot && Boolean(precomputedStats);
+      const lateCountByAcc = new Map<string, number>();
+      const leafReportedEffortByAcc = new Map<string, number>();
+      const leafTotalCountByAcc = new Map<string, number>();
+      const leafReportedCountByAcc = new Map<string, number>();
+      const parentContainerEffortByAcc = new Map<string, number>();
+      const parentContainerTotalByAcc = new Map<string, number>();
+      const parentContainerReportedByAcc = new Map<string, number>();
+      let hasMergedArchivedTasks = false;
+
+      if (useLiteMetadata && precomputedStats) {
+        const snapshotIdSet = new Set(archive.snapshotTaskIds || []);
+        const containerIdSet = new Set(archive.containerParentIds || []);
+        hasMergedArchivedTasks = true;
+        Object.entries(precomputedStats).forEach(([accLower, m]) => {
+          if (m.lateCount) lateCountByAcc.set(accLower, m.lateCount);
+          if (m.leafReportedEffort) leafReportedEffortByAcc.set(accLower, m.leafReportedEffort);
+          if (m.leafTotalCount) leafTotalCountByAcc.set(accLower, m.leafTotalCount);
+          if (m.leafReportedCount) leafReportedCountByAcc.set(accLower, m.leafReportedCount);
+          if (m.parentContainerEffort) parentContainerEffortByAcc.set(accLower, m.parentContainerEffort);
+          if (m.parentContainerTotal) parentContainerTotalByAcc.set(accLower, m.parentContainerTotal);
+          if (m.parentContainerReported) parentContainerReportedByAcc.set(accLower, m.parentContainerReported);
+        });
+        // Merge any live task with a frozen `weeklyHistory` entry for this week that wasn't in `tasksSnapshot`
+        tasks.forEach((t) => {
+          if (!t || snapshotIdSet.has(t.id) || !findWeeklyHistoryEntry(t, targetWeek, archYear)) return;
+          const projected = getTaskForWeekView(t, targetWeek, archYear);
+          if (!projected) return;
+          const submittedMs = projected.lastSubmittedAt
+            ? new Date(projected.lastSubmittedAt).getTime()
+            : null;
+          const hasValidSubmit = submittedMs !== null && !Number.isNaN(submittedMs);
+          const isCompleted100 = (projected.completionPercentage || 0) >= 100;
+          const isSubmittedInWindow = hasValidSubmit && submittedMs! >= sundayNoonMs;
+          const isTaskReported = isCompleted100 || isSubmittedInWindow;
+          const isContainerParent = containerIdSet.has(projected.id);
+          const participants = new Set<string>();
+          if (projected.assigneeAccount && projected.assigneeAccount.trim()) {
+            participants.add(projected.assigneeAccount.trim().toLowerCase());
+          }
+          if (Array.isArray(projected.supporterAccounts)) {
+            projected.supporterAccounts.forEach((s) => {
+              if (s && s.trim()) participants.add(s.trim().toLowerCase());
+            });
+          }
+          if (isContainerParent) {
+            participants.forEach((accLower) => {
+              const eff =
+                projected.completionPercentage === 0 ? 0 : getMemberTaskEffort(projected, accLower);
+              parentContainerTotalByAcc.set(accLower, (parentContainerTotalByAcc.get(accLower) || 0) + 1);
+              parentContainerEffortByAcc.set(
+                accLower,
+                Math.round(((parentContainerEffortByAcc.get(accLower) || 0) + eff) * 100) / 100
+              );
+              if (isTaskReported) {
+                parentContainerReportedByAcc.set(
+                  accLower,
+                  (parentContainerReportedByAcc.get(accLower) || 0) + 1
+                );
+              }
+            });
+            return;
+          }
+          participants.forEach((accLower) => {
+            leafTotalCountByAcc.set(accLower, (leafTotalCountByAcc.get(accLower) || 0) + 1);
+            if (isTaskReported) {
+              leafReportedCountByAcc.set(accLower, (leafReportedCountByAcc.get(accLower) || 0) + 1);
+              const eff =
+                projected.completionPercentage === 0 ? 0 : getMemberTaskEffort(projected, accLower);
+              leafReportedEffortByAcc.set(
+                accLower,
+                Math.round(((leafReportedEffortByAcc.get(accLower) || 0) + eff) * 100) / 100
+              );
+            }
+          });
+          const hadOnTimeReport = normalizeActivityLogsList(
+            projected.activityLogs as TaskActivityLog[] | Record<string, TaskActivityLog> | undefined
+          ).some((log) => {
+            if (log.actionType !== 'REPORT_SUBMIT' || !log.timestamp) return false;
+            const ts = new Date(log.timestamp).getTime();
+            return !Number.isNaN(ts) && ts >= weekStartMs && ts <= deadlineMs;
+          });
+          const isCompleted100BeforeDeadline =
+            isCompleted100 && (!hasValidSubmit || submittedMs! <= deadlineMs);
+          if (
+            isTaskReported &&
+            !isCompleted100BeforeDeadline &&
+            (Boolean(projected.isSubmittedLate) ||
+              (hasValidSubmit && submittedMs! > deadlineMs && !hadOnTimeReport))
+          ) {
+            participants.forEach((accLower) => {
+              lateCountByAcc.set(accLower, (lateCountByAcc.get(accLower) || 0) + 1);
+            });
+          }
+        });
+      } else {
       const archivedTaskMap = new Map<string, Task>();
 
       const findMatchingLiveTask = (snapTask: Task): Task | undefined => {
@@ -6051,14 +6308,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // 1) Compute leaf reported effort & counts WITHOUT double-counting container parents
       // 2) Track double-counted container parent effort/counts from legacy archives
       // 3) Accurately detect late submissions after 22:00 CN alongside missing reports
-      const lateCountByAcc = new Map<string, number>();
-      const leafReportedEffortByAcc = new Map<string, number>();
-      const leafTotalCountByAcc = new Map<string, number>();
-      const leafReportedCountByAcc = new Map<string, number>();
-      const parentContainerEffortByAcc = new Map<string, number>();
-      const parentContainerTotalByAcc = new Map<string, number>();
-      const parentContainerReportedByAcc = new Map<string, number>();
-      const hasMergedArchivedTasks = archivedWeekTasks.length > 0;
+      hasMergedArchivedTasks = archivedWeekTasks.length > 0;
 
       if (hasMergedArchivedTasks) {
         archivedWeekTasks.forEach((snapTask) => {
@@ -6149,6 +6399,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             lateCountByAcc.set(accLower, (lateCountByAcc.get(accLower) || 0) + 1);
           });
         });
+      }
       }
 
       // Exclude disabled accounts and normalize leaf reported-only effort, penalties & tied Top 3 ranks
@@ -7132,6 +7383,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, [users, authSession]);
 
+  const todayDateOnlyStr = useMemo(() => getTodayDateOnlyString(simulatedTime), [simulatedTime]);
+
+  const memberAvatarProfiles = useMemo(
+    () =>
+      computeAllMemberAvatarProfiles(users, tasks, todayDateOnlyStr, selectedWeek, selectedYear),
+    [users, tasks, todayDateOnlyStr, selectedWeek, selectedYear]
+  );
+
   const memoizedWeeklyAwards = useMemo(
     () => getWeeklyAwardsForWeek(selectedWeek, selectedYear),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -7194,6 +7453,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         selectedYear,
         setSelectedYear,
         weeklyArchives,
+        loadArchiveWeekSnapshot,
+        loadTaskAuditLogs,
+        acquireTrashSubscription,
+        memberAvatarProfiles,
         finishWeekAndRollover,
         rollbackWeekArchive,
         transferTaskToNextWeek,

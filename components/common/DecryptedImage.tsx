@@ -6,6 +6,8 @@ import {
   loadDecryptedImageUrl,
   isEncryptedImageHost,
   subscribeDecryptedImage,
+  acquireDecryptedImageRef,
+  releaseDecryptedImageRef,
 } from '../../lib/imageCryptoHelper';
 import { Loader2, ImageOff, RotateCw } from 'lucide-react';
 
@@ -33,6 +35,14 @@ export const DecryptedImage: React.FC<DecryptedImageProps> = ({
   const [hasError, setHasError] = useState<boolean>(!src);
   const [retryTick, setRetryTick] = useState<number>(0);
   const autoRetriedForSrcRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!src) return;
+    acquireDecryptedImageRef(src);
+    return () => {
+      releaseDecryptedImageRef(src);
+    };
+  }, [src]);
 
   useEffect(() => {
     let isMounted = true;

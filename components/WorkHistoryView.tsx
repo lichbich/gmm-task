@@ -145,6 +145,7 @@ const WorkHistoryViewInner: React.FC<WorkHistoryViewProps> = ({
     tasks,
     users,
     weeklyArchives,
+    loadArchiveWeekSnapshot,
     getWeeklyAwardsForWeek,
     selectedWeek,
     selectedYear,
@@ -249,6 +250,55 @@ const WorkHistoryViewInner: React.FC<WorkHistoryViewProps> = ({
     uniqueArchives.find((a) => a.id === selectedArchiveId) ||
     (initialUrlWeek ? uniqueArchives.find((a) => a.weekNumber === initialUrlWeek) : undefined) ||
     (uniqueArchives.length > 0 ? uniqueArchives[uniqueArchives.length - 1] : null);
+
+  // On-demand single-week raw snapshot state: holds ONLY the single currently selected week in RAM
+  // and immediately drops the previous week when switching weeks or unmounting this tab.
+  const [loadedWeekState, setLoadedWeekState] = useState<{
+    archiveId: string;
+    tasks: Task[];
+    loading: boolean;
+  }>({ archiveId: '', tasks: [], loading: false });
+
+  React.useEffect(() => {
+    const targetId = activeArchive?.id || '';
+    if (!targetId) {
+      setLoadedWeekState({ archiveId: '', tasks: [], loading: false });
+      return;
+    }
+
+    if (activeArchive?.tasksSnapshot && activeArchive.tasksSnapshot.length > 0) {
+      setLoadedWeekState({ archiveId: targetId, tasks: activeArchive.tasksSnapshot, loading: false });
+      return;
+    }
+
+    let cancelled = false;
+    setLoadedWeekState({ archiveId: targetId, tasks: [], loading: true });
+
+    loadArchiveWeekSnapshot(targetId)
+      .then((weekTasks) => {
+        if (cancelled) return;
+        setLoadedWeekState({ archiveId: targetId, tasks: weekTasks, loading: false });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setLoadedWeekState({ archiveId: targetId, tasks: [], loading: false });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeArchive?.id, activeArchive?.archivedAt, activeArchive?.tasksSnapshot, loadArchiveWeekSnapshot]);
+
+  // Clear selected week's snapshot from memory on tab unmount
+  React.useEffect(() => {
+    return () => {
+      setLoadedWeekState({ archiveId: '', tasks: [], loading: false });
+    };
+  }, []);
+
+  const isSelectedWeekLoading = Boolean(
+    activeArchive && (loadedWeekState.archiveId !== activeArchive.id || loadedWeekState.loading)
+  );
 
   const latestArchiveWeek =
     uniqueArchives.length > 0 ? uniqueArchives[uniqueArchives.length - 1].weekNumber : undefined;
@@ -432,12 +482,16 @@ const WorkHistoryViewInner: React.FC<WorkHistoryViewProps> = ({
     });
   };
 
-  // Determine tasks list for selected archive (Only assigned tasks with work done are in history logs)
+  // Determine tasks list for selected archive (ONLY loads the single selected week on demand)
   const archivedTasksSnapshot: Task[] = React.useMemo(() => {
     if (!activeArchive) return [];
     const archiveYear = activeArchive.year || 2026;
     const weekKey = getWeeklyHistoryKey(activeArchive.weekNumber, archiveYear);
-    const snapshot = activeArchive.tasksSnapshot || [];
+    const snapshot =
+      loadedWeekState.archiveId === activeArchive.id ? loadedWeekState.tasks : [];
+    if (loadedWeekState.archiveId !== activeArchive.id || loadedWeekState.loading) {
+      return [];
+    }
 
     const findMatchingLiveTask = (snapTask: Task): Task | undefined => {
       // 1. Exact ID match
@@ -525,7 +579,7 @@ const WorkHistoryViewInner: React.FC<WorkHistoryViewProps> = ({
           (t.supporterAccounts && t.supporterAccounts.length > 0)) &&
         !isTaskUnworked(t)
     );
-  }, [activeArchive, tasks]);
+  }, [activeArchive, loadedWeekState, tasks]);
 
   // Identify parent tasks that have subtasks in this archived week so we never double-count their effort
   const archivedParentIdsWithSubtasks = React.useMemo(() => {
@@ -723,12 +777,18 @@ const WorkHistoryViewInner: React.FC<WorkHistoryViewProps> = ({
   }, [filteredArchivedTasks, roles, getRoleOrderRank]);
 
   const completedCount = React.useMemo(() => {
+    if (isSelectedWeekLoading && activeArchive) {
+      return activeArchive.completedTasksCount || 0;
+    }
     return archivedTasksSnapshot.filter((t) => (t.completionPercentage || 0) >= 100).length;
-  }, [archivedTasksSnapshot]);
+  }, [isSelectedWeekLoading, activeArchive, archivedTasksSnapshot]);
 
   const rolledOverCount = React.useMemo(() => {
+    if (isSelectedWeekLoading && activeArchive) {
+      return activeArchive.rolledOverTasksCount || 0;
+    }
     return archivedTasksSnapshot.filter((t) => (t.completionPercentage || 0) < 100).length;
-  }, [archivedTasksSnapshot]);
+  }, [isSelectedWeekLoading, activeArchive, archivedTasksSnapshot]);
 
   const activeRangeStr = activeArchive
     ? getWeekDateRangeStr(activeArchive.weekNumber, activeArchive.year)
@@ -942,7 +1002,12 @@ const WorkHistoryViewInner: React.FC<WorkHistoryViewProps> = ({
             {/* Task Log Table Container */}
             <div>
 
-            {filteredArchivedTasks.length === 0 ? (
+            {isSelectedWeekLoading ? (
+              <div className="py-12 flex items-center justify-center gap-2.5 text-xs font-medium text-[#838899] dark:text-slate-400">
+                <div className="w-4 h-4 rounded-full border-2 border-[#1890FF] border-t-transparent animate-spin" />
+                <span>Đang tải dữ liệu Tuần {activeArchive.weekNumber}...</span>
+              </div>
+            ) : filteredArchivedTasks.length === 0 ? (
               <div className="py-12 text-center text-[#A2A6B4] text-xs italic">
                 Không tìm thấy công việc nào phù hợp trong bản lưu Tuần {activeArchive.weekNumber}.
               </div>
@@ -1210,6 +1275,9 @@ const WorkHistoryViewInner: React.FC<WorkHistoryViewProps> = ({
                                               account={currentAcc}
                                               size="xs"
                                               shape="circle"
+                                              animate={false}
+                                              animateOnHover={false}
+                                              animateEmotion={false}
                                             />
                                             <span className={`truncate ${currentAcc ? getUserRoleColorClass(assigneeUser?.role) : 'text-slate-400 italic'}`}>
                                               {currentAcc || 'Chưa phân công'}
@@ -1223,6 +1291,7 @@ const WorkHistoryViewInner: React.FC<WorkHistoryViewProps> = ({
                                                 primaryAssignee={t.assigneeAccount}
                                                 currentViewingAccount={acc}
                                                 size="xs"
+                                                disableAvatarAnimation
                                               />
                                             </div>
                                           )}
@@ -1525,6 +1594,9 @@ const WorkHistoryViewInner: React.FC<WorkHistoryViewProps> = ({
                                             account={currentAcc}
                                             size="xs"
                                             shape="circle"
+                                            animate={false}
+                                            animateOnHover={false}
+                                            animateEmotion={false}
                                           />
                                           <span className={currentAcc ? getUserRoleColorClass(assigneeUser?.role) : 'text-slate-400 italic'}>
                                             {currentAcc || 'Chưa phân công'}
@@ -1537,6 +1609,7 @@ const WorkHistoryViewInner: React.FC<WorkHistoryViewProps> = ({
                                             primaryAssignee={t.assigneeAccount}
                                             currentViewingAccount={acc}
                                             size="xs"
+                                            disableAvatarAnimation
                                           />
                                         )}
                                       </div>

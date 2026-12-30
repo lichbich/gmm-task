@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { readUrlFilterParam, useSyncFilterUrl } from '../lib/sahoUrl';
 import {
@@ -42,11 +42,15 @@ export const TrashView: React.FC<TrashViewProps> = ({ isActive = true }) => {
     roles,
     milestones,
     deletedTasks,
+    acquireTrashSubscription,
     restoreDeletedTask,
     permanentlyDeleteTask,
     emptyTrash,
     confirmDialog,
   } = useApp();
+
+  // Subscribe to `deletedTasks` ONLY while TrashView is open; release RAM immediately on leave
+  useEffect(() => acquireTrashSubscription(), [acquireTrashSubscription]);
 
   const [searchQuery, setSearchQuery] = useState(
     () => readUrlFilterParam('/trash', 'q') || ''
@@ -392,6 +396,9 @@ export const TrashView: React.FC<TrashViewProps> = ({ isActive = true }) => {
                               account={snap.assigneeAccount}
                               size="xs"
                               shape="circle"
+                              animate={false}
+                              animateOnHover={false}
+                              animateEmotion={false}
                             />
                             <span className={getUserRoleColorClass(assigneeRole)}>
                               {snap.assigneeAccount}

@@ -298,6 +298,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
   const activeAccountRef = useRef<string>(accountKey);
   const localMutationAtRef = useRef<number>(0);
   const fbSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wakeLoopRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     activeAccountRef.current = accountKey;
@@ -553,6 +554,8 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
 
   const triggerMeow = useCallback(() => {
     inputRef.current.previewCall = true;
+    stateRef.current.pointerVisible = true;
+    wakeLoopRef.current?.();
     playSound("meow", true);
   }, [playSound]);
 
@@ -595,7 +598,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       try {
         let atlas = atlasRef.current;
         if (!atlas) {
-          const res = await fetch("/cat-cursor/atlas.json");
+          const res = await fetch("/cat-cursor/atlas.json?v=2");
           if (!res.ok) return;
           atlas = (await res.json()) as Atlas;
           if (cancelled) return;
@@ -607,10 +610,11 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
           Array.from({ length: atlas.pages }, (_, pageIdx) =>
             new Promise<void>((resolve) => {
               const img = new Image();
-              img.src = `/cat-cursor/${coat}-${pageIdx}.png`;
+              img.src = `/cat-cursor/${coat}-${pageIdx}.png?v=2`;
               img.onload = () => {
                 pages[pageIdx] = img;
-                if (typeof img.decode === "function") {
+                // Skip eager upfront decode for rare page 2 clips (purr/dizzy/meow) to save initial RAM
+                if (pageIdx < 2 && typeof img.decode === "function") {
                   img.decode().catch(() => {}).finally(resolve);
                 } else {
                   resolve();
@@ -623,7 +627,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
 
         if (cancelled) return;
         imagesRef.current[coat] = pages;
-        // Release the inactive coat so unused ~124MB decoded textures can be GC'd
+        // Release the inactive coat so unused decoded textures can be GC'd
         const inactiveCoat: Coat = coat === "ginger" ? "black" : "ginger";
         delete imagesRef.current[inactiveCoat];
         setLoaded(true);
@@ -735,6 +739,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       inputRef.current.y = e.clientY;
       stateRef.current.pointerVisible = true;
       updateDotDOM(e.clientX, e.clientY, true, (inputRef.current.held & CC_BUTTON_LEFT) !== 0);
+      startLoop();
     };
 
     const onPointerDown = (e: PointerEvent) => {
@@ -749,6 +754,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
         inputRef.current.pressed |= bit;
       }
       updateDotDOM(e.clientX, e.clientY, true, (inputRef.current.held & CC_BUTTON_LEFT) !== 0);
+      startLoop();
     };
 
     const onPointerUp = (e: PointerEvent) => {
@@ -765,6 +771,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
     const onWheel = (e: WheelEvent) => {
       if (Math.abs(e.deltaY) > 1) {
         inputRef.current.scroll += e.deltaY > 0 ? 1 : -1;
+        startLoop();
       }
     };
 
@@ -780,14 +787,24 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
     };
 
     let rafId = 0;
+    let lastStepMs = 0;
+
+    const startLoop = () => {
+      if (rafId === 0 && !document.hidden && stateRef.current.pointerVisible) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+    wakeLoopRef.current = startLoop;
 
     const tick = () => {
-      if (document.hidden) {
+      if (document.hidden || !stateRef.current.pointerVisible) {
         rafId = 0;
+        setCanvasVisible(false);
         return;
       }
       rafId = window.requestAnimationFrame(tick);
-      const now = performance.now() / 1000;
+      const nowMs = performance.now();
+      const now = nowMs / 1000;
       const {
         enabled: isOn,
         coat: activeCoat,
@@ -798,12 +815,30 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       const atlas = atlasRef.current;
       const pages = imagesRef.current[activeCoat];
       const s = stateRef.current;
-      if (!isOn || !atlas || !pages || pages.length === 0 || !s.pointerVisible) {
+      if (!isOn || !atlas || !pages || pages.length === 0) {
         setCanvasVisible(false);
         return;
       }
 
       const inp = inputRef.current;
+      // Throttle slow resting states (sleep/sit/idle) to ~10fps when cursor is stationary
+      if (
+        s.ready &&
+        !s.dragging &&
+        now >= s.until &&
+        s.impacts.length === 0 &&
+        (s.previous === "sleep" || s.previous === "sit" || s.previous === "idle") &&
+        s.bodySpeed < 2 &&
+        inp.pressed === 0 &&
+        inp.scroll === 0 &&
+        !inp.previewCall &&
+        Math.hypot(inp.x - s.lastX, inp.y - s.lastY) < 0.5 &&
+        Math.hypot(inp.x - s.bodyX, inp.y - s.bodyY) < 90 * userScale &&
+        nowMs - lastStepMs < 100
+      ) {
+        return;
+      }
+      lastStepMs = nowMs;
       const x = inp.x;
       const y = inp.y;
       const held = inp.held;
@@ -1268,8 +1303,8 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
         }
         stopLoopSound();
         setCanvasVisible(false);
-      } else if (rafId === 0) {
-        rafId = window.requestAnimationFrame(tick);
+      } else {
+        startLoop();
       }
     };
 
@@ -1281,11 +1316,10 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
     document.addEventListener("mouseleave", onPointerLeave);
     document.addEventListener("visibilitychange", onVisibilityChange);
 
-    if (!document.hidden) {
-      rafId = window.requestAnimationFrame(tick);
-    }
+    startLoop();
 
     return () => {
+      wakeLoopRef.current = null;
       if (rafId) window.cancelAnimationFrame(rafId);
       stopLoopSound();
       window.removeEventListener("resize", resize);

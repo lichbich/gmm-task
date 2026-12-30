@@ -82,7 +82,7 @@ import { RichDescriptionViewer } from './common/RichDescriptionViewer';
 import { UserAvatar } from './common/UserAvatar';
 import { TaskShareButton } from './common/TaskShareButton';
 import { FormattedTaskTitle } from './common/FormattedTaskTitle';
-import { calculateTaskAccumulatedEffort, getTaskChainActivityLogs, findWeeklyHistoryEntry, normalizeWeekNumberForYear, getWeeklyHistoryKey, getTaskForWeekView } from '../lib/taskEffortHelper';
+import { calculateTaskAccumulatedEffort, getTaskChainActivityLogs, mergeTaskActivityLogs, findWeeklyHistoryEntry, normalizeWeekNumberForYear, getWeeklyHistoryKey, getTaskForWeekView } from '../lib/taskEffortHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
 import { ensureTaskTitlePrefix } from '../lib/taskPrefixHelper';
 import {
@@ -176,6 +176,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
     confirmDialog,
     markNoteAsRead,
     weeklyArchives,
+    loadTaskAuditLogs,
     selectedWeek,
     selectedYear,
     requestTaskAssignment,
@@ -669,11 +670,33 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
     );
   }, [task, users]);
 
+  // Fetch full append-only audit logs on demand ONLY when user expands the History section
+  const [onDemandAuditLogs, setOnDemandAuditLogs] = useState<TaskActivityLog[]>([]);
+  const auditTargetTaskId = liveTask?.id || task?.id || '';
+  useEffect(() => {
+    if (!isOpen || !isHistoryOpen || !auditTargetTaskId) {
+      setOnDemandAuditLogs([]);
+      return;
+    }
+    let cancelled = false;
+    loadTaskAuditLogs(auditTargetTaskId)
+      .then((logs) => {
+        if (!cancelled) setOnDemandAuditLogs(logs);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isHistoryOpen, auditTargetTaskId, loadTaskAuditLogs]);
+
   // Build activity logs with fallback for legacy tasks and multi-week history
   const activityLogsList: TaskActivityLog[] = useMemo(() => {
     if (!liveTask && !task) return [];
-    return getTaskChainActivityLogs(liveTask || task, tasks, weeklyArchives);
-  }, [liveTask, task, tasks, weeklyArchives]);
+    const baseLogs = getTaskChainActivityLogs(liveTask || task, tasks, weeklyArchives);
+    return onDemandAuditLogs.length > 0
+      ? mergeTaskActivityLogs(baseLogs, onDemandAuditLogs)
+      : baseLogs;
+  }, [liveTask, task, tasks, weeklyArchives, onDemandAuditLogs]);
 
   const viewedWeekActivityLogs: TaskActivityLog[] = useMemo(() => {
     if (!task?.weekNumber) return activityLogsList;

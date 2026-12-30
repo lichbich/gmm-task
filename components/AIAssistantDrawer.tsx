@@ -646,8 +646,14 @@ export const AIAssistantDrawer: React.FC = () => {
         recentArchives: (weeklyArchives || []).slice(0, 3).map((a) => ({
           week: a.weekNumber,
           year: a.year,
-          tasksCount: a.tasksSnapshot?.length || 0,
-          doneTasksCount: a.tasksSnapshot?.filter((t) => t.status === 'Done').length || 0,
+          tasksCount:
+            a.tasksSnapshotCount ??
+            a.tasksSnapshot?.length ??
+            ((a.completedTasksCount || 0) + (a.rolledOverTasksCount || 0)),
+          doneTasksCount:
+            a.doneTasksSnapshotCount ??
+            a.tasksSnapshot?.filter((t) => t.status === 'Done').length ??
+            (a.completedTasksCount || 0),
         })),
       };
 

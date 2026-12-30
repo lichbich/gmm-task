@@ -33,6 +33,7 @@ export const TodayMeetingBanner: React.FC<TodayMeetingBannerProps> = ({
     rooms,
     schedules,
     summaries,
+    acquireSummariesSubscription,
     activeRoomId,
     isRoomMinimized,
     joinRoom,
@@ -46,6 +47,11 @@ export const TodayMeetingBanner: React.FC<TodayMeetingBannerProps> = ({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [dismissedKeys, setDismissedKeys] = useState<Record<string, boolean>>({});
   const [inspectingSchedule, setInspectingSchedule] = useState<MeetingScheduleRecord | null>(null);
+
+  useEffect(() => {
+    if (!inspectingSchedule) return;
+    return acquireSummariesSubscription();
+  }, [inspectingSchedule, acquireSummariesSubscription]);
 
   useEffect(() => {
     if (!canUseMeetings) return;
@@ -282,33 +288,35 @@ export const TodayMeetingBanner: React.FC<TodayMeetingBannerProps> = ({
         )}
       </AnimatePresence>
 
-      {/* In-place Read-Only Schedule Detail Modal */}
-      <BookMeetingModal
-        isOpen={Boolean(inspectingSchedule)}
-        onClose={() => setInspectingSchedule(null)}
-        initialDateStr={todayKey}
-        editingSchedule={inspectingSchedule}
-        readOnly={true}
-        occurrenceState={
-          inspectingSchedule ? inspectingSchedule.completedOccurrences?.[todayKey] || null : null
-        }
-        linkedSummary={
-          inspectingSchedule
-            ? findMatchingSummaryForSchedule(inspectingSchedule, todayKey, summaries)
-            : null
-        }
-        rooms={rooms}
-        schedules={schedules}
-        users={users}
-        roles={roles}
-        currentUser={currentUser}
-        onCreateRoom={createRoom}
-        onSave={async (input, editingId) => {
-          if (editingId) return await updateSchedule(editingId, input);
-          const created = await createSchedule(input);
-          return Boolean(created);
-        }}
-      />
+      {/* In-place Read-Only Schedule Detail Modal (lazy-mounted only when inspecting) */}
+      {Boolean(inspectingSchedule) && (
+        <BookMeetingModal
+          isOpen={true}
+          onClose={() => setInspectingSchedule(null)}
+          initialDateStr={todayKey}
+          editingSchedule={inspectingSchedule}
+          readOnly={true}
+          occurrenceState={
+            inspectingSchedule ? inspectingSchedule.completedOccurrences?.[todayKey] || null : null
+          }
+          linkedSummary={
+            inspectingSchedule
+              ? findMatchingSummaryForSchedule(inspectingSchedule, todayKey, summaries)
+              : null
+          }
+          rooms={rooms}
+          schedules={schedules}
+          users={users}
+          roles={roles}
+          currentUser={currentUser}
+          onCreateRoom={createRoom}
+          onSave={async (input, editingId) => {
+            if (editingId) return await updateSchedule(editingId, input);
+            const created = await createSchedule(input);
+            return Boolean(created);
+          }}
+        />
+      )}
     </>
   );
 };

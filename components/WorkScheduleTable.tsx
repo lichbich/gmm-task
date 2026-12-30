@@ -1868,6 +1868,9 @@ const WorkScheduleTableInner: React.FC<WorkScheduleTableProps> = ({
                           account={displayAcc}
                           size="xs"
                           shape="circle"
+                          animate={false}
+                          animateOnHover={true}
+                          animateEmotion={false}
                         />
                         <span className={getUserRoleColorClass(userRole)}>{displayAcc}</span>
                         {isAccountDisabled && (
@@ -2247,6 +2250,9 @@ const WorkScheduleTableInner: React.FC<WorkScheduleTableProps> = ({
                           account={displayAcc}
                           size="xs"
                           shape="circle"
+                          animate={false}
+                          animateOnHover={true}
+                          animateEmotion={false}
                         />
                         <span className={`text-xs ${getUserRoleColorClass(userRole)}`}>
                           {displayAcc}

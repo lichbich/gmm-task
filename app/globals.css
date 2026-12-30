@@ -1029,7 +1029,6 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
 .animate-peek-sad {
   animation: peek-sad 3.2s ease-in-out infinite;
   transform-origin: center center;
-  will-change: transform;
 }
 
 /* 2. Angry: Tức giận - rung giật bồn chồn */
@@ -1046,7 +1045,6 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
 .animate-peek-angry {
   animation: peek-angry 0.8s ease-in-out infinite;
   transform-origin: center center;
-  will-change: transform;
 }
 
 /* 2. Excited: Hào hứng vì done nhiều task nhất - nhún nhảy tưng bừng ăn mừng */
@@ -1060,7 +1058,6 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
 .animate-peek-excited {
   animation: peek-excited 1.2s cubic-bezier(0.34, 1.56, 0.64, 1) infinite;
   transform-origin: center bottom;
-  will-change: transform;
 }
 
 /* 3. Sleepy: Buồn ngủ vì ôm nhiều task nhất - gật gù chầm chậm, lắc lư nhẹ */
@@ -1074,7 +1071,6 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
 .animate-peek-sleepy {
   animation: peek-sleepy 3.6s ease-in-out infinite;
   transform-origin: center center;
-  will-change: transform;
 }
 
 /* 4. Attentive: Tập trung vì nhiều In Progress nhất - co giãn nhịp nhàng, tập trung cao độ */
@@ -1086,7 +1082,6 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
 .animate-peek-attentive {
   animation: peek-attentive 1.8s ease-in-out infinite;
   transform-origin: center center;
-  will-change: transform;
 }
 
 /* 5. Bored: Chán nản vì chưa có task - lắc lư uể oải nhẹ */
@@ -1099,7 +1094,6 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
 .animate-peek-bored {
   animation: peek-bored 4s ease-in-out infinite;
   transform-origin: center center;
-  will-change: transform;
 }
 
 /* 6. Happy: Vui vẻ - đung đưa vui tươi, tích cực */
@@ -1112,7 +1106,6 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
 .animate-peek-happy {
   animation: peek-happy 2.4s ease-in-out infinite;
   transform-origin: center center;
-  will-change: transform;
 }
 
 /* 7. Normal: Bình thường - nhịp thở êm ái */
@@ -1124,7 +1117,12 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
 .animate-peek-normal {
   animation: peek-normal 3.2s ease-in-out infinite;
   transform-origin: center center;
-  will-change: transform;
+}
+
+/* Content-visibility hint for long card lists (off-screen cards skip layout/paint work) */
+.saho-cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
 }
 
 /* ==========================================================================

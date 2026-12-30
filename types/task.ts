@@ -593,6 +593,16 @@ export interface WeeklyAwardSummary {
   penaltyReason?: string;
 }
 
+export interface ArchiveAccountSnapshotMetrics {
+  lateCount: number;
+  leafReportedEffort: number;
+  leafTotalCount: number;
+  leafReportedCount: number;
+  parentContainerEffort: number;
+  parentContainerTotal: number;
+  parentContainerReported: number;
+}
+
 export interface WeeklyHistoryArchive {
   id: string;
   weekNumber: number;
@@ -604,6 +614,13 @@ export interface WeeklyHistoryArchive {
   rolledOverTasksCount: number;
   awards: WeeklyAwardSummary[];
   tasksSnapshot?: Task[];
+  // Compact metadata persisted alongside split IndexedDB storage so full `tasksSnapshot`
+  // never needs to sit in RAM for all historical weeks at once.
+  tasksSnapshotCount?: number;
+  doneTasksSnapshotCount?: number;
+  containerParentIds?: string[];
+  snapshotTaskIds?: string[];
+  snapshotAwardStats?: Record<string, ArchiveAccountSnapshotMetrics>;
 }
 
 export const isTaskUnworked = (t: Task): boolean => {

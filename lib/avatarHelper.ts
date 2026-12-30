@@ -50,6 +50,138 @@ export interface MemberEmotionResult {
   reason: string;
 }
 
+export interface MemberAvatarProfile {
+  face: Face;
+  color: Color;
+  expression: Expression;
+  reason: string;
+}
+
+/**
+ * Precomputes collision-free traits + dynamic emotion for EVERY member in a single O(T + U) pass
+ * so table rows perform an O(1) Map lookup instead of re-scanning `tasks` in every `<UserAvatar>`.
+ */
+export function computeAllMemberAvatarProfiles(
+  users: User[] = [],
+  tasks: Task[] = [],
+  todayStr: string = '',
+  selectedWeek?: number,
+  selectedYear?: number
+): Map<string, MemberAvatarProfile> {
+  const profiles = new Map<string, MemberAvatarProfile>();
+
+  const accountStats = new Map<
+    string,
+    { total: number; done: number; inProgress: number; overdue: number }
+  >();
+
+  const ensureStat = (rawAcc: string) => {
+    const k = rawAcc.trim().toLowerCase();
+    let st = accountStats.get(k);
+    if (!st) {
+      st = { total: 0, done: 0, inProgress: 0, overdue: 0 };
+      accountStats.set(k, st);
+    }
+    return st;
+  };
+
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
+    if (selectedWeek && t.weekNumber !== selectedWeek) continue;
+    if (selectedYear && t.year && t.year !== selectedYear) continue;
+
+    const isOverdue =
+      t.status !== 'Done' &&
+      Boolean(t.endDate && t.endDate.trim()) &&
+      Boolean(todayStr) &&
+      Boolean(t.endDate && t.endDate.trim() < todayStr);
+
+    const recordForAcc = (acc: string) => {
+      if (!acc || !acc.trim()) return;
+      const st = ensureStat(acc);
+      st.total += 1;
+      if (t.status === 'Done') st.done += 1;
+      else if (t.status === 'In Progress') st.inProgress += 1;
+      if (isOverdue) st.overdue += 1;
+    };
+
+    if (t.assigneeAccount) recordForAcc(t.assigneeAccount);
+    if (Array.isArray(t.supporterAccounts)) {
+      for (let j = 0; j < t.supporterAccounts.length; j++) {
+        recordForAcc(t.supporterAccounts[j]);
+      }
+    }
+  }
+
+  const sortedAccountsSet = new Set<string>();
+  for (let i = 0; i < users.length; i++) {
+    const k = (users[i].account || '').trim().toLowerCase();
+    if (!k) continue;
+    sortedAccountsSet.add(k);
+    ensureStat(k);
+  }
+  const sortedAccounts = Array.from(sortedAccountsSet).sort();
+  const traitIndexByAcc = new Map<string, number>();
+  for (let i = 0; i < sortedAccounts.length; i++) {
+    traitIndexByAcc.set(sortedAccounts[i], i);
+  }
+
+  let maxTotal = 0;
+  let maxDone = 0;
+  let maxInProgress = 0;
+  accountStats.forEach((st) => {
+    if (st.total > maxTotal) maxTotal = st.total;
+    if (st.done > maxDone) maxDone = st.done;
+    if (st.inProgress > maxInProgress) maxInProgress = st.inProgress;
+  });
+
+  accountStats.forEach((myStat, cleanAcc) => {
+    let combo: number;
+    const idx = traitIndexByAcc.get(cleanAcc);
+    if (idx !== undefined) {
+      combo = idx % 28;
+    } else {
+      let h = 2166136261;
+      for (let i = 0; i < cleanAcc.length; i++) {
+        h ^= cleanAcc.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      combo = Math.abs(h) % 28;
+    }
+
+    let expression: Expression = 'normal';
+    let reason = 'Sẵn sàng làm việc';
+    if (myStat.overdue > 0) {
+      expression = 'sad';
+      reason = `Buồn vì có ${myStat.overdue} task quá hạn deadline...`;
+    } else if (myStat.total === 0) {
+      expression = 'bored';
+      reason = 'Chán nản vì chưa được giao task nào.';
+    } else if (myStat.inProgress > 0 && myStat.inProgress === maxInProgress) {
+      expression = 'attentive';
+      reason = `Tập trung cao độ vì đang chạy nhiều task nhất (${myStat.inProgress} In Progress)`;
+    } else if (myStat.done > 0 && myStat.done === maxDone) {
+      expression = 'excited';
+      reason = `Hào hứng vì đã hoàn thành nhiều task nhất (${myStat.done} Done)!`;
+    } else if (myStat.total > 0 && myStat.total === maxTotal) {
+      expression = 'sleepy';
+      reason = `Buồn ngủ vì đang gánh nhiều task nhất (${myStat.total} tasks)`;
+    } else if (myStat.done > 0 || myStat.inProgress > 0) {
+      expression = 'happy';
+      reason = 'Vui vẻ làm việc, tiến độ ổn định';
+    }
+
+    profiles.set(cleanAcc, {
+      face: PEEK_FACES[Math.floor(combo / 7)],
+      color: PEEK_COLORS[combo % 7],
+      expression,
+      reason,
+    });
+  });
+
+  return profiles;
+}
+
 /**
  * Computes dynamic avatar expression based on member's task situation:
  * 1. Quá hạn end date (trễ deadline) -> Buồn (sad)

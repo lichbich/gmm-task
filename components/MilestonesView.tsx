@@ -1491,7 +1491,14 @@ const MilestonesViewInner: React.FC<MilestonesViewProps> = ({ isActive = true })
                 </span>
               ) : (
                 <div className="flex items-center gap-2 min-w-0">
-                  <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
+                  <UserAvatar
+                    user={assigneeUser}
+                    account={t.assigneeAccount}
+                    size="xs"
+                    animate={false}
+                    animateOnHover={true}
+                    animateEmotion={false}
+                  />
                   <span
                     className={`text-[12px] font-medium truncate ${getUserRoleColorClass(assigneeUser?.role)}`}
                     title={assigneeUser?.name ? `${assigneeUser.name} (@${t.assigneeAccount})` : t.assigneeAccount}
@@ -1761,7 +1768,14 @@ const MilestonesViewInner: React.FC<MilestonesViewProps> = ({ isActive = true })
                 <span className="text-[#A2A6B4] italic">Chưa gán</span>
               ) : (
                 <span className="inline-flex items-center gap-1.5">
-                  <UserAvatar user={assigneeUser} account={t.assigneeAccount} size="xs" />
+                  <UserAvatar
+                    user={assigneeUser}
+                    account={t.assigneeAccount}
+                    size="xs"
+                    animate={false}
+                    animateOnHover={true}
+                    animateEmotion={false}
+                  />
                   <strong className={getUserRoleColorClass(assigneeUser?.role)}>{t.assigneeAccount}</strong>
                 </span>
               )}

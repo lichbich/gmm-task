@@ -718,6 +718,9 @@ export const TicketsView: React.FC<TicketsViewProps> = ({
                               name={t.assignedToName}
                               size="xs"
                               shape="circle"
+                              animate={false}
+                              animateOnHover={false}
+                              animateEmotion={false}
                             />
                             <span className={getUserRoleColorClass(assigneeRole)}>{t.assignedToName || t.assignedTo}</span>
                           </div>

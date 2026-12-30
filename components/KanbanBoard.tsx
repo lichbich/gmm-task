@@ -438,6 +438,9 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({ onOpenTaskModal }) => 
                       account={t.assigneeAccount}
                       size="xs"
                       shape="circle"
+                      animate={false}
+                      animateOnHover={false}
+                      animateEmotion={false}
                     />
                     <span className={`font-mono text-[10px] truncate max-w-[70px] ${getUserRoleColorClass(assigneeUser?.role)}`}>
                       {t.assigneeAccount}
@@ -501,6 +504,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({ onOpenTaskModal }) => 
               supporterAccounts={t.supporterAccounts}
               users={users}
               size="xs"
+              disableAvatarAnimation
             />
           )}
         </div>

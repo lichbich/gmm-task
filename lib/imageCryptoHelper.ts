@@ -374,11 +374,55 @@ async function extractEnc1FromPng(data: Uint8Array): Promise<Uint8Array | null> 
   return rgbBytes.slice(8, 8 + payloadLen);
 }
 
-// In-memory cache for decrypted Blob URLs to prevent redundant network & crypto work
+// In-memory LRU cache for decrypted Blob URLs to prevent unbounded RAM growth across long sessions
+const MAX_DECRYPTED_CACHE_ENTRIES = 64;
 const decryptedCache = new Map<string, string>();
+const activeImageRefCounts = new Map<string, number>();
 const pendingDecryptions = new Map<string, Promise<string>>();
 const cryptoKeyCache = new Map<string, Promise<CryptoKey>>();
 const decryptedListeners = new Map<string, Set<(blobUrl: string) => void>>();
+
+function evictDecryptedCacheIfNeeded(): void {
+  if (decryptedCache.size <= MAX_DECRYPTED_CACHE_ENTRIES) return;
+  for (const [key, blobUrl] of decryptedCache.entries()) {
+    if (decryptedCache.size <= MAX_DECRYPTED_CACHE_ENTRIES) break;
+    if ((activeImageRefCounts.get(key) || 0) > 0) continue;
+    decryptedCache.delete(key);
+    if (blobUrl.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch {
+        // Ignore revoke errors
+      }
+    }
+  }
+}
+
+function touchDecryptedCache(url: string, blobUrl: string): void {
+  if (decryptedCache.has(url)) {
+    decryptedCache.delete(url);
+  }
+  decryptedCache.set(url, blobUrl);
+  evictDecryptedCacheIfNeeded();
+}
+
+export function acquireDecryptedImageRef(url: string): void {
+  if (!url || typeof url !== 'string') return;
+  if (url.startsWith('blob:') || url.startsWith('data:')) return;
+  activeImageRefCounts.set(url, (activeImageRefCounts.get(url) || 0) + 1);
+}
+
+export function releaseDecryptedImageRef(url: string): void {
+  if (!url || typeof url !== 'string') return;
+  if (url.startsWith('blob:') || url.startsWith('data:')) return;
+  const cur = activeImageRefCounts.get(url) || 0;
+  if (cur <= 1) {
+    activeImageRefCounts.delete(url);
+    evictDecryptedCacheIfNeeded();
+  } else {
+    activeImageRefCounts.set(url, cur - 1);
+  }
+}
 
 function notifyDecryptedListeners(url: string, blobUrl: string): void {
   const listeners = decryptedListeners.get(url);
@@ -472,7 +516,7 @@ async function readBlobFromPersistentCache(url: string): Promise<string | null> 
     const blob = await cachedRes.blob();
     if (!blob || blob.size === 0) return null;
     const blobUrl = URL.createObjectURL(blob);
-    decryptedCache.set(url, blobUrl);
+    touchDecryptedCache(url, blobUrl);
     notifyDecryptedListeners(url, blobUrl);
     return blobUrl;
   } catch {
@@ -522,7 +566,10 @@ async function fetchWithTimeout(
 export function getCachedDecryptedImageUrl(url: string): string | null {
   if (!url || typeof url !== 'string') return null;
   if (url.startsWith('blob:') || url.startsWith('data:')) return url;
-  return decryptedCache.get(url) ?? null;
+  const hit = decryptedCache.get(url);
+  if (!hit) return null;
+  touchDecryptedCache(url, hit);
+  return hit;
 }
 
 function getCrypto(): Crypto {
@@ -722,8 +769,10 @@ export async function loadDecryptedImageUrl(
   }
 
   // 1. Check in-memory cache (0ms)
-  if (decryptedCache.has(url)) {
-    return decryptedCache.get(url)!;
+  const memCached = decryptedCache.get(url);
+  if (memCached) {
+    touchDecryptedCache(url, memCached);
+    return memCached;
   }
 
   // 2. Deduplicate concurrent requests for the same URL
@@ -812,7 +861,7 @@ export async function loadDecryptedImageUrl(
       // 5. Attempt decryption if it is an encrypted AES package (ENC1 Catbox or ENC2 ImgBB PNG)
       const decrypted = await decryptImageBuffer(buffer, secretKey);
       if (decrypted && decrypted.blobUrl) {
-        decryptedCache.set(url, decrypted.blobUrl);
+        touchDecryptedCache(url, decrypted.blobUrl);
         saveBlobToPersistentCache(url, decrypted.blob, decrypted.mimeType);
         notifyDecryptedListeners(url, decrypted.blobUrl);
         return decrypted.blobUrl;
@@ -821,7 +870,7 @@ export async function loadDecryptedImageUrl(
       // 6. If not encrypted (legacy plain image), cache & return Blob URL
       const plainBlob = new Blob([buffer], { type: contentType });
       const plainBlobUrl = URL.createObjectURL(plainBlob);
-      decryptedCache.set(url, plainBlobUrl);
+      touchDecryptedCache(url, plainBlobUrl);
       saveBlobToPersistentCache(url, plainBlob, contentType);
       notifyDecryptedListeners(url, plainBlobUrl);
       return plainBlobUrl;
