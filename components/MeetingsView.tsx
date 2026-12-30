@@ -2033,7 +2033,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       <div className="flex flex-col gap-2 sm:gap-3 h-[calc(100dvh-132px)] sm:h-[calc(100dvh-136px)] lg:h-[calc(100dvh-80px)] min-h-[420px] sm:min-h-[500px] w-full">
         {/* TOP MEETING INFO BAR (compact single-row on mobile, full metadata on desktop) */}
         <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] px-2.5 sm:px-4 py-2 sm:py-2.5 flex items-center justify-between gap-2 sm:gap-3 shadow-[0_1px_2px_rgba(29,32,42,0.03)] shrink-0">
-          <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 flex-1 min-w-0">
             <button
               type="button"
               onClick={() => setIsRoomMinimized(true)}
@@ -2050,11 +2050,13 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               menuWidth={280}
               title="Chuyển nhanh sang phòng họp khác"
               ariaLabel="Chuyển nhanh phòng họp"
-              buttonClassName="!w-auto h-8 px-2 sm:px-2.5 rounded-[8px] text-[#1D202A] dark:text-slate-100 hover:bg-[#F3F4F7] dark:hover:bg-slate-800 border border-transparent hover:border-[#E8E9EF] dark:hover:border-slate-700"
-              activeButtonClassName="!w-auto h-8 px-2 sm:px-2.5 rounded-[8px] bg-[#F3F4F7] dark:bg-slate-800 text-[#1890FF] border border-[#1890FF]/40"
+              buttonClassName="!w-auto !shrink min-w-0 max-w-full h-8 px-1.5 sm:px-2.5 rounded-[8px] text-[#1D202A] dark:text-slate-100 hover:bg-[#F3F4F7] dark:hover:bg-slate-800 border border-transparent hover:border-[#E8E9EF] dark:hover:border-slate-700"
+              activeButtonClassName="!w-auto !shrink min-w-0 max-w-full h-8 px-1.5 sm:px-2.5 rounded-[8px] bg-[#F3F4F7] dark:bg-slate-800 text-[#1890FF] border border-[#1890FF]/40"
               triggerIcon={(open) => (
-                <span className="inline-flex items-center gap-1.5 max-w-[130px] sm:max-w-[280px] md:max-w-[340px]">
-                  <span className="text-[13px] sm:text-[13.5px] font-semibold truncate">{activeRoom.title}</span>
+                <span className="inline-flex items-center gap-1 sm:gap-1.5 min-w-0 max-w-[125px] sm:max-w-[200px] md:max-w-[240px]">
+                  <span className="text-[13px] sm:text-[13.5px] font-semibold truncate" title={activeRoom.title}>
+                    {activeRoom.title}
+                  </span>
                   <ChevronDown
                     className={`w-3.5 h-3.5 text-[#838899] shrink-0 transition-transform duration-150 ${open ? 'rotate-180 text-[#1890FF]' : ''
                       }`}
@@ -2078,62 +2080,66 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
               }
             />
 
-            {activeRoom.roleCode && (
-              <SahoStatusTag variant="info" shape="tag" size="sm" className="hidden sm:inline-flex">
-                {activeRoom.roleCode}
-              </SahoStatusTag>
-            )}
-
             {linkedMilestone && (
-              <SahoStatusTag variant="purple" shape="tag" size="sm" className="hidden lg:inline-flex">
-                <Flag className="w-3 h-3" />
-                <span className="max-w-[160px] truncate">{linkedMilestone.title}</span>
-              </SahoStatusTag>
+              <span className="hidden lg:inline-flex shrink-0">
+                <SahoStatusTag variant="purple" shape="tag" size="sm">
+                  <Flag className="w-3 h-3" />
+                  <span className="max-w-[160px] truncate">{linkedMilestone.title}</span>
+                </SahoStatusTag>
+              </span>
             )}
 
             {(activeRoom.isPrivate || activeRoomSchedule?.schedule.isPrivate) && (
-              <SahoTooltip
-                content="Phòng họp riêng tư — chỉ thành viên được mời mới có thể tham gia"
-                placement="bottom"
-              >
-                <span className="h-7 px-2 rounded-[6px] bg-[rgba(245,158,11,0.12)] border border-[#F59E0B]/35 text-[#B45309] dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0">
-                  <Lock className="w-3 h-3" />
-                  <span className="hidden md:inline">Private</span>
-                </span>
-              </SahoTooltip>
+              <span className="shrink-0">
+                <SahoTooltip
+                  content="Phòng họp riêng tư — chỉ thành viên được mời mới có thể tham gia"
+                  placement="bottom"
+                >
+                  <span className="h-7 px-2 rounded-[6px] bg-[rgba(245,158,11,0.12)] border border-[#F59E0B]/35 text-[#B45309] dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0">
+                    <Lock className="w-3 h-3" />
+                    <span className="hidden md:inline">Private</span>
+                  </span>
+                </SahoTooltip>
+              </span>
             )}
 
-            <SahoTooltip content="Mời thành viên tham gia phòng họp" placement="bottom">
-              <button
-                type="button"
-                onClick={handleOpenInviteModal}
-                className="h-7 px-2.5 rounded-[6px] bg-[rgba(24,144,255,0.10)] hover:bg-[rgba(24,144,255,0.18)] border border-[#1890FF]/25 text-[#1890FF] text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer active:scale-95"
-              >
-                <UserPlus className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Invite</span>
-              </button>
-            </SahoTooltip>
+            <span className="shrink-0">
+              <SahoTooltip content="Mời thành viên tham gia phòng họp" placement="bottom">
+                <button
+                  type="button"
+                  onClick={handleOpenInviteModal}
+                  className="h-7 px-2 sm:px-2.5 rounded-[6px] bg-[rgba(24,144,255,0.10)] hover:bg-[rgba(24,144,255,0.18)] border border-[#1890FF]/25 text-[#1890FF] text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer active:scale-95 shrink-0"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Invite</span>
+                </button>
+              </SahoTooltip>
+            </span>
 
             {isRoomWhiteboardOpen &&
               !isMySharedWhiteboard &&
               activeWhiteboardView !== 'shared-by-other' && (
-                <SahoTooltip
-                  content={`Quay lại xem bảng vẽ của ${wbMeta?.openedByName || 'phòng'}`}
-                  placement="bottom"
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPinnedPeerId(null);
-                      setIsSharedWhiteboardHiddenLocally(false);
-                      setPreferPersonalWhileShared(false);
-                    }}
-                    className="h-7 px-2.5 rounded-[6px] bg-[rgba(24,144,255,0.12)] hover:bg-[rgba(24,144,255,0.2)] border border-[#1890FF]/35 text-[#1890FF] text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                <span className="shrink-0">
+                  <SahoTooltip
+                    content={`Quay lại xem bảng vẽ của ${wbMeta?.openedByName || 'phòng'}`}
+                    placement="bottom"
                   >
-                    <PenTool className="w-3 h-3" />
-                    <span>Bảng vẽ của {wbMeta?.openedByName || 'phòng'} · Xem</span>
-                  </button>
-                </SahoTooltip>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPinnedPeerId(null);
+                        setIsSharedWhiteboardHiddenLocally(false);
+                        setPreferPersonalWhileShared(false);
+                      }}
+                      className="h-7 px-2.5 rounded-[6px] bg-[rgba(24,144,255,0.12)] hover:bg-[rgba(24,144,255,0.2)] border border-[#1890FF]/35 text-[#1890FF] text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+                    >
+                      <PenTool className="w-3 h-3 shrink-0" />
+                      <span className="max-w-[120px] sm:max-w-none truncate">
+                        Bảng vẽ của {wbMeta?.openedByName || 'phòng'} · Xem
+                      </span>
+                    </button>
+                  </SahoTooltip>
+                </span>
               )}
 
             {(activeRoomSchedule || activeBookedWaitingSchedule) && (() => {
@@ -2175,15 +2181,16 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
           </div>
 
           {/* Right Status: Recording indicator or Live Call Clock */}
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             {isAiAudioCapturing && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] bg-[rgba(24,144,255,0.10)] text-[#1890FF] text-[11px] font-semibold">
+              <span className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-[6px] bg-[rgba(24,144,255,0.10)] text-[#1890FF] text-[11px] font-semibold shrink-0">
                 <Radio className="w-3 h-3 animate-pulse" />
-                <span>AI Record</span>
+                <span className="hidden sm:inline">AI Record</span>
+                <span className="sm:hidden">AI</span>
               </span>
             )}
 
-            <div className="text-right leading-tight">
+            <div className="text-right leading-tight whitespace-nowrap">
               <div className="text-[11px] text-[#838899] dark:text-slate-400 font-medium">
                 {isRecording && recordingLabel
                   ? `Recording · ${recordingLabel}`
