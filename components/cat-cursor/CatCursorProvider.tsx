@@ -18,6 +18,8 @@ interface CatCursorContextValue {
   setSoundEnabled: React.Dispatch<React.SetStateAction<boolean>>;
   scale: number;
   setScale: React.Dispatch<React.SetStateAction<number>>;
+  naturalChase: boolean;
+  setNaturalChase: React.Dispatch<React.SetStateAction<boolean>>;
   isFinePointer: boolean;
   canUse: boolean;
   loaded: boolean;
@@ -97,6 +99,9 @@ interface MotionState {
   lastY: number;
   bodyX: number;
   bodyY: number;
+  velX: number;
+  velY: number;
+  bodySpeed: number;
   speed: number;
   yaw: number;
   heading: number;
@@ -128,6 +133,7 @@ interface CatCursorPrefs {
   dotMode: boolean;
   soundEnabled: boolean;
   scale: number;
+  naturalChase: boolean;
   updatedAt?: number;
 }
 
@@ -142,6 +148,7 @@ const DEFAULT_PREFS: CatCursorPrefs = {
   dotMode: true,
   soundEnabled: true,
   scale: 0.6,
+  naturalChase: true,
 };
 const TILE_PX = 176; // Logical tile size matching CC_TILE in Shared/CatCore.h
 const CANVAS_SIZE = 256; // Compact GPU-composited mini canvas (fits TILE_PX * 1.4 = 246.4px)
@@ -159,6 +166,10 @@ function sanitizePrefs(raw: unknown): CatCursorPrefs | null {
       typeof obj.scale === "number" && Number.isFinite(obj.scale)
         ? Math.min(1.4, Math.max(0.6, obj.scale))
         : DEFAULT_PREFS.scale,
+    naturalChase:
+      typeof obj.naturalChase === "boolean"
+        ? obj.naturalChase
+        : DEFAULT_PREFS.naturalChase,
   };
   if (typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt)) {
     prefs.updatedAt = obj.updatedAt;
@@ -234,6 +245,9 @@ function initialMotion(): MotionState {
     lastY: 0,
     bodyX: 0,
     bodyY: 0,
+    velX: 0,
+    velY: 0,
+    bodySpeed: 0,
     speed: 0,
     yaw: Math.PI * 0.5,
     heading: 2.65,
@@ -270,6 +284,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
   const [dotMode, setDotModeState] = useState(DEFAULT_PREFS.dotMode);
   const [soundEnabled, setSoundEnabledState] = useState(DEFAULT_PREFS.soundEnabled);
   const [scale, setScaleState] = useState(DEFAULT_PREFS.scale);
+  const [naturalChase, setNaturalChaseState] = useState(DEFAULT_PREFS.naturalChase);
   const [isFinePointer, setIsFinePointer] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
@@ -307,12 +322,14 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       dotMode: prefs.dotMode,
       soundEnabled: prefs.soundEnabled,
       scale: prefs.scale,
+      naturalChase: prefs.naturalChase,
     };
     setEnabledState(prefs.enabled);
     setCoatState(prefs.coat);
     setDotModeState(prefs.dotMode);
     setSoundEnabledState(prefs.soundEnabled);
     setScaleState(prefs.scale);
+    setNaturalChaseState(prefs.naturalChase);
   }, []);
 
   const persistPrefs = useCallback((targetAccount: string, next: CatCursorPrefs) => {
@@ -325,6 +342,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       dotMode: next.dotMode,
       soundEnabled: next.soundEnabled,
       scale: next.scale,
+      naturalChase: next.naturalChase,
       updatedAt: now,
     };
 
@@ -355,7 +373,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
   }, []);
 
   const makePrefSetter = useCallback(
-    <K extends "enabled" | "coat" | "dotMode" | "soundEnabled" | "scale">(
+    <K extends "enabled" | "coat" | "dotMode" | "soundEnabled" | "scale" | "naturalChase">(
       key: K,
       stateSetter: React.Dispatch<React.SetStateAction<CatCursorPrefs[K]>>,
     ): React.Dispatch<React.SetStateAction<CatCursorPrefs[K]>> => {
@@ -402,6 +420,10 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
   );
   const setScale = useMemo(
     () => makePrefSetter("scale", setScaleState),
+    [makePrefSetter],
+  );
+  const setNaturalChase = useMemo(
+    () => makePrefSetter("naturalChase", setNaturalChaseState),
     [makePrefSetter],
   );
 
@@ -766,7 +788,12 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       }
       rafId = window.requestAnimationFrame(tick);
       const now = performance.now() / 1000;
-      const { enabled: isOn, coat: activeCoat, scale: userScale } = settingsRef.current;
+      const {
+        enabled: isOn,
+        coat: activeCoat,
+        scale: userScale,
+        naturalChase: useNaturalChase,
+      } = settingsRef.current;
 
       const atlas = atlasRef.current;
       const pages = imagesRef.current[activeCoat];
@@ -901,42 +928,122 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
         }
       }
 
-      // track() from Motion.c (feet 24px below center, 0.375 ground perspective)
+      // Natural Chase Physics (toggleable) vs Classic Motion.c tracking
       const sc = userScale;
-      let tx = limit(x - 39 * sc * Math.cos(s.heading), 36 * sc, vw - 36 * sc);
-      let ty = limit(y - 24 * sc - 15 * sc * Math.sin(s.heading), 48 * sc, vh - 36 * sc);
+      const sizeFactor = 0.72 + 0.46 * sc;
+      const rawDistToCursor = s.ready ? Math.hypot(x - s.bodyX, y - s.bodyY) : 0;
+      const restAngle =
+        useNaturalChase && s.ready && rawDistToCursor > 90 * sc && !s.dragging
+          ? Math.atan2(y - s.bodyY, x - s.bodyX)
+          : s.heading;
+
+      let tx = limit(x - 39 * sc * Math.cos(restAngle), 36 * sc, vw - 36 * sc);
+      let ty = limit(y - 24 * sc - 15 * sc * Math.sin(restAngle), 48 * sc, vh - 36 * sc);
       if (Math.hypot(tx - x, ty - y) < 28 * sc) {
         const side = x < vw * 0.5 ? 1 : -1;
         tx = limit(x + side * 36 * sc, 36 * sc, vw - 36 * sc);
       }
 
-      if (!s.ready || distance > 360) {
+      if (!s.ready || (!useNaturalChase && distance > 360)) {
         s.bodyX = tx;
         s.bodyY = ty;
+        s.velX = 0;
+        s.velY = 0;
+        s.bodySpeed = 0;
         s.yaw = Math.atan2((y - ty - 24 * sc) / 0.375, x - tx);
       }
 
       const oldX = s.bodyX;
       const oldY = s.bodyY;
-      const rate = reducedMotion ? 85 : s.dragging ? 43 : 26;
-      s.bodyX = follow(oldX, tx, rate, dt);
-      s.bodyY = follow(oldY, ty, rate, dt);
+
+      if (useNaturalChase) {
+        if (reducedMotion) {
+          s.bodyX = follow(oldX, tx, 28, dt);
+          s.bodyY = follow(oldY, ty, 28, dt);
+          s.velX = (s.bodyX - oldX) / dt;
+          s.velY = (s.bodyY - oldY) / dt;
+        } else if (s.dragging) {
+          s.bodyX = follow(oldX, tx, 34, dt);
+          s.bodyY = follow(oldY, ty, 34, dt);
+          s.velX = (s.bodyX - oldX) / dt;
+          s.velY = (s.bodyY - oldY) / dt;
+        } else {
+          const toX = tx - s.bodyX;
+          const toY = ty - s.bodyY;
+          const dist = Math.hypot(toX, toY);
+          const maxRunSpeed = 640 * sizeFactor;
+          const slowRadius = 190 * sizeFactor;
+
+          if (dist < 2.5 && s.bodySpeed < 18) {
+            s.velX = follow(s.velX, 0, 22, dt);
+            s.velY = follow(s.velY, 0, 22, dt);
+          } else {
+            const desiredSpeed =
+              dist > slowRadius
+                ? maxRunSpeed
+                : maxRunSpeed * Math.pow(dist / slowRadius, 0.78);
+            const desVx = dist > 0.001 ? (toX / dist) * desiredSpeed : 0;
+            const desVy = dist > 0.001 ? (toY / dist) * desiredSpeed : 0;
+            const curSpeed = Math.hypot(s.velX, s.velY);
+            const steerRate = desiredSpeed > curSpeed ? 11.5 : 14.5;
+            s.velX = follow(s.velX, desVx, steerRate, dt);
+            s.velY = follow(s.velY, desVy, steerRate, dt);
+
+            const nextSpeed = Math.hypot(s.velX, s.velY);
+            if (nextSpeed > maxRunSpeed) {
+              const clampScale = maxRunSpeed / nextSpeed;
+              s.velX *= clampScale;
+              s.velY *= clampScale;
+            }
+          }
+
+          s.bodyX = limit(s.bodyX + s.velX * dt, 36 * sc, vw - 36 * sc);
+          s.bodyY = limit(s.bodyY + s.velY * dt, 48 * sc, vh - 36 * sc);
+        }
+      } else {
+        const rate = reducedMotion ? 85 : s.dragging ? 43 : 26;
+        s.bodyX = follow(oldX, tx, rate, dt);
+        s.bodyY = follow(oldY, ty, rate, dt);
+
+        const leashDx = x - s.bodyX;
+        const leashDy = y - s.bodyY;
+        const gap = Math.hypot(leashDx, leashDy);
+        const maxGap = 57 * sc;
+        if (gap > maxGap) {
+          s.bodyX = x - (leashDx * maxGap) / gap;
+          s.bodyY = y - (leashDy * maxGap) / gap;
+        }
+        s.velX = 0;
+        s.velY = 0;
+      }
+
+      const travel = Math.hypot(s.bodyX - oldX, s.bodyY - oldY);
+      s.bodySpeed = useNaturalChase ? follow(s.bodySpeed, travel / dt, 18, dt) : s.speed;
+
+      const distRemainingToTarget = Math.hypot(tx - s.bodyX, ty - s.bodyY);
+      if (useNaturalChase && (s.bodySpeed > 18 || distRemainingToTarget > 18 * sc)) {
+        s.lastActive = now;
+      }
+      if (
+        useNaturalChase &&
+        s.effect === "wake" &&
+        distRemainingToTarget > 45 * sc &&
+        now - s.started > 0.14
+      ) {
+        s.until = now;
+      }
 
       const gdx = x - s.bodyX;
       const gdy = y - s.bodyY;
-      const gap = Math.hypot(gdx, gdy);
-      const maxGap = 57 * sc;
-      if (gap > maxGap) {
-        s.bodyX = x - (gdx * maxGap) / gap;
-        s.bodyY = y - (gdy * maxGap) / gap;
-      }
-      if (Math.hypot(gdx, gdy - 24 * sc) > 3) {
+      if (useNaturalChase && s.bodySpeed > 45 && !s.dragging && Math.hypot(s.velX, s.velY) > 20) {
+        const turn = remainder(Math.atan2(s.velY / 0.375, s.velX) - s.yaw, CIRCLE);
+        s.yaw += follow(0, turn, 18, dt);
+      } else if (Math.hypot(gdx, gdy - 24 * sc) > 3) {
         const turn = remainder(Math.atan2((gdy - 24 * sc) / 0.375, gdx) - s.yaw, CIRCLE);
-        s.yaw += follow(0, turn, 21, dt);
+        s.yaw += follow(0, turn, useNaturalChase ? 15 : 21, dt);
       }
-      const travel = Math.hypot(s.bodyX - oldX, s.bodyY - oldY);
 
-      // choose() from Motion.c
+      // choose()
       const rest = now - s.lastActive;
       let action: Action = "idle";
       if (s.dragging) action = "stretch";
@@ -944,8 +1051,17 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       else if (rest >= 6.5 + durationOf("lie", 0)) action = "sleep";
       else if (rest >= 6.5) action = "lie";
       else if (rest >= 1.8) action = "sit";
-      else if (s.speed > (s.previous === "run" ? 245 : 345)) action = "run";
-      else if (s.speed > (s.previous === "walk" ? 10 : 20)) action = "walk";
+      else if (useNaturalChase) {
+        if (s.bodySpeed > (s.previous === "run" ? 220 * sizeFactor : 290 * sizeFactor)) {
+          action = "run";
+        } else if (s.bodySpeed > (s.previous === "walk" ? 14 : 26)) {
+          action = "walk";
+        }
+      } else if (s.speed > (s.previous === "run" ? 245 : 345)) {
+        action = "run";
+      } else if (s.speed > (s.previous === "walk" ? 10 : 20)) {
+        action = "walk";
+      }
 
       // transition_sound() from Motion.c
       if (pendingSound === null && !previewCall && s.previous !== action) {
@@ -964,8 +1080,11 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       let frameX = s.bodyX;
       let frameY = s.bodyY;
 
-      // cc_align_paw() from Shared/CatArt.c
-      if (action === "pounce") {
+      // cc_align_paw() — gated by distance in Natural Chase mode so far clicks never teleport
+      if (
+        action === "pounce" &&
+        (!useNaturalChase || Math.hypot(x - s.bodyX, y - s.bodyY) <= 115 * sc)
+      ) {
         const pc = atlas.clips[pounceClipFor(s.paw)];
         if (pc?.hitAnchors && pc.srcFrames && pc.hit !== undefined) {
           const vIdx = viewIndex(pc.views, s.yaw);
@@ -989,15 +1108,25 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
         }
       }
 
-      // dragWalking & stride from Motion.c
+      // dragWalking & stride sync
       let dragWalking = false;
       if (action === "stretch") {
         dragWalking = s.dragMovedAt > 0 && now - s.dragMovedAt < 0.1;
         if (!dragWalking && s.dragMovedAt > 0) actionTime = now - s.dragMovedAt - 0.1;
       }
       if (action === "walk" || action === "run" || dragWalking) {
-        const strideLen = (dragWalking ? 32 * 0.85 : action === "run" ? 80 : 32) * sc;
-        const maxRate = reducedMotion ? 10 : 27;
+        const strideLen = (
+          dragWalking
+            ? 32 * 0.85
+            : useNaturalChase
+              ? action === "run"
+                ? 240
+                : 78
+              : action === "run"
+                ? 80
+                : 32
+        ) * sc;
+        const maxRate = reducedMotion ? 10 : useNaturalChase ? 34 : 27;
         const movedDist = dragWalking ? distance : travel;
         s.stride = (s.stride + Math.min((movedDist * CIRCLE) / strideLen, dt * maxRate)) % CIRCLE;
       }
@@ -1182,6 +1311,8 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       setSoundEnabled,
       scale,
       setScale,
+      naturalChase,
+      setNaturalChase,
       isFinePointer,
       canUse: canUseCatCursor,
       loaded,
@@ -1198,6 +1329,8 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       setSoundEnabled,
       scale,
       setScale,
+      naturalChase,
+      setNaturalChase,
       isFinePointer,
       canUseCatCursor,
       loaded,
@@ -1335,6 +1468,8 @@ export function CatCursorHeaderControl() {
     setSoundEnabled,
     scale,
     setScale,
+    naturalChase,
+    setNaturalChase,
     loaded,
     triggerMeow,
   } = ctx;
@@ -1402,6 +1537,18 @@ export function CatCursorHeaderControl() {
                   Âm thanh
                 </span>
                 <SahoToggle size="sm" checked={soundEnabled} onChange={setSoundEnabled} />
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <SahoTooltip
+                  content="Bật: mèo tăng tốc chạy đuổi theo chuột thật hơn · Tắt: bám sát con trỏ kiểu mặc định"
+                  placement="left"
+                >
+                  <span className="text-[13px] font-medium text-[#1D202A] dark:text-slate-200 cursor-help">
+                    Chạy đuổi tự nhiên
+                  </span>
+                </SahoTooltip>
+                <SahoToggle size="sm" checked={naturalChase} onChange={setNaturalChase} />
               </div>
             </div>
 
