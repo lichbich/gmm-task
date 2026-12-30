@@ -44,6 +44,7 @@ import {
   getPageTitleForPath,
   pushPageUrl,
   replacePageUrl,
+  nativeReplaceHistoryUrl,
   setCurrentBasePath,
   findTaskByRouteIdentifier,
   subscribeSahoRoutePopState,
@@ -368,7 +369,7 @@ function MainApp() {
       url.searchParams.delete('ticket');
       url.searchParams.delete('tab');
       url.searchParams.delete('section');
-      window.history.replaceState({}, '', url.pathname + (url.search || ''));
+      nativeReplaceHistoryUrl(url.pathname + (url.search || ''));
     } else if (openTaskId && (tasks.length > 0 || (weeklyArchives && weeklyArchives.length > 0))) {
       setActiveMainSection('tasks');
       handleSelectTaskFromNotification(openTaskId);
@@ -378,12 +379,12 @@ function MainApp() {
       url.searchParams.delete('task');
       url.searchParams.delete('tab');
       url.searchParams.delete('section');
-      window.history.replaceState({}, '', url.pathname + (url.search || ''));
+      nativeReplaceHistoryUrl(url.pathname + (url.search || ''));
     } else if (tab || sectionParam) {
       const url = new URL(window.location.href);
       url.searchParams.delete('tab');
       url.searchParams.delete('section');
-      window.history.replaceState({}, '', url.pathname + (url.search || ''));
+      nativeReplaceHistoryUrl(url.pathname + (url.search || ''));
     }
 
     // 2. Listen to message from Service Worker (when a notification is clicked while tab is already open)
@@ -414,9 +415,11 @@ function MainApp() {
     if (tab === 'awards') {
       setActiveAwardsSubTab('LEADERBOARD');
     }
+    setActiveMainSection('tasks');
     setActiveTaskTab(tab);
     if (typeof window !== 'undefined') {
       try {
+        sessionStorage.setItem('saho_active_main_section', 'tasks');
         sessionStorage.setItem('saho_active_task_tab', tab);
       } catch { }
       pushPageUrl(getPagePath('tasks', tab));
@@ -490,7 +493,7 @@ function MainApp() {
       }
 
       if (window.location.pathname !== '/login') {
-        window.history.replaceState({ sahoLogin: true }, '', '/login');
+        nativeReplaceHistoryUrl('/login');
       }
       document.title = getPageTitleForPath('/login');
       return;
@@ -498,7 +501,7 @@ function MainApp() {
 
     wasAuthenticatedRef.current = true;
     if (postLoginRedirectRef.current) {
-      window.history.replaceState({}, '', postLoginRedirectRef.current);
+      nativeReplaceHistoryUrl(postLoginRedirectRef.current);
       postLoginRedirectRef.current = null;
     }
 

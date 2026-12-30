@@ -63,6 +63,7 @@ import {
   Maximize2,
   Minimize2,
   ArrowLeft,
+  ArrowRightLeft,
   Trash2,
   Clock,
   Flag,
@@ -361,6 +362,7 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     setPeerVolume,
     toggleLocalMutePeer,
     muteRemoteParticipant,
+    moveParticipantToRoom,
     isRecording,
     recordingDurationSec,
     recordingLabel,
@@ -623,6 +625,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
   const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
+  const [moveTargetPeer, setMoveTargetPeer] = useState<MeetingParticipant | null>(null);
+  const [recentSpeakerOrder, setRecentSpeakerOrder] = useState<string[]>([]);
+  const prevSpeakingPeerIdsRef = useRef<Set<string>>(new Set());
   const [isPersonalWhiteboardOpen, setIsPersonalWhiteboardOpen] = useState(false);
   const [isSharedWhiteboardHiddenLocally, setIsSharedWhiteboardHiddenLocally] = useState(false);
   const [preferPersonalWhileShared, setPreferPersonalWhileShared] = useState(false);
@@ -674,13 +679,34 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     return map;
   }, [milestones]);
 
-  // Reset local whiteboard states when switching rooms
+  // Reset local whiteboard & speaker order states when switching rooms
   useEffect(() => {
     setIsPersonalWhiteboardOpen(false);
     setIsSharedWhiteboardHiddenLocally(false);
     setPreferPersonalWhileShared(false);
     lastSeenWbOpenedAtRef.current = undefined;
+    setRecentSpeakerOrder([]);
+    prevSpeakingPeerIdsRef.current = new Set();
+    setMoveTargetPeer(null);
   }, [activeRoomId]);
+
+  // Sticky LRU recent-speaker order: newly speaking peers move to the front and STAY there
+  // after finishing speaking; they only shift back (#2, #3...) when someone else speaks.
+  useEffect(() => {
+    const newlySpeaking = Array.from(speakingPeerIds).filter(
+      (id) => !prevSpeakingPeerIdsRef.current.has(id)
+    );
+    prevSpeakingPeerIdsRef.current = new Set(speakingPeerIds);
+    if (newlySpeaking.length === 0) return;
+
+    setRecentSpeakerOrder((prev) => {
+      const next = [...newlySpeaking, ...prev.filter((id) => !newlySpeaking.includes(id))];
+      if (next.length === prev.length && next.every((id, i) => id === prev[i])) {
+        return prev;
+      }
+      return next;
+    });
+  }, [speakingPeerIds]);
 
   // Show shared whiteboard to everyone when a user newly clicks "Mở cho mọi người"
   useEffect(() => {
@@ -1624,6 +1650,22 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       .filter((p) => Boolean(getScreenStreamForPeer(p)))
       .sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0));
 
+    // Sticky LRU speaker rank (lower index = spoke more recently)
+    const speakerRankMap = new Map<string, number>();
+    recentSpeakerOrder.forEach((id, idx) => speakerRankMap.set(id, idx));
+    const getSpeakerRank = (peerId: string): number =>
+      speakerRankMap.has(peerId) ? speakerRankMap.get(peerId)! : Number.MAX_SAFE_INTEGER;
+
+    // Completely fixed, non-jumping order for 1–4 participant layouts
+    const sortFixedParticipants = (list: MeetingParticipant[]): MeetingParticipant[] =>
+      [...list].sort((a, b) => {
+        if (a.peerId === myPeerId && b.peerId !== myPeerId) return 1;
+        if (b.peerId === myPeerId && a.peerId !== myPeerId) return -1;
+        const joinDiff = (a.joinedAt || 0) - (b.joinedAt || 0);
+        if (joinDiff !== 0) return joinDiff;
+        return a.peerId.localeCompare(b.peerId);
+      });
+
     const sortBottomStripPeers = (list: MeetingParticipant[]): MeetingParticipant[] =>
       [...list].sort((a, b) => {
         // 1. Raised hand ALWAYS jumps to the very front of the bottom strip
@@ -1634,10 +1676,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         const aScreen = Boolean(getScreenStreamForPeer(a));
         const bScreen = Boolean(getScreenStreamForPeer(b));
         if (aScreen !== bScreen) return aScreen ? -1 : 1;
-        // 3. Currently speaking
-        const aSpeak = speakingPeerIds.has(a.peerId);
-        const bSpeak = speakingPeerIds.has(b.peerId);
-        if (aSpeak !== bSpeak) return aSpeak ? -1 : 1;
+        // 3. Most recently spoken (sticky LRU — stays in place after finishing)
+        const rankDiff = getSpeakerRank(a.peerId) - getSpeakerRank(b.peerId);
+        if (rankDiff !== 0) return rankDiff;
         // 4. Camera on
         const aCam = Boolean(getCameraStreamForPeer(a));
         const bCam = Boolean(getCameraStreamForPeer(b));
@@ -1645,7 +1686,9 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
         // 5. Others before self, then joinedAt
         if (a.peerId === myPeerId && b.peerId !== myPeerId) return 1;
         if (b.peerId === myPeerId && a.peerId !== myPeerId) return -1;
-        return (a.joinedAt || 0) - (b.joinedAt || 0);
+        const joinDiff = (a.joinedAt || 0) - (b.joinedAt || 0);
+        if (joinDiff !== 0) return joinDiff;
+        return a.peerId.localeCompare(b.peerId);
       });
 
     // Adaptive Bento Layout resolver:
@@ -1653,10 +1696,11 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
     // - 1 screen share -> auto-zooms main stage; everyone else in bottom strip (Raised Hand first)
     // - 2+ screen shares -> first 2 side-by-side 50/50 split; 3rd+ sharers & others in bottom strip
     // - 0 screen shares:
-    //     * 1 person  -> 1 big hero card
-    //     * 2 people  -> teammate big on stage, self compact card in bottom strip
-    //     * 3–6 people -> adaptive Bento grid (asymmetric 3, 2x2, 5-bento, 3x2)
-    //     * 7+ people  -> top 6 priority cards in 3x2 Bento grid + remaining in bottom strip
+    //     * 1 person  -> 1 fixed hero card
+    //     * 2 people  -> 2 fixed 50/50 side-by-side cards (no bottom strip)
+    //     * 3 people  -> fixed Bento (50% left full-height + 2 stacked right 50/50)
+    //     * 4 people  -> fixed 2x2 grid
+    //     * 5+ people -> sticky LRU recent-speaker ordering (top 6 in Bento grid + rest in bottom strip)
     let mainStagePeers: MeetingParticipant[] = [];
     let bottomStripPeers: MeetingParticipant[] = [];
     let isSplitScreenMode = false;
@@ -1681,28 +1725,24 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       bottomStripPeers = sortBottomStripPeers(
         participantsList.filter((p) => !mainIds.has(p.peerId))
       );
-    } else if (participantsList.length === 1) {
-      mainStagePeers = [participantsList[0]];
+    } else if (participantsList.length <= 4) {
+      mainStagePeers = sortFixedParticipants(participantsList);
       bottomStripPeers = [];
-    } else if (participantsList.length === 2) {
-      const otherPeer = participantsList.find((p) => p.peerId !== myPeerId) || participantsList[0];
-      const selfOrSecond = participantsList.find((p) => p.peerId !== otherPeer.peerId);
-      mainStagePeers = [otherPeer];
-      bottomStripPeers = selfOrSecond ? [selfOrSecond] : [];
     } else {
       const bentoOrdered = [...participantsList].sort((a, b) => {
         if (Boolean(a.isHandRaised) !== Boolean(b.isHandRaised)) {
           return a.isHandRaised ? -1 : 1;
         }
-        const aSpeak = speakingPeerIds.has(a.peerId);
-        const bSpeak = speakingPeerIds.has(b.peerId);
-        if (aSpeak !== bSpeak) return aSpeak ? -1 : 1;
+        const rankDiff = getSpeakerRank(a.peerId) - getSpeakerRank(b.peerId);
+        if (rankDiff !== 0) return rankDiff;
         const aCam = Boolean(getCameraStreamForPeer(a));
         const bCam = Boolean(getCameraStreamForPeer(b));
         if (aCam !== bCam) return aCam ? -1 : 1;
         if (a.peerId === myPeerId && b.peerId !== myPeerId) return 1;
         if (b.peerId === myPeerId && a.peerId !== myPeerId) return -1;
-        return (a.joinedAt || 0) - (b.joinedAt || 0);
+        const joinDiff = (a.joinedAt || 0) - (b.joinedAt || 0);
+        if (joinDiff !== 0) return joinDiff;
+        return a.peerId.localeCompare(b.peerId);
       });
       mainStagePeers = bentoOrdered.slice(0, 6);
       const mainIds = new Set(mainStagePeers.map((p) => p.peerId));
@@ -3793,6 +3833,16 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
                           onClick: () =>
                             setPinnedPeerId((prev) => (prev === p.peerId ? null : p.peerId)),
                         },
+                        ...(canMuteOthers && rooms.length > 1
+                          ? [
+                            {
+                              key: 'move-room',
+                              label: 'Chuyển sang phòng khác',
+                              icon: <ArrowRightLeft className="w-3.5 h-3.5 text-[#1890FF]" />,
+                              onClick: () => setMoveTargetPeer(p),
+                            },
+                          ]
+                          : []),
                         ...(canMuteOthers && !p.isMuted
                           ? [
                             {
@@ -5821,6 +5871,57 @@ export const MeetingsView: React.FC<MeetingsViewProps> = ({
       />
 
       {summaryDetailModal}
+
+      {/* Move Participant to Another Room Modal */}
+      <Modal
+        isOpen={Boolean(moveTargetPeer && activeRoom)}
+        onClose={() => setMoveTargetPeer(null)}
+        size="sm"
+        icon={<ArrowRightLeft className="w-4 h-4 text-[#1890FF]" />}
+        title={`Chuyển ${moveTargetPeer?.name || moveTargetPeer?.account || 'thành viên'} sang phòng khác`}
+        description={
+          activeRoom ? `Từ phòng "${activeRoom.title}"` : undefined
+        }
+      >
+        <div className="space-y-1.5">
+          {rooms
+            .filter((r) => r.id !== activeRoom?.id)
+            .map((targetRoom) => {
+              const count = Object.keys(targetRoom.participants || {}).length;
+              return (
+                <button
+                  key={targetRoom.id}
+                  type="button"
+                  onClick={() => {
+                    if (activeRoom && moveTargetPeer) {
+                      void moveParticipantToRoom(
+                        activeRoom.id,
+                        moveTargetPeer.peerId,
+                        targetRoom.id
+                      );
+                    }
+                    setMoveTargetPeer(null);
+                  }}
+                  className="w-full px-3 py-2.5 rounded-[10px] border border-[#E8E9EF] dark:border-slate-700 bg-white dark:bg-slate-800/60 hover:border-[#1890FF] hover:bg-[#F0F7FF] dark:hover:bg-sky-950/40 flex items-center justify-between gap-2 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {targetRoom.isPrivate ? (
+                      <Lock className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                    ) : (
+                      <Video className="w-3.5 h-3.5 text-[#1890FF] shrink-0" />
+                    )}
+                    <span className="text-[13px] font-medium text-[#1D202A] dark:text-slate-100 truncate">
+                      {targetRoom.title}
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-mono text-[#838899] dark:text-slate-400 shrink-0">
+                    {count} người
+                  </span>
+                </button>
+              );
+            })}
+        </div>
+      </Modal>
     </div>
   );
 };

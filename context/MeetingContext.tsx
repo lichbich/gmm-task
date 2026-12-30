@@ -24,6 +24,7 @@ import {
 import { useApp } from './AppContext';
 import {
   isUserAdminOrPO,
+  isUserAdminOrPM,
   isUserDisabled,
   isRoleMatched,
   getUserRoleInSpec,
@@ -218,6 +219,11 @@ interface MeetingContextValue {
   setPeerVolume: (peerId: string, volume: number) => void;
   toggleLocalMutePeer: (peerId: string) => void;
   muteRemoteParticipant: (targetPeerId: string) => Promise<void>;
+  moveParticipantToRoom: (
+    fromRoomId: string,
+    targetPeerId: string,
+    targetRoomId: string
+  ) => Promise<boolean>;
 
   // Recording & AI Note audio capture
   isRecording: boolean;
@@ -495,6 +501,162 @@ const LOCAL_STORAGE_VIDEO_DEVICE = 'saho_meeting_video_device_v1';
 const LOCAL_STORAGE_MIC_VOLUME = 'saho_meeting_mic_volume_v1';
 const LOCAL_STORAGE_MIC_SENSITIVITY = 'saho_meeting_mic_sensitivity_v2';
 const LOCAL_STORAGE_AI_NS = 'saho_meeting_ai_ns_v1';
+const LOCAL_STORAGE_MEDIA_PREFS_PREFIX = 'saho_meeting_media_prefs_v2:';
+
+interface SavedMediaDevicePref {
+  deviceId: string;
+  label: string;
+}
+
+interface MeetingMediaPrefs {
+  mic?: SavedMediaDevicePref;
+  speaker?: SavedMediaDevicePref;
+  camera?: SavedMediaDevicePref;
+  micVolume?: number;
+  micSensitivity?: number;
+  aiNoiseSuppression?: boolean;
+}
+
+function getMediaPrefsStorageKey(account?: string | null): string {
+  const clean = (account || '').trim().toLowerCase();
+  return `${LOCAL_STORAGE_MEDIA_PREFS_PREFIX}${clean || '__anon__'}`;
+}
+
+function normalizeDeviceLabel(label?: string | null): string {
+  return (label || '').trim().toLowerCase();
+}
+
+function sanitizeSavedDevicePref(raw: unknown): SavedMediaDevicePref | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const deviceId = typeof obj.deviceId === 'string' ? obj.deviceId.trim() : '';
+  const label = typeof obj.label === 'string' ? obj.label.trim() : '';
+  return { deviceId, label };
+}
+
+function readMeetingMediaPrefs(account?: string | null): MeetingMediaPrefs {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(getMediaPrefsStorageKey(account));
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const prefs: MeetingMediaPrefs = {};
+      const mic = sanitizeSavedDevicePref(parsed.mic);
+      const speaker = sanitizeSavedDevicePref(parsed.speaker);
+      const camera = sanitizeSavedDevicePref(parsed.camera);
+      if (mic) prefs.mic = mic;
+      if (speaker) prefs.speaker = speaker;
+      if (camera) prefs.camera = camera;
+      if (
+        typeof parsed.micVolume === 'number' &&
+        Number.isFinite(parsed.micVolume) &&
+        parsed.micVolume > 0 &&
+        parsed.micVolume <= 2
+      ) {
+        prefs.micVolume = parsed.micVolume;
+      }
+      if (
+        typeof parsed.micSensitivity === 'number' &&
+        Number.isFinite(parsed.micSensitivity) &&
+        parsed.micSensitivity >= 0 &&
+        parsed.micSensitivity <= 100
+      ) {
+        prefs.micSensitivity = Math.round(parsed.micSensitivity);
+      }
+      if (typeof parsed.aiNoiseSuppression === 'boolean') {
+        prefs.aiNoiseSuppression = parsed.aiNoiseSuppression;
+      }
+      return prefs;
+    }
+
+    // One-time fallback to legacy global keys
+    const legacy: MeetingMediaPrefs = {};
+    const legacyMic = localStorage.getItem(LOCAL_STORAGE_AUDIO_DEVICE);
+    if (legacyMic !== null) legacy.mic = { deviceId: legacyMic.trim(), label: '' };
+    const legacySpeaker = localStorage.getItem(LOCAL_STORAGE_AUDIO_OUTPUT_DEVICE);
+    if (legacySpeaker !== null) legacy.speaker = { deviceId: legacySpeaker.trim(), label: '' };
+    const legacyCam = localStorage.getItem(LOCAL_STORAGE_VIDEO_DEVICE);
+    if (legacyCam !== null) legacy.camera = { deviceId: legacyCam.trim(), label: '' };
+    const legacyVol = localStorage.getItem(LOCAL_STORAGE_MIC_VOLUME);
+    if (legacyVol !== null && legacyVol.trim() !== '') {
+      const saved = Number(legacyVol);
+      if (!Number.isNaN(saved) && saved > 0 && saved <= 2) legacy.micVolume = saved;
+    }
+    const legacySens = localStorage.getItem(LOCAL_STORAGE_MIC_SENSITIVITY);
+    if (legacySens !== null) {
+      const saved = Number(legacySens);
+      if (!Number.isNaN(saved) && saved >= 0 && saved <= 100) legacy.micSensitivity = Math.round(saved);
+    }
+    const legacyAiNs = localStorage.getItem(LOCAL_STORAGE_AI_NS);
+    if (legacyAiNs === 'false') legacy.aiNoiseSuppression = false;
+    else if (legacyAiNs === 'true') legacy.aiNoiseSuppression = true;
+    return legacy;
+  } catch {
+    return {};
+  }
+}
+
+function writeMeetingMediaPrefs(
+  account: string | null | undefined,
+  patch: Partial<MeetingMediaPrefs>
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const key = getMediaPrefsStorageKey(account);
+    const current = readMeetingMediaPrefs(account);
+    const next: MeetingMediaPrefs = { ...current, ...patch };
+    localStorage.setItem(key, JSON.stringify(next));
+
+    // Mirror to legacy keys for backward compatibility
+    if (patch.mic) {
+      localStorage.setItem(LOCAL_STORAGE_AUDIO_DEVICE, patch.mic.deviceId || '');
+    }
+    if (patch.speaker) {
+      localStorage.setItem(LOCAL_STORAGE_AUDIO_OUTPUT_DEVICE, patch.speaker.deviceId || '');
+    }
+    if (patch.camera) {
+      localStorage.setItem(LOCAL_STORAGE_VIDEO_DEVICE, patch.camera.deviceId || '');
+    }
+    if (patch.micVolume !== undefined) {
+      localStorage.setItem(LOCAL_STORAGE_MIC_VOLUME, String(patch.micVolume));
+    }
+    if (patch.micSensitivity !== undefined) {
+      localStorage.setItem(LOCAL_STORAGE_MIC_SENSITIVITY, String(patch.micSensitivity));
+    }
+    if (patch.aiNoiseSuppression !== undefined) {
+      localStorage.setItem(LOCAL_STORAGE_AI_NS, String(patch.aiNoiseSuppression));
+    }
+  } catch {}
+}
+
+function resolveSavedDeviceId(
+  pref: SavedMediaDevicePref | undefined,
+  devices: MediaDeviceInfo[]
+): { deviceId: string; matchedByLabel: boolean; connected: boolean } {
+  const savedId = (pref?.deviceId || '').trim();
+  const savedLabel = normalizeDeviceLabel(pref?.label);
+
+  if (!savedId && !savedLabel) {
+    return { deviceId: '', matchedByLabel: false, connected: true };
+  }
+  if (devices.length === 0) {
+    // Unpermitted stub enumeration — keep saved deviceId without wiping it
+    return { deviceId: savedId, matchedByLabel: false, connected: false };
+  }
+  if (savedId) {
+    const byId = devices.find((d) => d.deviceId === savedId);
+    if (byId) {
+      return { deviceId: byId.deviceId, matchedByLabel: false, connected: true };
+    }
+  }
+  if (savedLabel) {
+    const byLabel = devices.find((d) => normalizeDeviceLabel(d.label) === savedLabel);
+    if (byLabel) {
+      return { deviceId: byLabel.deviceId, matchedByLabel: true, connected: true };
+    }
+  }
+  return { deviceId: '', matchedByLabel: false, connected: false };
+}
 
 const RNNOISE_WORKLET_URL = '/audio/rnnoise/workletProcessor.js';
 const RNNOISE_WASM_URL = '/audio/rnnoise/rnnoise.wasm';
@@ -1145,26 +1307,40 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [pubRetryNonce, setPubRetryNonce] = useState<number>(0);
   const [speakingPeerIds, setSpeakingPeerIds] = useState<Set<string>>(new Set());
 
-  // Device selection states
+  // Device selection states (persisted per account with { deviceId, label })
+  const mediaPrefsAccount = (currentUser?.account || '').trim().toLowerCase();
+  const mediaPrefsAccountRef = useRef<string>(mediaPrefsAccount);
+  mediaPrefsAccountRef.current = mediaPrefsAccount;
+  const initialMediaPrefsRef = useRef<MeetingMediaPrefs | null>(null);
+  if (initialMediaPrefsRef.current === null) {
+    initialMediaPrefsRef.current = readMeetingMediaPrefs(currentUser?.account);
+  }
+  const preferredDevicesRef = useRef<{
+    mic: SavedMediaDevicePref;
+    speaker: SavedMediaDevicePref;
+    camera: SavedMediaDevicePref;
+  }>({
+    mic: initialMediaPrefsRef.current.mic || { deviceId: '', label: '' },
+    speaker: initialMediaPrefsRef.current.speaker || { deviceId: '', label: '' },
+    camera: initialMediaPrefsRef.current.camera || { deviceId: '', label: '' },
+  });
+
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
   const [audioOutputDevices, setAudioOutputDevices] = useState<MediaDeviceInfo[]>([]);
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
-  const [selectedAudioDeviceId, setSelectedAudioDeviceId] = useState<string>(() => {
-    if (typeof window === 'undefined') return '';
-    try {
-      return localStorage.getItem(LOCAL_STORAGE_AUDIO_DEVICE) || '';
-    } catch {
-      return '';
-    }
-  });
-  const [selectedAudioOutputDeviceId, setSelectedAudioOutputDeviceId] = useState<string>(() => {
-    if (typeof window === 'undefined') return '';
-    try {
-      return localStorage.getItem(LOCAL_STORAGE_AUDIO_OUTPUT_DEVICE) || '';
-    } catch {
-      return '';
-    }
-  });
+  const audioDevicesRef = useRef<MediaDeviceInfo[]>([]);
+  const audioOutputDevicesRef = useRef<MediaDeviceInfo[]>([]);
+  const videoDevicesRef = useRef<MediaDeviceInfo[]>([]);
+  audioDevicesRef.current = audioDevices;
+  audioOutputDevicesRef.current = audioOutputDevices;
+  videoDevicesRef.current = videoDevices;
+
+  const [selectedAudioDeviceId, setSelectedAudioDeviceId] = useState<string>(
+    () => initialMediaPrefsRef.current?.mic?.deviceId || ''
+  );
+  const [selectedAudioOutputDeviceId, setSelectedAudioOutputDeviceId] = useState<string>(
+    () => initialMediaPrefsRef.current?.speaker?.deviceId || ''
+  );
   const selectedAudioOutputDeviceIdRef = useRef<string>(selectedAudioOutputDeviceId);
   selectedAudioOutputDeviceIdRef.current = selectedAudioOutputDeviceId;
   const selectedAudioDeviceIdRef = useRef<string>(selectedAudioDeviceId);
@@ -1177,45 +1353,24 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     typeof window !== 'undefined' &&
     typeof HTMLMediaElement !== 'undefined' &&
     typeof (HTMLMediaElement.prototype as any).setSinkId === 'function';
-  const [selectedVideoDeviceId, setSelectedVideoDeviceId] = useState<string>(() => {
-    if (typeof window === 'undefined') return '';
-    try {
-      return localStorage.getItem(LOCAL_STORAGE_VIDEO_DEVICE) || '';
-    } catch {
-      return '';
-    }
-  });
+  const [selectedVideoDeviceId, setSelectedVideoDeviceId] = useState<string>(
+    () => initialMediaPrefsRef.current?.camera?.deviceId || ''
+  );
+  const selectedVideoDeviceIdRef = useRef<string>(selectedVideoDeviceId);
+  selectedVideoDeviceIdRef.current = selectedVideoDeviceId;
   const [micVolume, setMicVolumeState] = useState<number>(() => {
-    if (typeof window === 'undefined') return 1;
-    try {
-      const raw = localStorage.getItem(LOCAL_STORAGE_MIC_VOLUME);
-      if (raw !== null && raw.trim() !== '') {
-        const saved = Number(raw);
-        if (!Number.isNaN(saved) && saved > 0 && saved <= 2) return saved;
-      }
-    } catch {}
-    return 1;
+    const saved = initialMediaPrefsRef.current?.micVolume;
+    return saved && saved > 0 && saved <= 2 ? saved : 1;
   });
   // Mic Sensitivity: 0..100 where 100 = most sensitive (no noise gate cut), 0 = strictest filter
   const [micSensitivity, setMicSensitivityState] = useState<number>(() => {
-    if (typeof window === 'undefined') return 100;
-    try {
-      const raw = localStorage.getItem(LOCAL_STORAGE_MIC_SENSITIVITY);
-      if (raw !== null) {
-        const saved = Number(raw);
-        if (!Number.isNaN(saved) && saved >= 0 && saved <= 100) return saved;
-      }
-    } catch {}
-    return 100;
+    const saved = initialMediaPrefsRef.current?.micSensitivity;
+    return saved !== undefined && saved >= 0 && saved <= 100 ? saved : 100;
   });
   const [micInputLevel, setMicInputLevel] = useState<number>(0);
   const [isAiNoiseSuppression, setIsAiNoiseSuppressionState] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return true;
-    try {
-      const saved = localStorage.getItem(LOCAL_STORAGE_AI_NS);
-      if (saved === 'false') return false;
-    } catch {}
-    return true;
+    const saved = initialMediaPrefsRef.current?.aiNoiseSuppression;
+    return saved !== undefined ? saved : true;
   });
   const [isAiNoiseSuppressionReady, setIsAiNoiseSuppressionReady] = useState<boolean>(false);
   const [micTestState, setMicTestState] = useState<'idle' | 'recording' | 'playing'>('idle');
@@ -1232,6 +1387,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const prevParticipantAccountsRef = useRef<Set<string>>(new Set());
   const presenceSoundInitializedForRoomRef = useRef<string | null>(null);
   const lastHandledMuteCmdRef = useRef<number>(0);
+  const lastHandledMoveCmdRef = useRef<number>(0);
 
   // Recording & AI Note state
   const [isRecording, setIsRecording] = useState<boolean>(false);
@@ -1272,6 +1428,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const speakerTestAudioElRef = useRef<HTMLAudioElement | null>(null);
   const speakerTestObjectUrlRef = useRef<string | null>(null);
   const refreshMediaDevicesRef = useRef<() => Promise<void>>(async () => {});
+  const acquirePreferredMicStreamRef = useRef<(() => Promise<MediaStream>) | null>(null);
   const buildProcessedMicStreamRef = useRef<
     ((rawStream: MediaStream, muted: boolean) => MediaStream) | null
   >(null);
@@ -1321,6 +1478,53 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const micSensitivityRef = useRef<number>(micSensitivity);
   const isAiNoiseSuppressionRef = useRef<boolean>(isAiNoiseSuppression);
   const isMutedRef = useRef<boolean>(isMuted);
+
+  // Hydrate per-account media device & audio preferences whenever logged-in account changes
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const prefs = readMeetingMediaPrefs(mediaPrefsAccount);
+    const micPref = prefs.mic || { deviceId: '', label: '' };
+    const speakerPref = prefs.speaker || { deviceId: '', label: '' };
+    const cameraPref = prefs.camera || { deviceId: '', label: '' };
+
+    preferredDevicesRef.current = {
+      mic: micPref,
+      speaker: speakerPref,
+      camera: cameraPref,
+    };
+
+    setSelectedAudioDeviceId(micPref.deviceId);
+    selectedAudioDeviceIdRef.current = micPref.deviceId;
+    setSelectedAudioOutputDeviceId(speakerPref.deviceId);
+    selectedAudioOutputDeviceIdRef.current = speakerPref.deviceId;
+    setSelectedVideoDeviceId(cameraPref.deviceId);
+    selectedVideoDeviceIdRef.current = cameraPref.deviceId;
+    setUiSoundSinkId(speakerPref.deviceId);
+
+    const nextVol =
+      prefs.micVolume !== undefined && prefs.micVolume > 0 && prefs.micVolume <= 2
+        ? prefs.micVolume
+        : 1;
+    micVolumeRef.current = nextVol;
+    lastNonZeroMicVolumeRef.current = nextVol;
+    setMicVolumeState(nextVol);
+
+    const nextSens =
+      prefs.micSensitivity !== undefined &&
+      prefs.micSensitivity >= 0 &&
+      prefs.micSensitivity <= 100
+        ? prefs.micSensitivity
+        : 100;
+    micSensitivityRef.current = nextSens;
+    setMicSensitivityState(nextSens);
+
+    const nextAiNs =
+      prefs.aiNoiseSuppression !== undefined ? prefs.aiNoiseSuppression : true;
+    isAiNoiseSuppressionRef.current = nextAiNs;
+    setIsAiNoiseSuppressionState(nextAiNs);
+
+    void refreshMediaDevicesRef.current();
+  }, [mediaPrefsAccount]);
   const isTestingMicRef = useRef<boolean>(false);
   const localAudioStreamRef = useRef<MediaStream | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
@@ -2546,9 +2750,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const clamped = Math.max(0, Math.min(2, Number(vol) || 0));
     if (clamped > 0) {
       lastNonZeroMicVolumeRef.current = clamped;
-      try {
-        localStorage.setItem(LOCAL_STORAGE_MIC_VOLUME, String(clamped));
-      } catch {}
+      writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { micVolume: clamped });
     }
     micVolumeRef.current = clamped;
     setMicVolumeState(clamped);
@@ -2567,9 +2769,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const clamped = Math.max(0, Math.min(100, Math.round(Number(threshold) || 0)));
     micSensitivityRef.current = clamped;
     setMicSensitivityState(clamped);
-    try {
-      localStorage.setItem(LOCAL_STORAGE_MIC_SENSITIVITY, String(clamped));
-    } catch {}
+    writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { micSensitivity: clamped });
     if (clamped >= 100 && micGateGainRef.current && audioContextRef.current) {
       try {
         micGateGainRef.current.gain.setTargetAtTime(1, audioContextRef.current.currentTime, 0.01);
@@ -2685,9 +2885,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (enabled: boolean) => {
       isAiNoiseSuppressionRef.current = enabled;
       setIsAiNoiseSuppressionState(enabled);
-      try {
-        localStorage.setItem(LOCAL_STORAGE_AI_NS, String(enabled));
-      } catch {}
+      writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { aiNoiseSuppression: enabled });
 
       // Sync native browser noiseSuppression inversely so two filters never fight each other
       rawMicStreamRef.current?.getAudioTracks().forEach((t) => {
@@ -2779,14 +2977,16 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           );
           void (async () => {
             try {
-              const recoveredRaw = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                  echoCancellation: true,
-                  noiseSuppression: !isAiNoiseSuppressionRef.current,
-                  autoGainControl: true,
-                },
-                video: false,
-              });
+              const recoveredRaw = acquirePreferredMicStreamRef.current
+                ? await acquirePreferredMicStreamRef.current()
+                : await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                      echoCancellation: true,
+                      noiseSuppression: !isAiNoiseSuppressionRef.current,
+                      autoGainControl: true,
+                    },
+                    video: false,
+                  });
               if (!activeRoomIdRef.current) {
                 recoveredRaw.getTracks().forEach((rt) => rt.stop());
                 return;
@@ -2940,7 +3140,32 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
   buildProcessedMicStreamRef.current = buildProcessedMicStream;
 
+  // Centralize speaker sink routing across UI sound, remote voices, mic test & main AudioContext
+  const applySpeakerDeviceSink = useCallback((deviceId: string) => {
+    setUiSoundSinkId(deviceId);
+    audioElementsRef.current.forEach((audioEl) => {
+      applyAudioSinkId(audioEl, deviceId);
+    });
+    if (micTestAudioElRef.current) {
+      applyAudioSinkId(micTestAudioElRef.current, deviceId);
+    }
+    const anyCtx = audioContextRef.current as
+      | (AudioContext & { setSinkId?: (id: string) => Promise<void> })
+      | null;
+    if (anyCtx && typeof anyCtx.setSinkId === 'function') {
+      anyCtx.setSinkId(deviceId || '').catch((err) => {
+        console.warn(
+          '[Meeting/Audio] setSinkId failed for main AudioContext:',
+          deviceId || 'default',
+          err
+        );
+      });
+    }
+  }, []);
+
   // Enumerate connected microphones, speakers & cameras (deduplicated & excluding empty unpermitted stubs)
+  // Resolves saved { deviceId, label } preferences ONLY when the enumerated list is non-empty,
+  // so unpermitted mount calls never wipe saved selections, and disconnected devices cleanly fall back to ''.
   const refreshMediaDevices = useCallback(async () => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
     try {
@@ -2971,29 +3196,264 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
 
+      audioDevicesRef.current = mics;
+      audioOutputDevicesRef.current = speakers;
+      videoDevicesRef.current = cams;
       setAudioDevices(mics);
       setAudioOutputDevices(speakers);
       setVideoDevices(cams);
 
-      setSelectedAudioDeviceId((prev) => {
-        if (prev && mics.some((m) => m.deviceId === prev)) return prev;
-        return mics[0]?.deviceId || '';
-      });
-      setSelectedAudioOutputDeviceId((prev) => {
-        if (!prev) return '';
-        if (speakers.some((s) => s.deviceId === prev)) return prev;
-        selectedAudioOutputDeviceIdRef.current = '';
-        audioElementsRef.current.forEach((el) => applyAudioSinkId(el, ''));
-        return '';
-      });
-      setSelectedVideoDeviceId((prev) => {
-        if (prev && cams.some((c) => c.deviceId === prev)) return prev;
-        return cams[0]?.deviceId || '';
-      });
+      if (mics.length > 0) {
+        const res = resolveSavedDeviceId(preferredDevicesRef.current.mic, mics);
+        setSelectedAudioDeviceId(res.deviceId);
+        selectedAudioDeviceIdRef.current = res.deviceId;
+        if (res.matchedByLabel && res.deviceId) {
+          const matchedLabel =
+            mics.find((m) => m.deviceId === res.deviceId)?.label?.trim() ||
+            preferredDevicesRef.current.mic.label;
+          const updatedPref: SavedMediaDevicePref = {
+            deviceId: res.deviceId,
+            label: matchedLabel,
+          };
+          preferredDevicesRef.current.mic = updatedPref;
+          writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { mic: updatedPref });
+        }
+      }
+
+      if (speakers.length > 0) {
+        const res = resolveSavedDeviceId(preferredDevicesRef.current.speaker, speakers);
+        setSelectedAudioOutputDeviceId(res.deviceId);
+        selectedAudioOutputDeviceIdRef.current = res.deviceId;
+        applySpeakerDeviceSink(res.deviceId);
+        if (res.matchedByLabel && res.deviceId) {
+          const matchedLabel =
+            speakers.find((s) => s.deviceId === res.deviceId)?.label?.trim() ||
+            preferredDevicesRef.current.speaker.label;
+          const updatedPref: SavedMediaDevicePref = {
+            deviceId: res.deviceId,
+            label: matchedLabel,
+          };
+          preferredDevicesRef.current.speaker = updatedPref;
+          writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { speaker: updatedPref });
+        }
+      }
+
+      if (cams.length > 0) {
+        const res = resolveSavedDeviceId(preferredDevicesRef.current.camera, cams);
+        setSelectedVideoDeviceId(res.deviceId);
+        selectedVideoDeviceIdRef.current = res.deviceId;
+        if (res.matchedByLabel && res.deviceId) {
+          const matchedLabel =
+            cams.find((c) => c.deviceId === res.deviceId)?.label?.trim() ||
+            preferredDevicesRef.current.camera.label;
+          const updatedPref: SavedMediaDevicePref = {
+            deviceId: res.deviceId,
+            label: matchedLabel,
+          };
+          preferredDevicesRef.current.camera = updatedPref;
+          writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { camera: updatedPref });
+        }
+      }
     } catch {}
-  }, []);
+  }, [applySpeakerDeviceSink]);
 
   refreshMediaDevicesRef.current = refreshMediaDevices;
+
+  // Acquire microphone strictly honoring saved { deviceId, label }, falling back to system default if disconnected
+  const acquirePreferredMicStream = useCallback(async (): Promise<MediaStream> => {
+    const baseAudio: MediaTrackConstraints = {
+      echoCancellation: true,
+      noiseSuppression: !isAiNoiseSuppressionRef.current,
+      autoGainControl: true,
+    };
+    const pref = preferredDevicesRef.current.mic;
+
+    let currentMics: MediaDeviceInfo[] = [];
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      currentMics = devices.filter(
+        (d) => d.kind === 'audioinput' && Boolean((d.deviceId || '').trim())
+      );
+    } catch {}
+
+    const resolved = resolveSavedDeviceId(pref, currentMics);
+    const targetId = resolved.deviceId;
+
+    if (targetId) {
+      try {
+        const exactStream = await navigator.mediaDevices.getUserMedia({
+          audio: { ...baseAudio, deviceId: { exact: targetId } },
+          video: false,
+        });
+        setSelectedAudioDeviceId(targetId);
+        selectedAudioDeviceIdRef.current = targetId;
+        if (resolved.matchedByLabel) {
+          const updatedPref: SavedMediaDevicePref = {
+            deviceId: targetId,
+            label:
+              currentMics.find((m) => m.deviceId === targetId)?.label?.trim() || pref.label,
+          };
+          preferredDevicesRef.current.mic = updatedPref;
+          writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { mic: updatedPref });
+        }
+        return exactStream;
+      } catch (exactErr) {
+        console.warn(
+          '[Meeting] Preferred microphone unavailable, falling back to system default:',
+          exactErr
+        );
+      }
+    }
+
+    const fallbackStream = await navigator.mediaDevices.getUserMedia({
+      audio: baseAudio,
+      video: false,
+    });
+
+    const savedLabelNorm = normalizeDeviceLabel(pref.label);
+    if (savedLabelNorm) {
+      try {
+        const refreshed = await navigator.mediaDevices.enumerateDevices();
+        const matched = refreshed.find(
+          (d) =>
+            d.kind === 'audioinput' &&
+            Boolean((d.deviceId || '').trim()) &&
+            normalizeDeviceLabel(d.label) === savedLabelNorm
+        );
+        if (matched) {
+          const fallbackTrackId = fallbackStream.getAudioTracks()[0]?.getSettings()?.deviceId;
+          const updatedPref: SavedMediaDevicePref = {
+            deviceId: matched.deviceId,
+            label: matched.label?.trim() || pref.label,
+          };
+          if (matched.deviceId !== fallbackTrackId) {
+            try {
+              const labelStream = await navigator.mediaDevices.getUserMedia({
+                audio: { ...baseAudio, deviceId: { exact: matched.deviceId } },
+                video: false,
+              });
+              fallbackStream.getTracks().forEach((t) => t.stop());
+              preferredDevicesRef.current.mic = updatedPref;
+              writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { mic: updatedPref });
+              setSelectedAudioDeviceId(matched.deviceId);
+              selectedAudioDeviceIdRef.current = matched.deviceId;
+              return labelStream;
+            } catch {}
+          } else {
+            preferredDevicesRef.current.mic = updatedPref;
+            writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { mic: updatedPref });
+            setSelectedAudioDeviceId(matched.deviceId);
+            selectedAudioDeviceIdRef.current = matched.deviceId;
+            return fallbackStream;
+          }
+        }
+      } catch {}
+    }
+
+    // Either system default is preferred OR preferred mic is genuinely disconnected.
+    // Keep preferredDevicesRef.current.mic untouched in storage so replugging restores it.
+    setSelectedAudioDeviceId('');
+    selectedAudioDeviceIdRef.current = '';
+    return fallbackStream;
+  }, []);
+
+  acquirePreferredMicStreamRef.current = acquirePreferredMicStream;
+
+  // Acquire camera strictly honoring saved { deviceId, label }, falling back to system default if disconnected
+  const acquirePreferredCameraStream = useCallback(async (): Promise<MediaStream> => {
+    const baseVideo: MediaTrackConstraints = {
+      width: { ideal: 640 },
+      height: { ideal: 360 },
+      frameRate: { ideal: 15, max: 20 },
+    };
+    const pref = preferredDevicesRef.current.camera;
+
+    let currentCams: MediaDeviceInfo[] = [];
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      currentCams = devices.filter(
+        (d) => d.kind === 'videoinput' && Boolean((d.deviceId || '').trim())
+      );
+    } catch {}
+
+    const resolved = resolveSavedDeviceId(pref, currentCams);
+    const targetId = resolved.deviceId;
+
+    if (targetId) {
+      try {
+        const exactStream = await navigator.mediaDevices.getUserMedia({
+          video: { ...baseVideo, deviceId: { exact: targetId } },
+          audio: false,
+        });
+        setSelectedVideoDeviceId(targetId);
+        selectedVideoDeviceIdRef.current = targetId;
+        if (resolved.matchedByLabel) {
+          const updatedPref: SavedMediaDevicePref = {
+            deviceId: targetId,
+            label:
+              currentCams.find((c) => c.deviceId === targetId)?.label?.trim() || pref.label,
+          };
+          preferredDevicesRef.current.camera = updatedPref;
+          writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { camera: updatedPref });
+        }
+        return exactStream;
+      } catch (exactErr) {
+        console.warn(
+          '[Meeting] Preferred camera unavailable, falling back to system default:',
+          exactErr
+        );
+      }
+    }
+
+    const fallbackStream = await navigator.mediaDevices.getUserMedia({
+      video: baseVideo,
+      audio: false,
+    });
+
+    const savedLabelNorm = normalizeDeviceLabel(pref.label);
+    if (savedLabelNorm) {
+      try {
+        const refreshed = await navigator.mediaDevices.enumerateDevices();
+        const matched = refreshed.find(
+          (d) =>
+            d.kind === 'videoinput' &&
+            Boolean((d.deviceId || '').trim()) &&
+            normalizeDeviceLabel(d.label) === savedLabelNorm
+        );
+        if (matched) {
+          const fallbackTrackId = fallbackStream.getVideoTracks()[0]?.getSettings()?.deviceId;
+          const updatedPref: SavedMediaDevicePref = {
+            deviceId: matched.deviceId,
+            label: matched.label?.trim() || pref.label,
+          };
+          if (matched.deviceId !== fallbackTrackId) {
+            try {
+              const labelStream = await navigator.mediaDevices.getUserMedia({
+                video: { ...baseVideo, deviceId: { exact: matched.deviceId } },
+                audio: false,
+              });
+              fallbackStream.getTracks().forEach((t) => t.stop());
+              preferredDevicesRef.current.camera = updatedPref;
+              writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { camera: updatedPref });
+              setSelectedVideoDeviceId(matched.deviceId);
+              selectedVideoDeviceIdRef.current = matched.deviceId;
+              return labelStream;
+            } catch {}
+          } else {
+            preferredDevicesRef.current.camera = updatedPref;
+            writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { camera: updatedPref });
+            setSelectedVideoDeviceId(matched.deviceId);
+            selectedVideoDeviceIdRef.current = matched.deviceId;
+            return fallbackStream;
+          }
+        }
+      } catch {}
+    }
+
+    setSelectedVideoDeviceId('');
+    selectedVideoDeviceIdRef.current = '';
+    return fallbackStream;
+  }, []);
 
   // 5-second Record -> Playback Mic Test (like Google Meet / Zoom / Teams):
   // Speakers stay completely silent while recording so browser AEC NEVER cancels your own voice,
@@ -3041,16 +3501,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     );
     if (!hasLiveRawMic) {
       try {
-        const curDeviceId = selectedAudioDeviceIdRef.current;
-        const raw = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: !isAiNoiseSuppressionRef.current,
-            autoGainControl: true,
-            ...(curDeviceId ? { deviceId: { ideal: curDeviceId } } : {}),
-          },
-          video: false,
-        });
+        const raw = await acquirePreferredMicStream();
         const processed = buildProcessedMicStream(raw, isMutedRef.current);
         localAudioStreamRef.current = processed;
         setHasMicPermission(true);
@@ -3209,7 +3660,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [
     stopMicTest,
     ensureAudioMixer,
-    selectedAudioDeviceId,
+    acquirePreferredMicStream,
     buildProcessedMicStream,
     registerAudioStreamForMixerAndMeter,
     refreshMediaDevices,
@@ -5037,6 +5488,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     prevParticipantAccountsRef.current = new Set();
     presenceSoundInitializedForRoomRef.current = null;
     lastHandledMuteCmdRef.current = 0;
+    lastHandledMoveCmdRef.current = 0;
     sessionParticipantsRef.current.clear();
   }, [
     stopLocalRecording,
@@ -5448,28 +5900,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setUiSoundSinkId(selectedAudioOutputDeviceIdRef.current);
         let micStream: MediaStream | null = null;
         try {
-          const curMicId = selectedAudioDeviceIdRef.current;
-          const audioConstraints: MediaTrackConstraints = {
-            echoCancellation: true,
-            noiseSuppression: !isAiNoiseSuppressionRef.current,
-            autoGainControl: true,
-            ...(curMicId ? { deviceId: { ideal: curMicId } } : {}),
-          };
-          const rawMicStream = await navigator.mediaDevices.getUserMedia({
-            audio: audioConstraints,
-            video: false,
-          });
-          const activeMicId = rawMicStream.getAudioTracks()[0]?.getSettings()?.deviceId;
-          if (activeMicId) {
-            setSelectedAudioDeviceId(activeMicId);
-          }
+          const rawMicStream = await acquirePreferredMicStream();
           // Route through real-time Web Audio gain + noise gate processor (muted by default)
           micStream = buildProcessedMicStream(rawMicStream, true);
           setHasMicPermission(true);
           setIsMuted(true);
           localAudioStreamRef.current = micStream;
           registerAudioStreamForMixerAndMeter(peerId, micStream);
-          refreshMediaDevices();
+          void refreshMediaDevices();
         } catch (micErr) {
           console.warn('[Meeting] Mic unavailable, joining listen-only:', micErr);
           setHasMicPermission(false);
@@ -5599,7 +6037,136 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       attachRemoteAudioElement,
       registerAudioStreamForMixerAndMeter,
       publishLocalTracks,
+      acquirePreferredMicStream,
+      refreshMediaDevices,
     ]
+  );
+
+  // Listen for remote "move me to another room" commands issued by Admin/PO/PM/Leader
+  useEffect(() => {
+    if (!activeRoom || !myPeerId) return;
+    const me = activeRoom.participants?.[myPeerId];
+    if (
+      !me?.moveCommandAt ||
+      !me.moveCommandTargetRoomId ||
+      me.moveCommandAt <= lastHandledMoveCmdRef.current
+    ) {
+      return;
+    }
+    lastHandledMoveCmdRef.current = me.moveCommandAt;
+
+    // Ignore stale commands older than 30s or targeting the room we're already in
+    if (Date.now() - me.moveCommandAt > 30_000) return;
+    const targetRoomId = me.moveCommandTargetRoomId;
+    if (targetRoomId === activeRoom.id) return;
+
+    const targetRoom = rooms.find((r) => r.id === targetRoomId);
+    const targetTitle = me.moveCommandTargetRoomTitle || targetRoom?.title || 'phòng họp khác';
+    sahoToast.info(
+      `Đã chuyển sang ${targetTitle}`,
+      `${me.moveCommandBy || 'Quản trị viên'} vừa chuyển bạn sang phòng "${targetTitle}".`
+    );
+    void joinRoom(targetRoomId, targetRoom);
+  }, [activeRoom, myPeerId, rooms, joinRoom]);
+
+  // Move a participant (self or another user) to a different meeting room
+  const moveParticipantToRoom = useCallback(
+    async (
+      fromRoomId: string,
+      targetPeerId: string,
+      targetRoomId: string
+    ): Promise<boolean> => {
+      if (!currentUser || !fromRoomId || !targetPeerId || !targetRoomId) return false;
+      if (fromRoomId === targetRoomId) return false;
+
+      const sourceRoom = rooms.find((r) => r.id === fromRoomId) || dbRoomsMap[fromRoomId];
+      const targetRoom = rooms.find((r) => r.id === targetRoomId) || dbRoomsMap[targetRoomId];
+      const targetParticipant = sourceRoom?.participants?.[targetPeerId];
+      if (!sourceRoom || !targetRoom || !targetParticipant) return false;
+
+      const myAccLower = currentUser.account.trim().toLowerCase();
+      const targetAccLower = (targetParticipant.account || '').trim().toLowerCase();
+      const isMovingSelf =
+        targetPeerId === myPeerIdRef.current || targetAccLower === myAccLower;
+
+      if (!isMovingSelf) {
+        const canMoveOthers =
+          isUserAdminOrPO(currentUser) ||
+          isUserAdminOrPM(currentUser) ||
+          currentUser.role === 'Leader' ||
+          hasPermission('meeting_edit', currentUser);
+        if (!canMoveOthers) {
+          sahoToast.error(
+            'Không có quyền',
+            'Chỉ Admin, PO, PM hoặc Leader mới có thể chuyển người khác sang phòng khác.'
+          );
+          return false;
+        }
+      }
+
+      const moverAccess = canUserAccessMeetingRoom(
+        targetRoom,
+        currentUser.account,
+        schedulesRef.current,
+        Date.now()
+      );
+      if (!moverAccess.allowed) {
+        sahoToast.error(
+          'Không thể chuyển phòng',
+          moverAccess.reason || 'Bạn không có quyền truy cập phòng đích.'
+        );
+        return false;
+      }
+
+      // If moving someone else into a Private room they aren't invited to yet, grant access automatically
+      if (!isMovingSelf && targetRoom.isPrivate) {
+        const targetAccess = canUserAccessMeetingRoom(
+          targetRoom,
+          targetParticipant.account,
+          schedulesRef.current,
+          Date.now()
+        );
+        if (!targetAccess.allowed) {
+          const existingAllowed = Array.isArray(targetRoom.allowedAccounts)
+            ? [...targetRoom.allowedAccounts]
+            : [];
+          if (!existingAllowed.some((a) => a.trim().toLowerCase() === targetAccLower)) {
+            existingAllowed.push(targetParticipant.account);
+            try {
+              await update(ref(database, `${MEETINGS_ROOT_NODE}/rooms/${targetRoom.id}`), {
+                allowedAccounts: existingAllowed,
+              });
+            } catch {}
+          }
+        }
+      }
+
+      if (isMovingSelf) {
+        return await joinRoom(targetRoom.id, targetRoom);
+      }
+
+      try {
+        await update(
+          ref(database, `${MEETINGS_ROOT_NODE}/rooms/${fromRoomId}/participants/${targetPeerId}`),
+          {
+            moveCommandAt: Date.now(),
+            moveCommandBy: currentUser.name || currentUser.account,
+            moveCommandTargetRoomId: targetRoom.id,
+            moveCommandTargetRoomTitle: targetRoom.title,
+          }
+        );
+        sahoToast.success(
+          'Đã chuyển phòng',
+          `Đang chuyển ${targetParticipant.name || targetParticipant.account} sang "${targetRoom.title}".`
+        );
+        return true;
+      } catch (err) {
+        console.warn('[Meeting] Failed to move participant:', err);
+        sahoToast.error('Không thể chuyển phòng', 'Vui lòng thử lại.');
+        return false;
+      }
+    },
+    [currentUser, rooms, dbRoomsMap, hasPermission, joinRoom]
   );
 
   // Toggle Microphone Mute
@@ -5629,16 +6196,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
           await audioContextRef.current.resume().catch(() => {});
         }
-        const curMicId = selectedAudioDeviceIdRef.current;
-        const rawStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: !isAiNoiseSuppressionRef.current,
-            autoGainControl: true,
-            ...(curMicId ? { deviceId: { ideal: curMicId } } : {}),
-          },
-          video: false,
-        });
+        const rawStream = await acquirePreferredMicStream();
         const micStream = buildProcessedMicStream(rawStream, false);
         localAudioStreamRef.current = micStream;
         setHasMicPermission(true);
@@ -5693,6 +6251,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }).catch(() => {});
   }, [
     isMuted,
+    acquirePreferredMicStream,
     buildProcessedMicStream,
     publishLocalTracks,
     registerAudioStreamForMixerAndMeter,
@@ -6070,22 +6629,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     try {
-      const camStream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 640 },
-          height: { ideal: 360 },
-          frameRate: { ideal: 15, max: 20 },
-          ...(selectedVideoDeviceId ? { deviceId: { ideal: selectedVideoDeviceId } } : {}),
-        },
-        audio: false,
-      });
+      const camStream = await acquirePreferredCameraStream();
       const vTrack = camStream.getVideoTracks()[0];
       if (!vTrack) return;
-      const activeCamId = vTrack.getSettings()?.deviceId;
-      if (activeCamId) {
-        setSelectedVideoDeviceId(activeCamId);
-      }
-      refreshMediaDevices();
+      void refreshMediaDevices();
 
       localCameraStreamRef.current = camStream;
       setLocalCameraStream(camStream);
@@ -6109,30 +6656,59 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     } catch (err) {
       console.warn('[Meeting] Camera enable failed:', err);
     }
-  }, [isCameraOn, publishLocalTracks, unpublishLocalTracks]);
+  }, [
+    isCameraOn,
+    acquirePreferredCameraStream,
+    refreshMediaDevices,
+    publishLocalTracks,
+    unpublishLocalTracks,
+  ]);
 
   // Hot-swap Microphone source without interrupting Cloudflare SFU call
   const selectAudioDevice = useCallback(
     async (deviceId: string) => {
-      setSelectedAudioDeviceId(deviceId);
-      try {
-        localStorage.setItem(LOCAL_STORAGE_AUDIO_DEVICE, deviceId);
-      } catch {}
+      const cleanId = (deviceId || '').trim();
+      const label = cleanId
+        ? audioDevicesRef.current.find((d) => d.deviceId === cleanId)?.label?.trim() || ''
+        : '';
+      const nextPref: SavedMediaDevicePref = { deviceId: cleanId, label };
+      preferredDevicesRef.current.mic = nextPref;
+      setSelectedAudioDeviceId(cleanId);
+      selectedAudioDeviceIdRef.current = cleanId;
+      writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { mic: nextPref });
 
       const pId = myPeerIdRef.current;
       const rId = activeRoomIdRef.current;
       if (!pId || !rId) return;
 
+      const baseAudio: MediaTrackConstraints = {
+        echoCancellation: true,
+        noiseSuppression: !isAiNoiseSuppressionRef.current,
+        autoGainControl: true,
+      };
+
       try {
-        const newRawStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            deviceId: deviceId ? { exact: deviceId } : undefined,
-            echoCancellation: true,
-            noiseSuppression: !isAiNoiseSuppressionRef.current,
-            autoGainControl: true,
-          },
-          video: false,
-        });
+        let newRawStream: MediaStream;
+        try {
+          newRawStream = await navigator.mediaDevices.getUserMedia({
+            audio: cleanId ? { ...baseAudio, deviceId: { exact: cleanId } } : baseAudio,
+            video: false,
+          });
+        } catch (exactErr) {
+          if (!cleanId) throw exactErr;
+          console.warn('[Meeting] Selected microphone unavailable, falling back to default:', exactErr);
+          newRawStream = await navigator.mediaDevices.getUserMedia({
+            audio: baseAudio,
+            video: false,
+          });
+          setSelectedAudioDeviceId('');
+          selectedAudioDeviceIdRef.current = '';
+          sahoToast.info(
+            'Thiết bị micro không khả dụng',
+            'Đã tự động chuyển về micro mặc định của hệ thống.'
+          );
+        }
+
         const processedStream = buildProcessedMicStream(newRawStream, isMuted);
         const newTrack = processedStream.getAudioTracks()[0];
         if (!newTrack) return;
@@ -6155,8 +6731,8 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (prevProcessed && prevProcessed !== processedStream) {
           prevProcessed.getTracks().forEach((t) => t.stop());
         }
-        registerAudioStreamForMixerAndMeter(pId, processedStream);
         await refreshMediaDevices();
+        registerAudioStreamForMixerAndMeter(pId, processedStream);
       } catch (err) {
         console.warn('[Meeting] Switch microphone failed:', err);
       }
@@ -6167,25 +6743,48 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Hot-swap Camera source seamlessly
   const selectVideoDevice = useCallback(
     async (deviceId: string) => {
-      setSelectedVideoDeviceId(deviceId);
-      try {
-        localStorage.setItem(LOCAL_STORAGE_VIDEO_DEVICE, deviceId);
-      } catch {}
+      const cleanId = (deviceId || '').trim();
+      const label = cleanId
+        ? videoDevicesRef.current.find((d) => d.deviceId === cleanId)?.label?.trim() || ''
+        : '';
+      const nextPref: SavedMediaDevicePref = { deviceId: cleanId, label };
+      preferredDevicesRef.current.camera = nextPref;
+      setSelectedVideoDeviceId(cleanId);
+      selectedVideoDeviceIdRef.current = cleanId;
+      writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { camera: nextPref });
 
       if (!isCameraOn) {
         return;
       }
 
+      const baseVideo: MediaTrackConstraints = {
+        width: { ideal: 640 },
+        height: { ideal: 360 },
+        frameRate: { ideal: 15, max: 20 },
+      };
+
       try {
-        const newStream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            deviceId: deviceId ? { exact: deviceId } : undefined,
-            width: { ideal: 640 },
-            height: { ideal: 360 },
-            frameRate: { ideal: 15, max: 20 },
-          },
-          audio: false,
-        });
+        let newStream: MediaStream;
+        try {
+          newStream = await navigator.mediaDevices.getUserMedia({
+            video: cleanId ? { ...baseVideo, deviceId: { exact: cleanId } } : baseVideo,
+            audio: false,
+          });
+        } catch (exactErr) {
+          if (!cleanId) throw exactErr;
+          console.warn('[Meeting] Selected camera unavailable, falling back to default:', exactErr);
+          newStream = await navigator.mediaDevices.getUserMedia({
+            video: baseVideo,
+            audio: false,
+          });
+          setSelectedVideoDeviceId('');
+          selectedVideoDeviceIdRef.current = '';
+          sahoToast.info(
+            'Camera không khả dụng',
+            'Đã tự động chuyển về camera mặc định của hệ thống.'
+          );
+        }
+
         const newTrack = newStream.getVideoTracks()[0];
         if (!newTrack) return;
 
@@ -6210,30 +6809,23 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [isCameraOn, refreshMediaDevices]
   );
 
-  const selectAudioOutputDevice = useCallback(async (deviceId: string) => {
-    setSelectedAudioOutputDeviceId(deviceId);
-    selectedAudioOutputDeviceIdRef.current = deviceId;
-    try {
-      localStorage.setItem(LOCAL_STORAGE_AUDIO_OUTPUT_DEVICE, deviceId);
-    } catch {}
+  const selectAudioOutputDevice = useCallback(
+    async (deviceId: string) => {
+      const cleanId = (deviceId || '').trim();
+      const label = cleanId
+        ? audioOutputDevicesRef.current.find((d) => d.deviceId === cleanId)?.label?.trim() || ''
+        : '';
+      const nextPref: SavedMediaDevicePref = { deviceId: cleanId, label };
+      preferredDevicesRef.current.speaker = nextPref;
+      setSelectedAudioOutputDeviceId(cleanId);
+      selectedAudioOutputDeviceIdRef.current = cleanId;
+      writeMeetingMediaPrefs(mediaPrefsAccountRef.current, { speaker: nextPref });
 
-    // Route all live remote voice, remote screen-audio, mic test & UI sound contexts immediately to the chosen speaker
-    setUiSoundSinkId(deviceId);
-    audioElementsRef.current.forEach((audioEl) => {
-      applyAudioSinkId(audioEl, deviceId);
-    });
-    if (micTestAudioElRef.current) {
-      applyAudioSinkId(micTestAudioElRef.current, deviceId);
-    }
-    const anyCtx = audioContextRef.current as
-      | (AudioContext & { setSinkId?: (id: string) => Promise<void> })
-      | null;
-    if (anyCtx && typeof anyCtx.setSinkId === 'function') {
-      anyCtx.setSinkId(deviceId || '').catch((err) => {
-        console.warn('[Meeting/Audio] setSinkId failed for main AudioContext:', deviceId || 'default', err);
-      });
-    }
-  }, []);
+      // Route all live remote voice, remote screen-audio, mic test & UI sound contexts immediately to the chosen speaker
+      applySpeakerDeviceSink(cleanId);
+    },
+    [applySpeakerDeviceSink]
+  );
 
   const testSpeakerOutput = useCallback(async () => {
     if (typeof window === 'undefined') return;
@@ -8333,6 +8925,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setPeerVolume,
         toggleLocalMutePeer,
         muteRemoteParticipant,
+        moveParticipantToRoom,
         isRecording,
         recordingDurationSec,
         recordingLabel,

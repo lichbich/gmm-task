@@ -106,13 +106,31 @@ export function getPagePath(
   return TASK_TAB_TO_PATH[taskTab] || '/work-schedules';
 }
 
+export function nativePushHistoryUrl(path: string) {
+  if (typeof window === 'undefined') return;
+  if (typeof History !== 'undefined' && typeof History.prototype?.pushState === 'function') {
+    History.prototype.pushState.call(window.history, null, '', path);
+  } else {
+    window.history.pushState(null, '', path);
+  }
+}
+
+export function nativeReplaceHistoryUrl(path: string) {
+  if (typeof window === 'undefined') return;
+  if (typeof History !== 'undefined' && typeof History.prototype?.replaceState === 'function') {
+    History.prototype.replaceState.call(window.history, null, '', path);
+  } else {
+    window.history.replaceState(null, '', path);
+  }
+}
+
 export function pushPageUrl(path: string, title?: string) {
   if (typeof window === 'undefined') return;
   const resolvedTitle = title || getPageTitleForPath(path);
   setCurrentBasePath(path, resolvedTitle);
   const current = window.location.pathname + window.location.search;
   if (current !== path) {
-    window.history.pushState({ sahoBasePath: path }, '', path);
+    nativePushHistoryUrl(path);
   }
 }
 
@@ -122,7 +140,7 @@ export function replacePageUrl(path: string, title?: string) {
   setCurrentBasePath(path, resolvedTitle);
   const current = window.location.pathname + window.location.search;
   if (current !== path) {
-    window.history.replaceState({ sahoBasePath: path }, '', path);
+    nativeReplaceHistoryUrl(path);
   }
 }
 
@@ -486,7 +504,7 @@ function scheduleBaseUrlRestoreIfUnchanged(prevPushed: string) {
     // Only restore base URL if no other modal pushed a new URL in the same render commit
     if (nowFull === prevPushed) {
       const base = getCurrentBasePath();
-      window.history.replaceState({ sahoBasePath: base }, '', base);
+      nativeReplaceHistoryUrl(base);
       document.title = getPageTitleForPath(base);
     }
   });
@@ -525,17 +543,9 @@ export function useSyncModalUrl(
       const currentFull = window.location.pathname + window.location.search;
       if (currentFull !== modalUrl) {
         if (replaceOnUpdate && pushedUrlRef.current) {
-          window.history.replaceState(
-            { sahoModalUrl: modalUrl, sahoBasePath: getCurrentBasePath() },
-            '',
-            modalUrl
-          );
+          nativeReplaceHistoryUrl(modalUrl);
         } else {
-          window.history.pushState(
-            { sahoModalUrl: modalUrl, sahoBasePath: getCurrentBasePath() },
-            '',
-            modalUrl
-          );
+          nativePushHistoryUrl(modalUrl);
         }
       }
       pushedUrlRef.current = modalUrl;

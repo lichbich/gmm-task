@@ -46,6 +46,10 @@ export interface MeetingParticipant {
   isRecording?: boolean;
   muteCommandAt?: number;
   muteCommandBy?: string;
+  moveCommandAt?: number;
+  moveCommandBy?: string;
+  moveCommandTargetRoomId?: string;
+  moveCommandTargetRoomTitle?: string;
   tracks?: Record<string, MeetingPublishedTrack>;
 }
 

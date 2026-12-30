@@ -37,6 +37,7 @@ import {
   isRootAdminAccount,
   preserveRootAdminOnlyPermissions,
 } from '../lib/permissionsHelper';
+import { nativeReplaceHistoryUrl } from '../lib/sahoUrl';
 import { ensureTaskTitlePrefix, resolveTaskDisplayRole } from '../lib/taskPrefixHelper';
 import {
   getPinnedResourceIds,
@@ -941,7 +942,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           window.location.search +
           (remainingHash ? `#${remainingHash}` : '');
         try {
-          window.history.replaceState(null, '', cleanUrl);
+          nativeReplaceHistoryUrl(cleanUrl);
         } catch {
           // ignore
         }

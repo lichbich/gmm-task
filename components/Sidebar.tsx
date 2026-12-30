@@ -4,7 +4,7 @@ import React, { useMemo, useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { useMeeting } from '../context/MeetingContext';
 import { MeetingRoomRecord } from '../types/meeting';
-import { isUserAdminOrPO } from '../types/task';
+import { isUserAdminOrPO, isUserAdminOrPM } from '../types/task';
 import { GMMLogo } from './common/GMMLogo';
 import { UserAvatar } from './common/UserAvatar';
 import {
@@ -96,11 +96,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
     speakingPeerIds,
     joinRoom,
     reorderRooms,
+    moveParticipantToRoom,
   } = useMeeting();
   const canUseAI = isUserAllowedAI(currentUser, 'assistant');
   const canUseMeetings = hasPermission('meeting_access', currentUser);
   const canEditMeetingRooms =
     isUserAdminOrPO(currentUser) || hasPermission('meeting_edit', currentUser);
+  const canMoveParticipants = Boolean(
+    isUserAdminOrPO(currentUser) ||
+      isUserAdminOrPM(currentUser) ||
+      currentUser?.role === 'Leader' ||
+      canEditMeetingRooms
+  );
+  const [draggingParticipant, setDraggingParticipant] = useState<{
+    peerId: string;
+    account: string;
+    name: string;
+    fromRoomId: string;
+  } | null>(null);
+  const [dragOverParticipantTargetRoomId, setDragOverParticipantTargetRoomId] = useState<
+    string | null
+  >(null);
 
   // Expand/collapse state for the Discord-style child rooms tree under Phòng Họp
   const [meetingsTreeExpanded, setMeetingsTreeExpanded] = useState<boolean>(() => {
@@ -298,14 +314,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
   ];
 
   const handleSelectTaskTab = (tabId: string) => {
-    setActiveMainSection('tasks');
     setActiveTaskTab(tabId);
     onCloseMobile();
   };
 
   const handleSelectSystemTab = (tabId: UserSubTabType) => {
-    setActiveMainSection('users');
-    setActiveUserSubTab?.(tabId);
+    if (setActiveUserSubTab) {
+      setActiveUserSubTab(tabId);
+    } else {
+      setActiveMainSection('users');
+    }
     onCloseMobile();
   };
 
@@ -543,7 +561,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             const isViewingRoom =
                               activeMainSection === 'meetings' && isCurrentRoom && !isRoomMinimized;
                             const isDraggingThis = draggingSidebarRoomId === room.id;
+                            const isParticipantDropTarget = Boolean(
+                              draggingParticipant &&
+                                dragOverParticipantTargetRoomId === room.id &&
+                                draggingParticipant.fromRoomId !== room.id
+                            );
                             const dropLine =
+                              !draggingParticipant &&
                               dragOverSidebarRoom &&
                               dragOverSidebarRoom.roomId === room.id &&
                               draggingSidebarRoomId &&
@@ -554,14 +578,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             return (
                               <div
                                 key={room.id}
-                                draggable={canEditMeetingRooms && orderedSidebarRooms.length > 1}
+                                draggable={
+                                  !draggingParticipant &&
+                                  canEditMeetingRooms &&
+                                  orderedSidebarRooms.length > 1
+                                }
                                 onDragStart={(e) => {
+                                  if (draggingParticipant) return;
                                   if (!canEditMeetingRooms || orderedSidebarRooms.length <= 1) return;
                                   setDraggingSidebarRoomId(room.id);
                                   e.dataTransfer.effectAllowed = 'move';
                                   e.dataTransfer.setData('text/plain', room.id);
                                 }}
                                 onDragOver={(e) => {
+                                  if (draggingParticipant) {
+                                    if (draggingParticipant.fromRoomId === room.id) return;
+                                    e.preventDefault();
+                                    e.dataTransfer.dropEffect = 'move';
+                                    if (dragOverParticipantTargetRoomId !== room.id) {
+                                      setDragOverParticipantTargetRoomId(room.id);
+                                    }
+                                    return;
+                                  }
                                   if (!draggingSidebarRoomId || draggingSidebarRoomId === room.id) {
                                     return;
                                   }
@@ -580,11 +618,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 }}
                                 onDragLeave={(e) => {
                                   if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                                  if (dragOverParticipantTargetRoomId === room.id) {
+                                    setDragOverParticipantTargetRoomId(null);
+                                  }
                                   if (dragOverSidebarRoom?.roomId === room.id) {
                                     setDragOverSidebarRoom(null);
                                   }
                                 }}
                                 onDrop={(e) => {
+                                  if (draggingParticipant) {
+                                    e.preventDefault();
+                                    const payload = draggingParticipant;
+                                    setDraggingParticipant(null);
+                                    setDragOverParticipantTargetRoomId(null);
+                                    if (payload.fromRoomId !== room.id) {
+                                      void moveParticipantToRoom(
+                                        payload.fromRoomId,
+                                        payload.peerId,
+                                        room.id
+                                      );
+                                    }
+                                    return;
+                                  }
                                   e.preventDefault();
                                   const sourceId =
                                     draggingSidebarRoomId || e.dataTransfer.getData('text/plain');
@@ -624,7 +679,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                       : `${room.title} — bấm để vào phòng nhanh, kéo để đổi vị trí`
                                   }
                                   className={`w-full h-[30px] px-2 rounded-[7px] flex items-center justify-between gap-1.5 text-[12.5px] transition-all duration-150 cursor-pointer group ${
-                                    isViewingRoom
+                                    isParticipantDropTarget
+                                      ? 'bg-[rgba(24,144,255,0.14)] dark:bg-sky-950/60 text-[#1890FF] dark:text-sky-300 ring-1 ring-[#1890FF] font-semibold'
+                                      : isViewingRoom
                                       ? 'bg-[rgba(10,177,133,0.12)] dark:bg-[#0AB185]/15 text-[#088E6A] dark:text-[#34D399] font-semibold'
                                       : isCurrentRoom
                                       ? 'bg-[rgba(10,177,133,0.08)] dark:bg-[#0AB185]/10 text-[#088E6A] dark:text-[#34D399] font-semibold'
@@ -646,7 +703,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                     <span className="truncate leading-tight">{room.title}</span>
                                   </div>
 
-                                  {isCurrentRoom && callStartedAt ? (
+                                  {isParticipantDropTarget ? (
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#1890FF] text-white shrink-0">
+                                      Chuyển vào
+                                    </span>
+                                  ) : isCurrentRoom && callStartedAt ? (
                                     <span className="text-[10.5px] font-mono font-semibold text-[#0AB185] tabular-nums shrink-0">
                                       {formatMiniCallDuration(miniCallElapsedSec)}
                                     </span>
@@ -669,16 +730,52 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                         currentUser?.account &&
                                         p.account?.toLowerCase() ===
                                           currentUser.account.toLowerCase();
+                                      const canDragThisParticipant =
+                                        orderedSidebarRooms.length > 1 &&
+                                        (Boolean(isMe) || canMoveParticipants);
+                                      const isDraggingThisParticipant =
+                                        draggingParticipant?.peerId === p.peerId;
 
                                       return (
                                         <button
                                           key={p.peerId}
                                           type="button"
+                                          draggable={canDragThisParticipant}
+                                          onDragStart={(e) => {
+                                            if (!canDragThisParticipant) return;
+                                            e.stopPropagation();
+                                            setDraggingSidebarRoomId(null);
+                                            setDragOverSidebarRoom(null);
+                                            setDraggingParticipant({
+                                              peerId: p.peerId,
+                                              account: p.account,
+                                              name: p.name || p.account,
+                                              fromRoomId: room.id,
+                                            });
+                                            e.dataTransfer.effectAllowed = 'move';
+                                            e.dataTransfer.setData(
+                                              'text/plain',
+                                              `participant:${room.id}:${p.peerId}`
+                                            );
+                                          }}
+                                          onDragEnd={(e) => {
+                                            e.stopPropagation();
+                                            setDraggingParticipant(null);
+                                            setDragOverParticipantTargetRoomId(null);
+                                          }}
                                           onClick={() => handleQuickJoinMeetingRoom(room)}
                                           title={`${p.name || p.account} (@${p.account})${
                                             p.isScreenSharing ? ' · Đang chia sẻ màn hình' : ''
-                                          }${p.isMuted ? ' · Đang tắt mic' : ''}`}
-                                          className="w-full h-[26px] px-1.5 rounded-[6px] flex items-center justify-between gap-1.5 hover:bg-[rgba(73,82,106,0.05)] dark:hover:bg-[#292A2D] transition cursor-pointer text-left"
+                                          }${p.isMuted ? ' · Đang tắt mic' : ''}${
+                                            canDragThisParticipant
+                                              ? ' · Kéo sang phòng khác để chuyển'
+                                              : ''
+                                          }`}
+                                          className={`w-full h-[26px] px-1.5 rounded-[6px] flex items-center justify-between gap-1.5 hover:bg-[rgba(73,82,106,0.05)] dark:hover:bg-[#292A2D] transition text-left ${
+                                            canDragThisParticipant
+                                              ? 'cursor-grab active:cursor-grabbing'
+                                              : 'cursor-pointer'
+                                          } ${isDraggingThisParticipant ? 'opacity-40' : ''}`}
                                         >
                                           <div className="flex items-center gap-2 min-w-0">
                                             <div
