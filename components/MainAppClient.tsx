@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback } from 'react';
+import dynamic from 'next/dynamic';
 import { AppProvider, useApp } from '../context/AppContext';
 import { MeetingProvider } from '../context/MeetingContext';
 import { CatCursorProvider } from './cat-cursor/CatCursorProvider';
@@ -9,16 +10,6 @@ import { Header, MainSectionType, UserSubTabType } from './Header';
 import { Sidebar } from './Sidebar';
 import { SahoToaster } from './common/SahoToast';
 import { WorkScheduleTable } from './WorkScheduleTable';
-import { MilestonesView } from './MilestonesView';
-import { TicketsView } from './TicketsView';
-import { KanbanBoard } from './KanbanBoard';
-import { AwardLeaderboard } from './AwardLeaderboard';
-import { WorkHistoryView } from './WorkHistoryView';
-import { TrashView } from './TrashView';
-import { NextWeekDefineView } from './NextWeekDefineView';
-import { UserManagementView } from './UserManagementView';
-import { ResourceManagerView } from './ResourceManagerView';
-import { MeetingsView } from './MeetingsView';
 import { FloatingMeetingBar } from './FloatingMeetingBar';
 import { TodayMeetingBanner } from './TodayMeetingBanner';
 import { GlobalSearchModal, GlobalSearchFilter, openGlobalSearch } from './GlobalSearchModal';
@@ -35,7 +26,86 @@ import {
   hasSeenCurrentWhatsNew,
   markCurrentWhatsNewSeen,
 } from './WhatsNewModal';
-import { AIAssistantDrawer } from './AIAssistantDrawer';
+
+const TabLoadingFallback: React.FC = () => (
+  <div className="flex items-center justify-center min-h-[260px] rounded-[12px] bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800">
+    <div className="flex items-center gap-2.5 text-xs font-medium text-[#838899] dark:text-slate-400">
+      <div className="w-4 h-4 rounded-full border-2 border-[#1890FF] border-t-transparent animate-spin" />
+      <span>Đang tải...</span>
+    </div>
+  </div>
+);
+
+const MilestonesView = dynamic(
+  () => import('./MilestonesView').then((m) => ({ default: m.MilestonesView })),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const TicketsView = dynamic(
+  () => import('./TicketsView').then((m) => ({ default: m.TicketsView })),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const KanbanBoard = dynamic(
+  () => import('./KanbanBoard').then((m) => ({ default: m.KanbanBoard })),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const AwardLeaderboard = dynamic(
+  () => import('./AwardLeaderboard').then((m) => ({ default: m.AwardLeaderboard })),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const WorkHistoryView = dynamic(
+  () => import('./WorkHistoryView').then((m) => ({ default: m.WorkHistoryView })),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const TrashView = dynamic(
+  () => import('./TrashView').then((m) => ({ default: m.TrashView })),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const NextWeekDefineView = dynamic(
+  () => import('./NextWeekDefineView').then((m) => ({ default: m.NextWeekDefineView })),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const UserManagementView = dynamic(
+  () => import('./UserManagementView').then((m) => ({ default: m.UserManagementView })),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const ResourceManagerView = dynamic(
+  () => import('./ResourceManagerView').then((m) => ({ default: m.ResourceManagerView })),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const MeetingsView = dynamic(
+  () => import('./MeetingsView').then((m) => ({ default: m.MeetingsView })),
+  { ssr: false, loading: () => <TabLoadingFallback /> }
+);
+const AIAssistantDrawer = dynamic(
+  () => import('./AIAssistantDrawer').then((m) => ({ default: m.AIAssistantDrawer })),
+  { ssr: false }
+);
+
+const KeepAliveTab = React.memo(
+  function KeepAliveTab({
+    isActive,
+    children,
+  }: {
+    isActive: boolean;
+    children: React.ReactNode;
+  }) {
+    return <div className={isActive ? 'block' : 'hidden'}>{children}</div>;
+  },
+  (prev, next) => !prev.isActive && !next.isActive
+);
+
+const FrozenWhenClosed = React.memo(
+  function FrozenWhenClosed({
+    isOpen: _isOpen,
+    children,
+  }: {
+    isOpen: boolean;
+    children: React.ReactNode;
+  }) {
+    return <>{children}</>;
+  },
+  (prev, next) => !prev.isOpen && !next.isOpen
+);
 import { NewFeatureTourBanner } from './common/NewFeatureTourBanner';
 import { Task } from '../types/task';
 import {
@@ -110,7 +180,7 @@ function getInitialAwardsSubTab(): 'LEADERBOARD' | 'BONUS_MINUS' {
 }
 
 function MainApp() {
-  const { authSession, isAuthHandoffInProgress, tasks, weeklyArchives, hasPermission } = useApp();
+  const { authSession, isAuthHandoffInProgress, tasks, weeklyArchives, hasPermission, isUserAllowedAI } = useApp();
   const canUseMeetingsForSession = hasPermission('meeting_access', authSession);
   const canUseMeetingsRef = React.useRef(canUseMeetingsForSession);
   canUseMeetingsRef.current = canUseMeetingsForSession;
@@ -128,7 +198,9 @@ function MainApp() {
     return 'USERS';
   };
   const effectiveUserSubTab: UserSubTabType = resolveAllowedUserSubTab(activeUserSubTab);
-  const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set([getInitialTaskTab()]));
+  const [scheduleWarm, setScheduleWarm] = useState<boolean>(
+    () => getInitialMainSection() === 'tasks' && getInitialTaskTab() === 'schedule'
+  );
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       try {
@@ -154,13 +226,12 @@ function MainApp() {
   };
 
   useEffect(() => {
-    setVisitedTabs((prev) => {
-      if (prev.has(activeTaskTab)) return prev;
-      const next = new Set(prev);
-      next.add(activeTaskTab);
-      return next;
-    });
-  }, [activeTaskTab]);
+    if (activeMainSection !== 'tasks') {
+      setScheduleWarm(false);
+    } else if (activeTaskTab === 'schedule') {
+      setScheduleWarm(true);
+    }
+  }, [activeMainSection, activeTaskTab]);
 
   const [selectedTaskForEdit, setSelectedTaskForEdit] = useState<Task | null>(null);
   const [selectedTaskForDetail, setSelectedTaskForDetail] = useState<Task | null>(null);
@@ -220,22 +291,25 @@ function MainApp() {
     return () => clearTimeout(timer);
   }, [isAuthenticatedWorkspaceReady]);
 
-  const handleOpenTaskModal = (
-    task?: Task,
-    defaultWeek?: number,
-    defaultAssignee?: string,
-    defaultRole?: string,
-    initialSubtaskParent?: Task,
-    defaultMilestoneId?: string
-  ) => {
-    setSelectedTaskForEdit(task || null);
-    setTaskModalDefaultWeek(defaultWeek);
-    setTaskModalDefaultAssignee(defaultAssignee);
-    setTaskModalDefaultRole(defaultRole);
-    setTaskModalDefaultMilestoneId(defaultMilestoneId);
-    setTaskModalInitialSubtaskParent(initialSubtaskParent || null);
-    setIsTaskModalOpen(true);
-  };
+  const handleOpenTaskModal = useCallback(
+    (
+      task?: Task,
+      defaultWeek?: number,
+      defaultAssignee?: string,
+      defaultRole?: string,
+      initialSubtaskParent?: Task,
+      defaultMilestoneId?: string
+    ) => {
+      setSelectedTaskForEdit(task || null);
+      setTaskModalDefaultWeek(defaultWeek);
+      setTaskModalDefaultAssignee(defaultAssignee);
+      setTaskModalDefaultRole(defaultRole);
+      setTaskModalDefaultMilestoneId(defaultMilestoneId);
+      setTaskModalInitialSubtaskParent(initialSubtaskParent || null);
+      setIsTaskModalOpen(true);
+    },
+    []
+  );
 
   // Đóng modal khi tour hướng dẫn được khởi động
   useEffect(() => {
@@ -816,63 +890,49 @@ function MainApp() {
               {/* MAIN SECTION 1: TASK MANAGEMENT */}
               {activeMainSection === 'tasks' && (
                 <div>
-                  {visitedTabs.has('schedule') && (
-                    <div className={activeTaskTab === 'schedule' ? 'block' : 'hidden'}>
+                  {(scheduleWarm || activeTaskTab === 'schedule') && (
+                    <KeepAliveTab isActive={activeTaskTab === 'schedule'}>
                       <WorkScheduleTable
                         onOpenTaskModal={handleOpenTaskModal}
                         isActive={activeMainSection === 'tasks' && activeTaskTab === 'schedule'}
                       />
-                    </div>
+                    </KeepAliveTab>
                   )}
-                  {visitedTabs.has('milestones') && (
-                    <div className={activeTaskTab === 'milestones' ? 'block' : 'hidden'}>
-                      <MilestonesView
-                        isActive={activeMainSection === 'tasks' && activeTaskTab === 'milestones'}
-                      />
-                    </div>
+                  {activeTaskTab === 'milestones' && (
+                    <MilestonesView
+                      isActive={activeMainSection === 'tasks' && activeTaskTab === 'milestones'}
+                    />
                   )}
-                  {visitedTabs.has('tickets') && (
-                    <div className={activeTaskTab === 'tickets' ? 'block' : 'hidden'}>
-                      <TicketsView
-                        initialSelectedTicketId={selectedTicketIdForView}
-                        onClearInitialTicketId={() => setSelectedTicketIdForView(null)}
-                        isActive={activeMainSection === 'tasks' && activeTaskTab === 'tickets'}
-                      />
-                    </div>
+                  {activeTaskTab === 'tickets' && (
+                    <TicketsView
+                      initialSelectedTicketId={selectedTicketIdForView}
+                      onClearInitialTicketId={() => setSelectedTicketIdForView(null)}
+                      isActive={activeMainSection === 'tasks' && activeTaskTab === 'tickets'}
+                    />
                   )}
-                  {visitedTabs.has('nextweek') && (
-                    <div className={activeTaskTab === 'nextweek' ? 'block' : 'hidden'}>
-                      <NextWeekDefineView onOpenTaskModal={handleOpenTaskModal} />
-                    </div>
+                  {activeTaskTab === 'nextweek' && (
+                    <NextWeekDefineView onOpenTaskModal={handleOpenTaskModal} />
                   )}
-                  {visitedTabs.has('kanban') && (
-                    <div className={activeTaskTab === 'kanban' ? 'block' : 'hidden'}>
-                      <KanbanBoard onOpenTaskModal={handleOpenTaskModal} />
-                    </div>
+                  {activeTaskTab === 'kanban' && (
+                    <KanbanBoard onOpenTaskModal={handleOpenTaskModal} />
                   )}
-                  {visitedTabs.has('awards') && (
-                    <div className={activeTaskTab === 'awards' ? 'block' : 'hidden'}>
-                      <AwardLeaderboard
-                        isActive={activeMainSection === 'tasks' && activeTaskTab === 'awards'}
-                        activeSubTab={activeAwardsSubTab}
-                        onChangeSubTab={handleSetAwardsSubTab}
-                      />
-                    </div>
+                  {activeTaskTab === 'awards' && (
+                    <AwardLeaderboard
+                      isActive={activeMainSection === 'tasks' && activeTaskTab === 'awards'}
+                      activeSubTab={activeAwardsSubTab}
+                      onChangeSubTab={handleSetAwardsSubTab}
+                    />
                   )}
-                  {visitedTabs.has('history') && (
-                    <div className={activeTaskTab === 'history' ? 'block' : 'hidden'}>
-                      <WorkHistoryView
-                        onOpenTaskModal={handleOpenTaskModal}
-                        isActive={activeTaskTab === 'history'}
-                      />
-                    </div>
+                  {activeTaskTab === 'history' && (
+                    <WorkHistoryView
+                      onOpenTaskModal={handleOpenTaskModal}
+                      isActive={activeTaskTab === 'history'}
+                    />
                   )}
-                  {visitedTabs.has('trash') && (
-                    <div className={activeTaskTab === 'trash' ? 'block' : 'hidden'}>
-                      <TrashView
-                        isActive={activeMainSection === 'tasks' && activeTaskTab === 'trash'}
-                      />
-                    </div>
+                  {activeTaskTab === 'trash' && (
+                    <TrashView
+                      isActive={activeMainSection === 'tasks' && activeTaskTab === 'trash'}
+                    />
                   )}
                 </div>
               )}
@@ -925,77 +985,85 @@ function MainApp() {
           <ScrollToTopButton />
 
           {/* Task Creation / Edit Modal */}
-          <TaskModal
-            task={selectedTaskForEdit}
-            isOpen={isTaskModalOpen}
-            defaultWeek={taskModalDefaultWeek}
-            defaultAssignee={taskModalDefaultAssignee}
-            initialRole={taskModalDefaultRole}
-            initialMilestoneId={taskModalDefaultMilestoneId}
-            initialSubtaskParent={taskModalInitialSubtaskParent}
-            onOpenReport={(t) => {
-              setIsTaskModalOpen(false);
-              setSelectedTaskForEdit(null);
-              setReportingTask(t);
-            }}
-            onOpenCreateSubtask={(parent) => {
-              handleOpenTaskModal(undefined, parent.weekNumber, undefined, parent.role, parent);
-            }}
-            onSelectTaskToEdit={(st) => {
-              handleOpenTaskModal(st);
-            }}
-            onClose={() => {
-              setIsTaskModalOpen(false);
-              setSelectedTaskForEdit(null);
-              setTaskModalDefaultWeek(undefined);
-              setTaskModalDefaultAssignee(undefined);
-              setTaskModalDefaultRole(undefined);
-              setTaskModalDefaultMilestoneId(undefined);
-              setTaskModalInitialSubtaskParent(null);
-            }}
-          />
+          <FrozenWhenClosed isOpen={isTaskModalOpen}>
+            <TaskModal
+              task={selectedTaskForEdit}
+              isOpen={isTaskModalOpen}
+              defaultWeek={taskModalDefaultWeek}
+              defaultAssignee={taskModalDefaultAssignee}
+              initialRole={taskModalDefaultRole}
+              initialMilestoneId={taskModalDefaultMilestoneId}
+              initialSubtaskParent={taskModalInitialSubtaskParent}
+              onOpenReport={(t) => {
+                setIsTaskModalOpen(false);
+                setSelectedTaskForEdit(null);
+                setReportingTask(t);
+              }}
+              onOpenCreateSubtask={(parent) => {
+                handleOpenTaskModal(undefined, parent.weekNumber, undefined, parent.role, parent);
+              }}
+              onSelectTaskToEdit={(st) => {
+                handleOpenTaskModal(st);
+              }}
+              onClose={() => {
+                setIsTaskModalOpen(false);
+                setSelectedTaskForEdit(null);
+                setTaskModalDefaultWeek(undefined);
+                setTaskModalDefaultAssignee(undefined);
+                setTaskModalDefaultRole(undefined);
+                setTaskModalDefaultMilestoneId(undefined);
+                setTaskModalInitialSubtaskParent(null);
+              }}
+            />
+          </FrozenWhenClosed>
 
           {/* Task Discussion Modal (from deep-link / popstate) */}
-          <TaskDiscussionModal
-            task={discussingTask}
-            isOpen={!!discussingTask}
-            onClose={() => setDiscussingTask(null)}
-            onOpenFullDetail={(t) => {
-              setDiscussingTask(null);
-              setSelectedTaskForDetail(t);
-            }}
-          />
+          <FrozenWhenClosed isOpen={!!discussingTask}>
+            <TaskDiscussionModal
+              task={discussingTask}
+              isOpen={!!discussingTask}
+              onClose={() => setDiscussingTask(null)}
+              onOpenFullDetail={(t) => {
+                setDiscussingTask(null);
+                setSelectedTaskForDetail(t);
+              }}
+            />
+          </FrozenWhenClosed>
 
           {/* Task Detail Modal (from notifications / details / popstate) */}
-          <TaskDetailModal
-            task={selectedTaskForDetail}
-            isOpen={!!selectedTaskForDetail}
-            onClose={() => setSelectedTaskForDetail(null)}
-            onSelectTask={(t) => setSelectedTaskForDetail(t)}
-            onOpenCreateSubtask={(parent) => {
-              setSelectedTaskForDetail(null);
-              handleOpenTaskModal(undefined, parent.weekNumber, undefined, parent.role, parent);
-            }}
-            onOpenReport={(t) => {
-              setSelectedTaskForDetail(null);
-              setReportingTask(t);
-            }}
-            onEditTask={(taskToEdit) => {
-              setSelectedTaskForDetail(null);
-              handleOpenTaskModal(
-                taskToEdit,
-                taskToEdit.requestedWeekNumber || taskToEdit.weekNumber,
-                taskToEdit.assignmentRequestedBy || taskToEdit.assigneeAccount
-              );
-            }}
-          />
+          <FrozenWhenClosed isOpen={!!selectedTaskForDetail}>
+            <TaskDetailModal
+              task={selectedTaskForDetail}
+              isOpen={!!selectedTaskForDetail}
+              onClose={() => setSelectedTaskForDetail(null)}
+              onSelectTask={(t) => setSelectedTaskForDetail(t)}
+              onOpenCreateSubtask={(parent) => {
+                setSelectedTaskForDetail(null);
+                handleOpenTaskModal(undefined, parent.weekNumber, undefined, parent.role, parent);
+              }}
+              onOpenReport={(t) => {
+                setSelectedTaskForDetail(null);
+                setReportingTask(t);
+              }}
+              onEditTask={(taskToEdit) => {
+                setSelectedTaskForDetail(null);
+                handleOpenTaskModal(
+                  taskToEdit,
+                  taskToEdit.requestedWeekNumber || taskToEdit.weekNumber,
+                  taskToEdit.assignmentRequestedBy || taskToEdit.assigneeAccount
+                );
+              }}
+            />
+          </FrozenWhenClosed>
 
           {/* Weekly Report Modal */}
-          <WeeklyReportModal
-            task={reportingTask}
-            isOpen={!!reportingTask}
-            onClose={() => setReportingTask(null)}
-          />
+          <FrozenWhenClosed isOpen={!!reportingTask}>
+            <WeeklyReportModal
+              task={reportingTask}
+              isOpen={!!reportingTask}
+              onClose={() => setReportingTask(null)}
+            />
+          </FrozenWhenClosed>
 
           {/* What's New Release Highlights Modal (strictly inside authenticated workspace, auto-opens once per version) */}
           {isAuthenticatedWorkspaceReady && (
@@ -1056,8 +1124,8 @@ function MainApp() {
       {/* Floating New Feature Tour Announcement Banner (Tạm thời ẩn theo yêu cầu) */}
       {/* <NewFeatureTourBanner setActiveTaskTab={handleSetActiveTaskTab} /> */}
 
-      {/* Floating AI Project Intelligence Assistant (Admin/Leader) */}
-      <AIAssistantDrawer />
+      {/* Floating AI Project Intelligence Assistant (Admin/Leader — lazy-loaded only for permitted users) */}
+      {authSession && isUserAllowedAI(authSession, 'assistant') && <AIAssistantDrawer />}
 
       {/* Global Saho Toast Portal */}
       <SahoToaster />

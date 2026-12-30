@@ -173,7 +173,13 @@ interface MilestonesViewProps {
   isActive?: boolean;
 }
 
-export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true }) => {
+const filterVisibleRootTasks = (list: Task[]): Task[] => {
+  if (list.length === 0) return list;
+  const ids = new Set(list.map((p) => p.id));
+  return list.filter((t) => !t.subtaskParentId || !ids.has(t.subtaskParentId));
+};
+
+const MilestonesViewInner: React.FC<MilestonesViewProps> = ({ isActive = true }) => {
   const {
     milestones,
     addMilestone,
@@ -877,32 +883,42 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
     });
   };
 
+  const milestoneTasksByIdMap = useMemo(() => {
+    const grouped = new Map<string, Task[]>();
+    tasks.forEach((t) => {
+      if ((t.weekNumber !== undefined && t.weekNumber < 95) || !t.milestoneId) return;
+      if (!isTaskRoleMatch(t.role) || !isTaskAssigneeMatch(t) || !isTaskSearchMatch(t)) return;
+      const list = grouped.get(t.milestoneId);
+      if (list) list.push(t);
+      else grouped.set(t.milestoneId, [t]);
+    });
+    const deduped = new Map<string, Task[]>();
+    grouped.forEach((list, msId) => {
+      deduped.set(msId, deduplicateTasksForMilestoneView(list));
+    });
+    return deduped;
+  }, [tasks, adminSelectedRole, roles, assigneeFilter, searchQuery, subtasksByParentIdMap]);
+
   // Filtered milestones and adhoc tasks (strictly from Week 95 onwards for active operational views)
   const filteredMilestones = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return milestones
       .filter((ms) => {
         if (!isMilestoneRoleMatch(ms)) return false;
-        if (!searchQuery.trim()) return true;
-        const q = searchQuery.trim().toLowerCase();
+        if (!q) return true;
         if (ms.title.toLowerCase().includes(q)) return true;
-        return tasks.some(
-          (t) =>
-            (t.weekNumber === undefined || t.weekNumber >= 95) &&
-            t.milestoneId === ms.id &&
-            isTaskRoleMatch(t.role) &&
-            isTaskAssigneeMatch(t) &&
-            isTaskSearchMatch(t)
-        );
+        return (milestoneTasksByIdMap.get(ms.id)?.length || 0) > 0;
       })
       .sort((a, b) => (a.order || 0) - (b.order || 0));
-  }, [milestones, searchQuery, tasks, roles, adminSelectedRole, assigneeFilter, subtasksByParentIdMap]);
+  }, [milestones, searchQuery, roles, adminSelectedRole, milestoneTasksByIdMap]);
 
   const filteredAdhocTasks = useMemo(() => {
+    const milestoneIdSet = new Set(milestones.map((m) => m.id));
     return deduplicateTasksForMilestoneView(
       tasks.filter(
         (t) =>
           (t.weekNumber === undefined || t.weekNumber >= 95) &&
-          (!t.milestoneId || !milestones.some((m) => m.id === t.milestoneId)) &&
+          (!t.milestoneId || !milestoneIdSet.has(t.milestoneId)) &&
           isTaskRoleMatch(t.role) &&
           isTaskAssigneeMatch(t) &&
           isTaskSearchMatch(t)
@@ -2413,16 +2429,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
             filteredMilestones.map((ms, index) => {
               const msOrderNumber = index + 1;
               const displayTitle = formatMilestoneTitle(ms.title, msOrderNumber);
-              const msTasksAll = deduplicateTasksForMilestoneView(
-                tasks.filter(
-                  (t) =>
-                    (t.weekNumber === undefined || t.weekNumber >= 95) &&
-                    t.milestoneId === ms.id &&
-                    isTaskRoleMatch(t.role) &&
-                    isTaskAssigneeMatch(t) &&
-                    isTaskSearchMatch(t)
-                )
-              );
+              const msTasksAll = milestoneTasksByIdMap.get(ms.id) || [];
               const activeMsTasks = sortActiveTasks(msTasksAll.filter((t) => !isTaskDoneInMilestone(t)));
               const doneMsTasks = msTasksAll.filter((t) => isTaskDoneInMilestone(t));
 
@@ -2437,9 +2444,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
               const visibleDeliverables = isDeliverableExpanded ? deliverableItems : deliverableItems.slice(0, 4);
               const hasMoreDeliverables = deliverableItems.length > 4;
               const deadlineInfo = formatDeadlineBadge(ms.deadline || ms.targetDate);
-              const visibleActiveRootTasks = activeMsTasks.filter(
-                (t) => !t.subtaskParentId || !activeMsTasks.some((p) => p.id === t.subtaskParentId)
-              );
+              const visibleActiveRootTasks = filterVisibleRootTasks(activeMsTasks);
 
               return (
                 <div
@@ -2793,8 +2798,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
 
                           {!isDoneCollapsed && (
                             <div className="divide-y divide-[#E8E9EF]/70 dark:divide-slate-800 bg-white dark:bg-slate-900 border-t border-[#E8E9EF] dark:border-slate-800">
-                              {doneMsTasks
-                                .filter((t) => !t.subtaskParentId || !doneMsTasks.some((p) => p.id === t.subtaskParentId))
+                              {filterVisibleRootTasks(doneMsTasks)
                                 .map((t, idx) => renderTaskRow(t, idx, true, ms.id))}
                             </div>
                           )}
@@ -2819,9 +2823,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
             ? Math.round((adhocDoneTasks.length / filteredAdhocTasks.length) * 100)
             : 0;
         const adhocTotalEffort = roundEffortStat(filteredAdhocTasks.reduce((acc, t) => acc + (t.estimatedEffort || 0), 0));
-        const visibleAdhocActiveRoot = adhocActiveTasks.filter(
-          (t) => !t.subtaskParentId || !adhocActiveTasks.some((p) => p.id === t.subtaskParentId)
-        );
+        const visibleAdhocActiveRoot = filterVisibleRootTasks(adhocActiveTasks);
 
         return (
           <div className="bg-white dark:bg-slate-900 border border-[#E8E9EF] dark:border-slate-800 rounded-[12px] overflow-hidden shadow-[0_1px_2px_rgba(29,32,42,0.03)] tab-content-animate">
@@ -3022,8 +3024,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
 
                     {!isAdhocDoneCollapsed && (
                       <div className="divide-y divide-[#E8E9EF]/70 dark:divide-slate-800 bg-white dark:bg-slate-900 border-t border-[#E8E9EF] dark:border-slate-800">
-                        {adhocDoneTasks
-                          .filter((t) => !t.subtaskParentId || !adhocDoneTasks.some((p) => p.id === t.subtaskParentId))
+                        {filterVisibleRootTasks(adhocDoneTasks)
                           .map((t, idx) => renderTaskRow(t, idx, true))}
                       </div>
                     )}
@@ -3111,7 +3112,7 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
 
       {/* Task Creation & Edit Modal with Strict Synchronization */}
       <TaskModal
-        key={`${targetMilestoneId}-${editingTask?.id || 'new'}-${modalInitialRole || 'def'}-${modalDefaultAssignee || 'none'}-${parentTaskForSubtask?.id || 'nosub'}-${isTaskModalOpen}`}
+        key={`${targetMilestoneId}-${editingTask?.id || 'new'}-${modalInitialRole || 'def'}-${modalDefaultAssignee || 'none'}-${parentTaskForSubtask?.id || 'nosub'}`}
         task={editingTask}
         isOpen={isTaskModalOpen}
         initialMilestoneId={targetMilestoneId}
@@ -3146,3 +3147,5 @@ export const MilestonesView: React.FC<MilestonesViewProps> = ({ isActive = true 
     </div>
   );
 };
+
+export const MilestonesView = React.memo(MilestonesViewInner);

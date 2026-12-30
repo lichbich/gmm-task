@@ -494,11 +494,9 @@ html.dark .bg-slate-100 {
 @keyframes modalBackdropIn {
   from {
     opacity: 0;
-    backdrop-filter: blur(0px);
   }
   to {
     opacity: 1;
-    backdrop-filter: blur(10px);
   }
 }
 
@@ -552,10 +550,10 @@ html.modal-scroll-locked {
 /* Smooth modal open & close transitions */
 /* Saho Figma Design System — Modal Frosted Glass Tokens & Surfaces */
 :root {
-  --saho-modal-backdrop: rgba(73, 82, 106, 0.15);
-  --saho-modal-surface: rgba(248, 250, 251, 0.64);
-  --saho-modal-header-bg: rgba(248, 250, 251, 0.30);
-  --saho-modal-footer-bg: rgba(248, 250, 251, 0.38);
+  --saho-modal-backdrop: rgba(29, 32, 42, 0.24);
+  --saho-modal-surface: rgba(248, 250, 251, 0.96);
+  --saho-modal-header-bg: rgba(248, 250, 251, 0.88);
+  --saho-modal-footer-bg: rgba(248, 250, 251, 0.90);
   --saho-modal-border: rgba(255, 255, 255, 0.76);
   --saho-modal-divider: rgba(232, 233, 239, 0.78);
   --saho-modal-close-bg: rgba(248, 250, 251, 0.64);
@@ -593,16 +591,14 @@ html.dark {
 
 .saho-modal-backdrop {
   background-color: var(--saho-modal-backdrop);
-  -webkit-backdrop-filter: blur(25px);
-  backdrop-filter: blur(25px);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
 }
 
 .saho-modal-surface {
   background-color: var(--saho-modal-surface);
   border-color: var(--saho-modal-border);
   box-shadow: var(--saho-modal-shadow);
-  -webkit-backdrop-filter: blur(25px) saturate(140%);
-  backdrop-filter: blur(25px) saturate(140%);
   color: var(--saho-text-primary);
 }
 
@@ -755,25 +751,24 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
 }
 
 .modal-backdrop-transition {
-  transition: opacity 0.22s cubic-bezier(0.16, 1, 0.3, 1), backdrop-filter 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: opacity 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: opacity;
   overscroll-behavior: contain;
 }
 
 .modal-dialog-transition {
-  transition: opacity 0.22s cubic-bezier(0.16, 1, 0.3, 1), transform 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: opacity 0.18s cubic-bezier(0.16, 1, 0.3, 1), transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: opacity, transform;
   overscroll-behavior: contain;
 }
 
 .modal-backdrop-open {
   opacity: 1;
-  -webkit-backdrop-filter: blur(25px);
-  backdrop-filter: blur(25px);
   pointer-events: auto;
 }
 
 .modal-backdrop-closed {
   opacity: 0;
-  backdrop-filter: blur(0px);
   pointer-events: none;
 }
 
@@ -818,8 +813,10 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
    SMOOTH MOBILE BOTTOMSHEET & MODAL TRANSITIONS (APPLE CUBIC-BEZIER)
    ========================================================================== */
 .bottomsheet-backdrop-transition {
-  transition: opacity 0.28s cubic-bezier(0.16, 1, 0.3, 1), backdrop-filter 0.28s cubic-bezier(0.16, 1, 0.3, 1);
-  will-change: opacity, backdrop-filter;
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  transition: opacity 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: opacity;
 }
 
 .bottomsheet-dialog-transition {
@@ -829,13 +826,11 @@ html.dark .saho-modal-btn-secondary:hover:not(:disabled) {
 
 .bottomsheet-backdrop-open {
   opacity: 1;
-  backdrop-filter: blur(8px);
   pointer-events: auto;
 }
 
 .bottomsheet-backdrop-closed {
   opacity: 0;
-  backdrop-filter: blur(0px);
   pointer-events: none;
 }
 

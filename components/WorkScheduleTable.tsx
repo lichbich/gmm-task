@@ -23,7 +23,7 @@ import { WeeklyReportModal } from './WeeklyReportModal';
 import { TaskDetailModal } from './TaskDetailModal';
 import { TaskDiscussionModal } from './TaskDiscussionModal';
 import { TicketDetailModal } from './TicketDetailModal';
-import { calculateTaskAccumulatedEffort, getTaskForWeekView, roundEffortStat } from '../lib/taskEffortHelper';
+import { buildFinalizedWeekMeta, calculateTaskAccumulatedEffort, getTaskForWeekView, roundEffortStat } from '../lib/taskEffortHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
 import { resolveTaskDisplayRole } from '../lib/taskPrefixHelper';
 import {
@@ -91,7 +91,7 @@ interface WorkScheduleTableProps {
   isActive?: boolean;
 }
 
-export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
+const WorkScheduleTableInner: React.FC<WorkScheduleTableProps> = ({
   onOpenTaskModal,
   isActive = true,
 }) => {
@@ -485,13 +485,18 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     return { byId, byTaskId };
   }, [tickets]);
 
+  const finalizedWeekMeta = useMemo(
+    () => buildFinalizedWeekMeta(weeklyArchives),
+    [weeklyArchives]
+  );
+
   const accumulatedEffortMap = useMemo(() => {
     const map = new Map<string, ReturnType<typeof calculateTaskAccumulatedEffort>>();
     tasks.forEach((t) => {
-      map.set(t.id, calculateTaskAccumulatedEffort(t, tasks, weeklyArchives));
+      map.set(t.id, calculateTaskAccumulatedEffort(t, tasks, weeklyArchives, finalizedWeekMeta));
     });
     return map;
-  }, [tasks, weeklyArchives]);
+  }, [tasks, weeklyArchives, finalizedWeekMeta]);
 
   // Precompute unassigned members and unassigned tasks for all roles in selectedWeek & selectedYear
   const roleUnassignedDataMap = useMemo(() => {
@@ -1146,30 +1151,33 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     }, 40);
   }, []);
 
-  const totalEstimatedEffort = roundEffortStat(
-    filteredTasks.reduce((acc, t) => {
-      const hasSubtasksInFiltered = filteredTasks.some((st) => st.subtaskParentId === t.id);
-      if (hasSubtasksInFiltered) return acc;
-      if (subTab === 'MY_TASKS' && currentUser?.account) {
-        const isPrimary = t.assigneeAccount?.toLowerCase() === currentUser.account.toLowerCase();
-        if (!isPrimary) {
-          return acc + getMemberTaskEffort(t, currentUser.account);
-        }
-      }
-      return acc + (t.estimatedEffort || 0);
-    }, 0)
-  );
+  const { totalEstimatedEffort, totalActualEffort } = useMemo(() => {
+    const parentIdsInFiltered = new Set<string>();
+    filteredTasks.forEach((st) => {
+      if (st.subtaskParentId) parentIdsInFiltered.add(st.subtaskParentId);
+    });
+    let estSum = 0;
+    let actSum = 0;
+    const myAccLower = currentUser?.account?.toLowerCase() || '';
+    const isMyTasks = subTab === 'MY_TASKS' && Boolean(myAccLower);
 
-  const totalActualEffort = roundEffortStat(
-    filteredTasks.reduce((acc, t) => {
-      const hasSubtasksInFiltered = filteredTasks.some((st) => st.subtaskParentId === t.id);
-      if (hasSubtasksInFiltered) return acc;
-      if (subTab === 'MY_TASKS' && currentUser?.account) {
-        return acc + getMemberTaskEffort(t, currentUser.account);
+    filteredTasks.forEach((t) => {
+      if (parentIdsInFiltered.has(t.id)) return;
+      if (isMyTasks) {
+        const isPrimary = t.assigneeAccount?.toLowerCase() === myAccLower;
+        estSum += isPrimary ? t.estimatedEffort || 0 : getMemberTaskEffort(t, currentUser!.account);
+        actSum += getMemberTaskEffort(t, currentUser!.account);
+      } else {
+        estSum += t.estimatedEffort || 0;
+        actSum += t.actualEffort || 0;
       }
-      return acc + (t.actualEffort || 0);
-    }, 0)
-  );
+    });
+
+    return {
+      totalEstimatedEffort: roundEffortStat(estSum),
+      totalActualEffort: roundEffortStat(actSum),
+    };
+  }, [filteredTasks, subTab, currentUser]);
 
   // Single-source precomputed data for Desktop Table, Mobile Cards, and STT numbering
   const preparedScheduleData = useMemo(() => {
@@ -1484,7 +1492,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     const effStatus = parentMetrics
       ? parentMetrics.status
       : getEffectiveTaskStatus(t);
-    const accEffort = accumulatedEffortMap.get(t.id) || calculateTaskAccumulatedEffort(t, tasks, weeklyArchives);
+    const accEffort = accumulatedEffortMap.get(t.id) || calculateTaskAccumulatedEffort(t, tasks, weeklyArchives, finalizedWeekMeta);
     const displayEst = parentMetrics
       ? parentMetrics.totalEstimatedEffort
       : (t.estimatedEffort ?? 0);
@@ -2068,7 +2076,7 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     const effStatus = parentMetrics
       ? parentMetrics.status
       : getEffectiveTaskStatus(t);
-    const accEffort = accumulatedEffortMap.get(t.id) || calculateTaskAccumulatedEffort(t, tasks, weeklyArchives);
+    const accEffort = accumulatedEffortMap.get(t.id) || calculateTaskAccumulatedEffort(t, tasks, weeklyArchives, finalizedWeekMeta);
     const displayEst = parentMetrics
       ? parentMetrics.totalEstimatedEffort
       : (t.estimatedEffort ?? 0);
@@ -3358,3 +3366,5 @@ export const WorkScheduleTable: React.FC<WorkScheduleTableProps> = ({
     </div>
   );
 };
+
+export const WorkScheduleTable = React.memo(WorkScheduleTableInner);

@@ -10,7 +10,7 @@ import { TaskShareButton } from './common/TaskShareButton';
 import { TaskSupportersBadge } from './common/TaskSupportersBadge';
 import { FormattedTaskTitle } from './common/FormattedTaskTitle';
 import { stripMarkdownForSearch } from '../lib/textFormattingHelper';
-import { calculateTaskAccumulatedEffort, getTaskForWeekView, getWeeklyHistoryKey, normalizeActivityLogsList, roundEffortStat } from '../lib/taskEffortHelper';
+import { buildFinalizedWeekMeta, calculateTaskAccumulatedEffort, getTaskForWeekView, getWeeklyHistoryKey, normalizeActivityLogsList, roundEffortStat } from '../lib/taskEffortHelper';
 import { getEffectiveTaskCode } from '../lib/taskCodeHelper';
 import { resolveTaskDisplayRole } from '../lib/taskPrefixHelper';
 import { readUrlFilterParam, useSyncFilterUrl } from '../lib/sahoUrl';
@@ -137,7 +137,7 @@ export const getWeekDeadline = (weekNo: number, year: number = 2026): Date => {
   return deadline;
 };
 
-export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
+const WorkHistoryViewInner: React.FC<WorkHistoryViewProps> = ({
   onOpenTaskModal,
   isActive = true,
 }) => {
@@ -178,17 +178,47 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
   const [viewingDetailTask, setViewingDetailTask] = useState<Task | null>(null);
   const [viewingTicket, setViewingTicket] = useState<Ticket | null>(null);
   const [discussingTask, setDiscussingTask] = useState<Task | null>(null);
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
+
+  React.useEffect(() => {
+    const updateViewport = () => setIsDesktopViewport(window.innerWidth >= 768);
+    updateViewport();
+    window.addEventListener('resize', updateViewport);
+    return () => window.removeEventListener('resize', updateViewport);
+  }, []);
+
+  const milestoneByIdMap = React.useMemo(() => {
+    const map = new Map<string, (typeof milestones)[number]>();
+    milestones.forEach((m) => map.set(m.id, m));
+    return map;
+  }, [milestones]);
+
+  const ticketLookup = React.useMemo(() => {
+    const byId = new Map<string, Ticket>();
+    const byTaskId = new Map<string, Ticket>();
+    tickets.forEach((tk) => {
+      byId.set(tk.id, tk);
+      if (tk.createdTaskId) byTaskId.set(tk.createdTaskId, tk);
+    });
+    return { byId, byTaskId };
+  }, [tickets]);
+
+  const finalizedWeekMeta = React.useMemo(
+    () => buildFinalizedWeekMeta(weeklyArchives),
+    [weeklyArchives]
+  );
 
   const getLinkedTicket = (t: Task): Ticket | undefined => {
     if (t.ticketId) {
-      const found = tickets.find((tk) => tk.id === t.ticketId);
+      const found = ticketLookup.byId.get(t.ticketId);
       if (found) return found;
     }
+    const byCreated = ticketLookup.byTaskId.get(t.id);
+    if (byCreated) return byCreated;
     return tickets.find(
-      (tk) =>
-        (tk.createdTaskId && tk.createdTaskId === t.id) ||
-        (tk.code && t.title && (t.title.includes(`[${tk.code}]`) || t.title.includes(tk.code))) ||
-        (t.ticketId && tk.id === t.ticketId)
+      (tk) => tk.code && t.title && (t.title.includes(`[${tk.code}]`) || t.title.includes(tk.code))
     );
   };
 
@@ -641,6 +671,15 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
     });
   }, [archivedTasksSnapshot, roleFilter, memberFilter, searchQuery, userByAccLowerMap, roles]);
 
+  // Precompute accumulated effort once for all currently filtered archived tasks (avoids O(N*A) inside row loops)
+  const archivedAccumulatedEffortMap = React.useMemo(() => {
+    const map = new Map<string, ReturnType<typeof calculateTaskAccumulatedEffort>>();
+    filteredArchivedTasks.forEach((t) => {
+      map.set(t.id, calculateTaskAccumulatedEffort(t, tasks, weeklyArchives, finalizedWeekMeta));
+    });
+    return map;
+  }, [filteredArchivedTasks, tasks, weeklyArchives, finalizedWeekMeta]);
+
   // Group filtered archived tasks strictly by each task's prefix/canonical role
   const tasksByRole = React.useMemo(() => {
     const roleMap = new Map<string, Task[]>();
@@ -909,8 +948,9 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
               </div>
             ) : (
               <>
-                {/* DESKTOP VIEW: Table */}
-                <div className="hidden md:block overflow-x-auto">
+                {/* DESKTOP VIEW: Table (mounted only on md+ viewports) */}
+                {isDesktopViewport && (
+                <div className="overflow-x-auto">
                   <table className="w-full text-left text-[13px] border-collapse">
                     <thead>
                       <tr className="h-[40px] bg-[rgba(73,82,106,0.03)] dark:bg-slate-800/80 border-b border-[#E8E9EF] dark:border-slate-700 text-[12px] font-semibold text-[#838899] uppercase tracking-wide">
@@ -1044,12 +1084,16 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                                 {[...accTasks].sort(sortByPriority).map((t) => {
                                   runningStt++;
                                   const displayIdx = runningStt;
-                                  const milestone = milestones.find((m) => m.id === t.milestoneId);
+                                  const milestone = t.milestoneId ? milestoneByIdMap.get(t.milestoneId) : undefined;
                                   const unreadNotes = hasUnreadNote(t);
                                   const effectiveEffort = t.completionPercentage === 0 ? 0 : getMemberTaskEffort(t, acc || t.assigneeAccount);
-                                  const accEffort = calculateTaskAccumulatedEffort(t, tasks, weeklyArchives);
+                                  const accEffort =
+                                    archivedAccumulatedEffortMap.get(t.id) ||
+                                    calculateTaskAccumulatedEffort(t, tasks, weeklyArchives, finalizedWeekMeta);
                                   const currentAcc = acc || t.assigneeAccount;
-                                  const assigneeUser = users.find((u) => u.account.toLowerCase() === (currentAcc || '').toLowerCase());
+                                  const assigneeUser = currentAcc
+                                    ? userByAccLowerMap.get(currentAcc.trim().toLowerCase())
+                                    : undefined;
 
                                   return (
                                     <tr
@@ -1292,9 +1336,11 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                     </tbody>
                   </table>
                 </div>
+                )}
 
-                {/* MOBILE VIEW: History Cards */}
-                <div className="md:hidden space-y-3 p-3">
+                {/* MOBILE VIEW: History Cards (mounted only on <md viewports) */}
+                {!isDesktopViewport && (
+                <div className="space-y-3 p-3">
                   {(() => {
                     let mobileRunningStt = 0;
                     return tasksByRole.map(([roleCode, roleTasks]) => {
@@ -1411,8 +1457,12 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                                   );
                                 const bonusLabel = formatAwardBonus(assigneeAward);
                                 const effectiveEffort = t.completionPercentage === 0 ? 0 : getMemberTaskEffort(t, currentAcc);
-                                const accEffort = calculateTaskAccumulatedEffort(t, tasks, weeklyArchives);
-                                const assigneeUser = users.find((u) => u.account.toLowerCase() === (currentAcc || '').toLowerCase());
+                                const accEffort =
+                                  archivedAccumulatedEffortMap.get(t.id) ||
+                                  calculateTaskAccumulatedEffort(t, tasks, weeklyArchives, finalizedWeekMeta);
+                                const assigneeUser = currentAcc
+                                  ? userByAccLowerMap.get(currentAcc.trim().toLowerCase())
+                                  : undefined;
 
                                 return (
                                   <div
@@ -1542,6 +1592,7 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
                   });
                 })()}
                 </div>
+                )}
               </>
             )}
             </div>
@@ -1587,3 +1638,5 @@ export const WorkHistoryView: React.FC<WorkHistoryViewProps> = ({
     </div>
   );
 };
+
+export const WorkHistoryView = React.memo(WorkHistoryViewInner);

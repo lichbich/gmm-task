@@ -374,6 +374,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
   }, [liveTask, activeHistoryEntry, isViewingHistoricalWeek]);
 
   const effectiveTaskCode = useMemo(() => {
+    if (!liveTask) return '';
     return getEffectiveTaskCode(liveTask, tasks, milestones, roles);
   }, [liveTask, tasks, milestones, roles]);
 
@@ -398,6 +399,15 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
 
   // Calculate total accumulated effort across all weeks from canonical liveTask
   const accumulatedEffort = useMemo(() => {
+    if (!liveTask) {
+      return {
+        totalEffort: 0,
+        currentWeekEffort: 0,
+        weeklyBreakdown: [],
+        chainTaskCount: 0,
+        hasMultiWeekHistory: false,
+      };
+    }
     return calculateTaskAccumulatedEffort(liveTask, tasks, weeklyArchives);
   }, [liveTask, tasks, weeklyArchives]);
 
@@ -661,6 +671,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
 
   // Build activity logs with fallback for legacy tasks and multi-week history
   const activityLogsList: TaskActivityLog[] = useMemo(() => {
+    if (!liveTask && !task) return [];
     return getTaskChainActivityLogs(liveTask || task, tasks, weeklyArchives);
   }, [liveTask, task, tasks, weeklyArchives]);
 

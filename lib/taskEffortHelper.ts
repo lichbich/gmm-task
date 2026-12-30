@@ -531,6 +531,33 @@ export const consolidateMultiWeekTaskClones = (
   };
 };
 
+export interface FinalizedWeekMeta {
+  finalizedWeekKeys: Set<string>;
+  maxFinalizedSortKey: number;
+}
+
+/**
+ * Precompute finalized week keys once before iterating across many tasks
+ * so `calculateTaskAccumulatedEffort` avoids rebuilding the Set per task.
+ */
+export const buildFinalizedWeekMeta = (
+  archives: WeeklyHistoryArchive[] = []
+): FinalizedWeekMeta => {
+  const finalizedWeekKeys = new Set<string>();
+  let maxFinalizedSortKey = -1;
+  if (archives && archives.length > 0) {
+    archives.forEach((arch) => {
+      if (!arch || !arch.weekNumber) return;
+      const ay = arch.year || 2026;
+      const aw = normalizeWeekNumberForYear(arch.weekNumber, ay);
+      finalizedWeekKeys.add(getWeeklyHistoryKey(aw, ay));
+      const sortKey = ay * 1000 + aw;
+      if (sortKey > maxFinalizedSortKey) maxFinalizedSortKey = sortKey;
+    });
+  }
+  return { finalizedWeekKeys, maxFinalizedSortKey };
+};
+
 /**
  * Calculates total accumulated effort across all weeks for a single unique Task
  * by reading its locked `weeklyHistory` map plus its current active week (if not locked).
@@ -538,7 +565,8 @@ export const consolidateMultiWeekTaskClones = (
 export const calculateTaskAccumulatedEffort = (
   targetTask?: Task | null,
   _allTasks: Task[] = [],
-  _archives: WeeklyHistoryArchive[] = []
+  _archives: WeeklyHistoryArchive[] = [],
+  precomputedMeta?: FinalizedWeekMeta
 ): TaskAccumulatedEffortResult => {
   if (!targetTask) {
     return {
@@ -557,19 +585,9 @@ export const calculateTaskAccumulatedEffort = (
     : undefined;
   const currentWeekKey = targetNormWeek ? getWeeklyHistoryKey(targetNormWeek, targetYear) : '';
 
-  // Build set of genuinely finalized weeks from `weeklyArchives` (only locked once PO closes the week)
-  const finalizedWeekKeys = new Set<string>();
-  let maxFinalizedSortKey = -1;
-  if (_archives && _archives.length > 0) {
-    _archives.forEach((arch) => {
-      if (!arch || !arch.weekNumber) return;
-      const ay = arch.year || 2026;
-      const aw = normalizeWeekNumberForYear(arch.weekNumber, ay);
-      finalizedWeekKeys.add(getWeeklyHistoryKey(aw, ay));
-      const sortKey = ay * 1000 + aw;
-      if (sortKey > maxFinalizedSortKey) maxFinalizedSortKey = sortKey;
-    });
-  }
+  // Reuse precomputed finalized weeks metadata when provided
+  const { finalizedWeekKeys, maxFinalizedSortKey } =
+    precomputedMeta || buildFinalizedWeekMeta(_archives);
 
   // 1. Seed all entries from targetTask.weeklyHistory (only locked if week is actually finalized)
   if (targetTask.weeklyHistory) {

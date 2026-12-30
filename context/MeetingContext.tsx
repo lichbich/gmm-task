@@ -2339,13 +2339,35 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     []
   );
 
-  // Lightweight 15s clock tick so scheduled meetings automatically flip to "in-progress" right at startTime
+  // Adaptive clock tick: 15s while inside a call, 60s (paused when tab hidden) when idle with schedules, none if no schedules
+  const hasAnySchedules = schedules.length > 0;
   useEffect(() => {
     if (!canUseMeetings) return;
-    setScheduleClockNow(Date.now());
-    const id = setInterval(() => setScheduleClockNow(Date.now()), 15_000);
-    return () => clearInterval(id);
-  }, [canUseMeetings]);
+    if (!activeRoomId && !hasAnySchedules) return;
+
+    const tick = () => {
+      if (!activeRoomId && typeof document !== 'undefined' && document.hidden) return;
+      setScheduleClockNow(Date.now());
+    };
+    tick();
+
+    const intervalMs = activeRoomId ? 15_000 : 60_000;
+    const id = setInterval(tick, intervalMs);
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        setScheduleClockNow(Date.now());
+      }
+    };
+    if (!activeRoomId && typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      clearInterval(id);
+      if (!activeRoomId && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
+  }, [canUseMeetings, activeRoomId, hasAnySchedules]);
 
   // Auto-start scheduled meeting strictly at its configured startTime once participants are in the room,
   // and continuously track each attendee's presence duration starting strictly from `active.startMs`

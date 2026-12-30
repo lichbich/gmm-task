@@ -7132,6 +7132,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, [users, authSession]);
 
+  const memoizedWeeklyAwards = useMemo(
+    () => getWeeklyAwardsForWeek(selectedWeek, selectedYear),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedWeek, selectedYear, tasks, users, weeklyArchives, simulatedTime]
+  );
+
   return (
     <AppContext.Provider
       value={{
@@ -7181,7 +7187,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         simulatedTime,
         setSimulatedTime,
         resetSimulatedTime,
-        weeklyAwards: computeWeeklyAwards(),
+        weeklyAwards: memoizedWeeklyAwards,
         getWeeklyAwardsForWeek,
         selectedWeek,
         setSelectedWeek,

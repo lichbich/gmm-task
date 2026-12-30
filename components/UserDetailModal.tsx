@@ -113,6 +113,18 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
 
   const liveUser = (user ? users.find((u) => u.id === user.id) : null) || user;
 
+  // Keep expensive calculations paused when closed while staying active during the 220ms close animation
+  const [isModalMountedOrClosing, setIsModalMountedOrClosing] = useState(isOpen);
+  useEffect(() => {
+    if (isOpen) {
+      setIsModalMountedOrClosing(true);
+      return;
+    }
+    const timer = setTimeout(() => setIsModalMountedOrClosing(false), 250);
+    return () => clearTimeout(timer);
+  }, [isOpen]);
+  const isModalActive = isOpen || isModalMountedOrClosing;
+
   const [activeTab, setActiveTab] = useState<DetailTab>(
     initialEditMode ? 'PERSONAL' : 'OVERVIEW'
   );
@@ -349,19 +361,29 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
 
   const userEffortStats = useMemo(
     () =>
-      calculateUserCumulativeEffortStats({
-        account: liveUser?.account,
-        tasks,
-        weeklyArchives,
-        selectedWeek,
-        selectedYear,
-        getWeeklyAwardsForWeek,
-      }),
-    [liveUser?.account, tasks, weeklyArchives, selectedWeek, selectedYear, getWeeklyAwardsForWeek]
+      isModalActive
+        ? calculateUserCumulativeEffortStats({
+            account: liveUser?.account,
+            tasks,
+            weeklyArchives,
+            selectedWeek,
+            selectedYear,
+            getWeeklyAwardsForWeek,
+          })
+        : {
+            totalEffortCumulative: 0,
+            currentWeekEffort: 0,
+            archivedWeeksEffort: 0,
+            activeTasksCount: 0,
+            completedTasksCount: 0,
+            archivedWeeksCount: 0,
+          },
+    [isModalActive, liveUser?.account, tasks, weeklyArchives, selectedWeek, selectedYear, getWeeklyAwardsForWeek]
   );
 
   // Real weekly archive history for this user (sorted newest -> oldest)
   const userArchivedHistory = useMemo<ProfileArchivedWeekItem[]>(() => {
+    if (!isModalActive) return [];
     const accLower = (liveUser?.account || '').trim().toLowerCase();
     if (!accLower) return [];
     const list: ProfileArchivedWeekItem[] = [];
@@ -382,9 +404,10 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
       if (a.year !== b.year) return b.year - a.year;
       return b.weekNumber - a.weekNumber;
     });
-  }, [weeklyArchives, liveUser?.account]);
+  }, [isModalActive, weeklyArchives, liveUser?.account]);
 
   const trendPoints = useMemo<ProfileTrendPoint[]>(() => {
+    if (!isModalActive) return [];
     const latestArchived = [...userArchivedHistory].slice(0, 7).reverse();
     const pts: ProfileTrendPoint[] = latestArchived.map((item) => ({
       label: `T${item.weekNumber}`,
@@ -406,9 +429,10 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
       });
     }
     return pts;
-  }, [userArchivedHistory, selectedWeek, selectedYear, userEffortStats.currentWeekEffort]);
+  }, [isModalActive, userArchivedHistory, selectedWeek, selectedYear, userEffortStats.currentWeekEffort]);
 
   const userRelatedTasks = useMemo<Task[]>(() => {
+    if (!isModalActive) return [];
     const accLower = (liveUser?.account || '').trim().toLowerCase();
     if (!accLower) return [];
     return tasks.filter((t) => {
@@ -419,9 +443,10 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
       );
       return isPrimary || isSupporter;
     });
-  }, [tasks, liveUser?.account]);
+  }, [isModalActive, tasks, liveUser?.account]);
 
   const attentionItems = useMemo(() => {
+    if (!isModalActive) return [];
     const items: { id: string; text: string; tone: 'warning' | 'danger' | 'info' }[] = [];
     const todayStr = new Date().toISOString().slice(0, 10);
 
@@ -473,7 +498,7 @@ export const UserDetailModal: React.FC<UserDetailModalProps> = ({
     }
 
     return items;
-  }, [weeklyArchives, selectedWeek, selectedYear, weeklyAwards, liveUser?.account, userRelatedTasks]);
+  }, [isModalActive, weeklyArchives, selectedWeek, selectedYear, weeklyAwards, liveUser?.account, userRelatedTasks]);
 
   const recentActivityTasks = useMemo(() => {
     return [...userRelatedTasks]

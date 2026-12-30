@@ -427,9 +427,9 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
     [makePrefSetter],
   );
 
-  // Track fine pointer capability
+  // Track fine pointer capability (skip for users without cat_cursor_access)
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !canUseCatCursor) return;
     const mq = window.matchMedia("(pointer: fine)");
     setIsFinePointer(mq.matches);
     const onChange = (e: MediaQueryListEvent) => setIsFinePointer(e.matches);
@@ -438,7 +438,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
       return () => mq.removeEventListener("change", onChange);
     }
     return undefined;
-  }, []);
+  }, [canUseCatCursor]);
 
   // Load per-user preferences from localStorage immediately, then sync newer Firebase copy once
   useEffect(() => {
@@ -449,7 +449,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
     }
     localMutationAtRef.current = 0;
 
-    if (!accountKey) {
+    if (!accountKey || !canUseCatCursor) {
       applyPrefsToState(DEFAULT_PREFS);
       return;
     }
@@ -492,7 +492,7 @@ export function CatCursorProvider({ children }: { children?: React.ReactNode }) 
     return () => {
       cancelled = true;
     };
-  }, [accountKey, applyPrefsToState]);
+  }, [accountKey, canUseCatCursor, applyPrefsToState]);
 
   const stopLoopSound = useCallback(() => {
     const a = loopAudioRef.current;

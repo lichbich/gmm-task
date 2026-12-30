@@ -371,6 +371,18 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   const [activeTab, setActiveTab] = useState<ProfileTab>('OVERVIEW');
 
+  // Keep expensive calculations paused when closed while staying active during the 220ms close animation
+  const [isModalMountedOrClosing, setIsModalMountedOrClosing] = useState(isOpen);
+  useEffect(() => {
+    if (isOpen) {
+      setIsModalMountedOrClosing(true);
+      return;
+    }
+    const timer = setTimeout(() => setIsModalMountedOrClosing(false), 250);
+    return () => clearTimeout(timer);
+  }, [isOpen]);
+  const isModalActive = isOpen || isModalMountedOrClosing;
+
   // Info editing states
   const [isEditingInfo, setIsEditingInfo] = useState(false);
   const [editName, setEditName] = useState('');
@@ -513,15 +525,25 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   const userEffortStats = useMemo(
     () =>
-      calculateUserCumulativeEffortStats({
-        account: userRecord?.account,
-        tasks,
-        weeklyArchives,
-        selectedWeek,
-        selectedYear,
-        getWeeklyAwardsForWeek,
-      }),
+      isModalActive
+        ? calculateUserCumulativeEffortStats({
+            account: userRecord?.account,
+            tasks,
+            weeklyArchives,
+            selectedWeek,
+            selectedYear,
+            getWeeklyAwardsForWeek,
+          })
+        : {
+            totalEffortCumulative: 0,
+            currentWeekEffort: 0,
+            archivedWeeksEffort: 0,
+            activeTasksCount: 0,
+            completedTasksCount: 0,
+            archivedWeeksCount: 0,
+          },
     [
+      isModalActive,
       userRecord?.account,
       tasks,
       weeklyArchives,
@@ -533,6 +555,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   // Real weekly archive history for this user (sorted newest -> oldest)
   const userArchivedHistory = useMemo<ArchivedWeekItem[]>(() => {
+    if (!isModalActive) return [];
     const accLower = (userRecord?.account || '').trim().toLowerCase();
     if (!accLower) return [];
     const list: ArchivedWeekItem[] = [];
@@ -553,10 +576,11 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       if (a.year !== b.year) return b.year - a.year;
       return b.weekNumber - a.weekNumber;
     });
-  }, [weeklyArchives, userRecord?.account]);
+  }, [isModalActive, weeklyArchives, userRecord?.account]);
 
   // Real weekly effort trend points (up to 7 latest archived weeks + current week)
   const trendPoints = useMemo<TrendPoint[]>(() => {
+    if (!isModalActive) return [];
     const latestArchived = [...userArchivedHistory].slice(0, 7).reverse();
     const pts: TrendPoint[] = latestArchived.map((item) => ({
       label: `T${item.weekNumber}`,
@@ -578,10 +602,11 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       });
     }
     return pts;
-  }, [userArchivedHistory, selectedWeek, selectedYear, userEffortStats.currentWeekEffort]);
+  }, [isModalActive, userArchivedHistory, selectedWeek, selectedYear, userEffortStats.currentWeekEffort]);
 
   // Real tasks belonging to this user (assignee or supporter)
   const userRelatedTasks = useMemo<Task[]>(() => {
+    if (!isModalActive) return [];
     const accLower = (userRecord?.account || '').trim().toLowerCase();
     if (!accLower) return [];
     return tasks.filter((t) => {
@@ -592,10 +617,11 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       );
       return isPrimary || isSupporter;
     });
-  }, [tasks, userRecord?.account]);
+  }, [isModalActive, tasks, userRecord?.account]);
 
   // Real "Needs attention" items
   const attentionItems = useMemo(() => {
+    if (!isModalActive) return [];
     const items: { id: string; text: string; tone: 'warning' | 'danger' | 'info' }[] = [];
     const todayStr = new Date().toISOString().slice(0, 10);
 
@@ -643,7 +669,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     }
 
     return items;
-  }, [weeklyArchives, selectedWeek, selectedYear, weeklyAwards, userRecord?.account, userRelatedTasks]);
+  }, [isModalActive, weeklyArchives, selectedWeek, selectedYear, weeklyAwards, userRecord?.account, userRelatedTasks]);
 
   // Real recent activity list
   const recentActivityTasks = useMemo(() => {

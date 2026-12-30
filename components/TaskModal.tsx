@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, useDeferredValue } from 'react';
 import { useApp } from '../context/AppContext';
 import { useSyncModalUrl, getTaskRouteIdentifier, findTaskByRouteIdentifier } from '../lib/sahoUrl';
 import { Task, Specialization, TaskStatus, TaskActivityLog, getUserRoleInSpec, getTodayDateOnlyString, formatDateOnlyDisplay, isUserPM, isUserAdminOrPM, isRoleMatched, getEffectiveTaskStatus } from '../types/task';
@@ -106,6 +106,18 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   onOpenReport,
 }) => {
   const { addTask, createGroupWithSubtasks, updateTask, deleteTask, milestones, users, currentUser, confirmDialog, roles, selectedWeek, selectedYear, simulatedTime, isUserAllowedAI, tasks, weeklyArchives, canReportTask, canDeleteTask } = useApp();
+
+  // Keep expensive calculations paused when closed while staying active during the 220ms close animation
+  const [isModalMountedOrClosing, setIsModalMountedOrClosing] = useState(isOpen);
+  useEffect(() => {
+    if (isOpen) {
+      setIsModalMountedOrClosing(true);
+      return;
+    }
+    const timer = setTimeout(() => setIsModalMountedOrClosing(false), 250);
+    return () => clearTimeout(timer);
+  }, [isOpen]);
+  const isModalActive = isOpen || isModalMountedOrClosing;
 
   // AI features enabled based on permission config (Default: Admin, LichDT, QuynhNV, NhiHT)
   const canUseAI = isUserAllowedAI(currentUser, 'assistant');
@@ -257,10 +269,32 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   // Candidate Main tasks only (regular tasks cannot be selected as parent)
   const potentialParentTasks = useMemo(() => {
+    if (!isModalActive) return [];
     const parentIdSet = new Set<string>();
-    tasks.forEach((item) => {
+    const taskIndexMap = new Map<string, number>();
+    tasks.forEach((item, idx) => {
+      taskIndexMap.set(item.id, idx);
       if (item.subtaskParentId) parentIdSet.add(item.subtaskParentId);
     });
+
+    const getFastCreatedTime = (t: Task): number => {
+      if (t.createdAt) {
+        const time = new Date(t.createdAt).getTime();
+        if (!isNaN(time) && time > 0) return time;
+      }
+      if (t.id && t.id.startsWith('tsk-')) {
+        const match = t.id.match(/^tsk-(\d+)/);
+        if (match) {
+          const time = parseInt(match[1], 10);
+          if (!isNaN(time) && time > 0) return time;
+        }
+      }
+      if (t.updatedAt) {
+        const time = new Date(t.updatedAt).getTime();
+        if (!isNaN(time) && time > 0) return time;
+      }
+      return taskIndexMap.get(t.id) ?? 0;
+    };
 
     return tasks
       .filter((t) => {
@@ -284,8 +318,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       })
       .sort((a, b) => {
         // 1. Đẩy các task mới tạo nhất lên đầu danh sách (đặc biệt khi vừa tạo task bố xong tạo tiếp task con)
-        const aCreated = getTaskCreatedTime(a);
-        const bCreated = getTaskCreatedTime(b);
+        const aCreated = getFastCreatedTime(a);
+        const bCreated = getFastCreatedTime(b);
         if (aCreated !== bCreated) {
           return bCreated - aCreated;
         }
@@ -302,7 +336,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         // 3. Alphabetical
         return (a.title || '').localeCompare(b.title || '');
       });
-  }, [tasks, task, role, subtaskParentId, weekNumber, selectedWeek]);
+  }, [isModalActive, tasks, task, role, roles, subtaskParentId, weekNumber, selectedWeek]);
 
   // Options formatted for common Dropdown component
   const parentDropdownOptions = useMemo<DropdownOption[]>(() => {
@@ -362,6 +396,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
 
   const previewCode = useMemo(() => {
+    if (!isModalActive) return '';
     const expectedRolePrefix = getRolePrefix(role, roles);
     const parsed = parseTaskCode(task?.code);
     const isCodeRoleMatching = parsed && parsed.role === expectedRolePrefix;
@@ -385,7 +420,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       milestones,
       roles,
     });
-  }, [task, milestoneId, role, isSubtaskMode, subtaskParentId, tasks, milestones, roles]);
+  }, [isModalActive, task, milestoneId, role, isSubtaskMode, subtaskParentId, tasks, milestones, roles]);
 
   const assigneeUser = useMemo(() => {
     if (!task?.assigneeAccount) return null;
@@ -393,8 +428,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   }, [task?.assigneeAccount, users]);
 
   const activityLogsList: TaskActivityLog[] = useMemo(() => {
+    if (!isModalActive || !task) return [];
     return getTaskChainActivityLogs(task, tasks, weeklyArchives);
-  }, [task, tasks, weeklyArchives]);
+  }, [isModalActive, task, tasks, weeklyArchives]);
 
   // Mobile tab state ('form' | 'ai')
   const [activeMobileTab, setActiveMobileTab] = useState<'form' | 'ai'>('form');
@@ -960,6 +996,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   // Candidate supporters: all active users excluding current assignee, prioritizing members in the same role first
   const eligibleSupporters = useMemo(() => {
+    if (!isModalActive) return [];
     return users
       .filter((u) => {
         const isLocked = u.disabled || u.status === 'disabled';
@@ -980,7 +1017,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         if (aIsAdmin !== bIsAdmin) return aIsAdmin ? 1 : -1;
         return (a.account || '').localeCompare(b.account || '');
       });
-  }, [users, assigneeAccount, role, roles]);
+  }, [isModalActive, users, assigneeAccount, role, roles]);
 
   const generateWeekOptions = (currentWeek: number) => {
     const opts = [];
@@ -1158,67 +1195,95 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       .toLowerCase();
   }, []);
 
-  // Kiểm tra trùng tên task theo thời gian thực (so sánh tiêu đề đã chuẩn hóa tiền tố Role)
+  // Pre-index normalized task titles ONCE when modal opens or tasks/roles change (0ms per keystroke)
+  const normalizedTaskTitleIndex = useMemo(() => {
+    if (!isModalActive) return [];
+    const index: Array<{ task: Task; key: string; prefixedKey: string }> = [];
+    for (const existing of tasks) {
+      if (!existing || !existing.title) continue;
+      index.push({
+        task: existing,
+        key: normalizeTitleKey(existing.title),
+        prefixedKey: normalizeTitleKey(ensureTaskTitlePrefix(existing.title, existing.role, roles)),
+      });
+    }
+    return index;
+  }, [isModalActive, tasks, roles, normalizeTitleKey]);
+
+  const findDuplicateTitleMatch = useCallback(
+    (rawTitle: string): Task | null => {
+      const trimmed = rawTitle.trim();
+      if (!trimmed || normalizedTaskTitleIndex.length === 0) return null;
+
+      const candidateTitle = ensureTaskTitlePrefix(trimmed, role, roles);
+      const candidateKey = normalizeTitleKey(candidateTitle);
+      const rawKey = normalizeTitleKey(trimmed);
+      const currentRootId = task ? task.parentTaskId || task.id : '';
+
+      const matches: Task[] = [];
+      for (const entry of normalizedTaskTitleIndex) {
+        const existing = entry.task;
+        if (task && existing.id === task.id) continue;
+        // Bỏ qua các bản rollover cũ cùng chuỗi gốc (nếu còn tồn tại từ dữ liệu legacy)
+        if (currentRootId && (existing.id === currentRootId || existing.parentTaskId === currentRootId)) {
+          continue;
+        }
+        const sameTitle =
+          entry.key === candidateKey ||
+          entry.prefixedKey === candidateKey ||
+          (entry.key === rawKey && isRoleMatched(existing.role, role, roles));
+        if (sameTitle) matches.push(existing);
+      }
+
+      if (matches.length === 0) return null;
+
+      // Ưu tiên chọn bản ghi trùng gần nhất (tuần mới nhất / cập nhật gần nhất)
+      return matches.sort((a, b) => {
+        const wDiff = (b.weekNumber || 0) - (a.weekNumber || 0);
+        if (wDiff !== 0) return wDiff;
+        const tA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+        const tB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+        return tB - tA;
+      })[0];
+    },
+    [normalizedTaskTitleIndex, role, roles, task, normalizeTitleKey]
+  );
+
+  // Use deferred title for live duplicate banner so typing stays smooth
+  const deferredTitle = useDeferredValue(title);
   const duplicateTitleMatch = useMemo(() => {
-    const trimmed = title.trim();
-    if (!trimmed) return null;
+    if (!isModalActive) return null;
+    return findDuplicateTitleMatch(deferredTitle);
+  }, [isModalActive, deferredTitle, findDuplicateTitleMatch]);
 
-    const candidateTitle = ensureTaskTitlePrefix(trimmed, role, roles);
-    const candidateKey = normalizeTitleKey(candidateTitle);
-    const rawKey = normalizeTitleKey(trimmed);
+  const computeCanMergeDuplicateAsCollab = useCallback(
+    (match: Task | null): boolean => {
+      if (!match) return false;
+      const newAcc = (assigneeAccount || '').trim();
+      const existingAcc = (match.assigneeAccount || '').trim();
+      if (!newAcc || !existingAcc) return false;
+      if (newAcc.toLowerCase() === existingAcc.toLowerCase()) return false;
 
-    const currentRootId = task ? task.parentTaskId || task.id : '';
+      const alreadySupporter = (match.supporterAccounts || []).some(
+        (s) => s.trim().toLowerCase() === newAcc.toLowerCase()
+      );
+      if (alreadySupporter) return false;
 
-    const matches = tasks.filter((existing) => {
-      if (!existing || !existing.title) return false;
-      if (task && existing.id === task.id) return false;
-      // Bỏ qua các bản rollover cũ cùng chuỗi gốc (nếu còn tồn tại từ dữ liệu legacy)
-      if (currentRootId && (existing.id === currentRootId || existing.parentTaskId === currentRootId)) {
+      // Nếu đang sửa 1 task cũ đã có tiến độ/effort thực tế thì không tự gộp xóa để tránh mất log công việc
+      if (task && ((task.actualEffort || 0) > 0 || (task.completionPercentage || 0) > 0)) {
         return false;
       }
 
-      const existingKey = normalizeTitleKey(existing.title);
-      const existingPrefixedKey = normalizeTitleKey(ensureTaskTitlePrefix(existing.title, existing.role, roles));
-      const sameTitle =
-        existingKey === candidateKey ||
-        existingPrefixedKey === candidateKey ||
-        (existingKey === rawKey && isRoleMatched(existing.role, role, roles));
-
-      return sameTitle;
-    });
-
-    if (matches.length === 0) return null;
-
-    // Ưu tiên chọn bản ghi trùng gần nhất (tuần mới nhất / cập nhật gần nhất)
-    return [...matches].sort((a, b) => {
-      const wDiff = (b.weekNumber || 0) - (a.weekNumber || 0);
-      if (wDiff !== 0) return wDiff;
-      const tA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
-      const tB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
-      return tB - tA;
-    })[0];
-  }, [title, role, roles, tasks, task, normalizeTitleKey]);
+      return true;
+    },
+    [assigneeAccount, task]
+  );
 
   // Kiểm tra xem task trùng tên có thể gộp thành Collab cho người phụ trách khác hay không
-  const canMergeDuplicateAsCollab = useMemo(() => {
-    if (!duplicateTitleMatch) return false;
-    const newAcc = (assigneeAccount || '').trim();
-    const existingAcc = (duplicateTitleMatch.assigneeAccount || '').trim();
-    if (!newAcc || !existingAcc) return false;
-    if (newAcc.toLowerCase() === existingAcc.toLowerCase()) return false;
-
-    const alreadySupporter = (duplicateTitleMatch.supporterAccounts || []).some(
-      (s) => s.trim().toLowerCase() === newAcc.toLowerCase()
-    );
-    if (alreadySupporter) return false;
-
-    // Nếu đang sửa 1 task cũ đã có tiến độ/effort thực tế thì không tự gộp xóa để tránh mất log công việc
-    if (task && ((task.actualEffort || 0) > 0 || (task.completionPercentage || 0) > 0)) {
-      return false;
-    }
-
-    return true;
-  }, [duplicateTitleMatch, assigneeAccount, task]);
+  const canMergeDuplicateAsCollab = useMemo(
+    () => computeCanMergeDuplicateAsCollab(duplicateTitleMatch),
+    [computeCanMergeDuplicateAsCollab, duplicateTitleMatch]
+  );
 
   const mergeIntoDuplicateAsCollab = useCallback(
     (targetTask: Task) => {
@@ -1260,24 +1325,26 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     e.preventDefault();
     if (!title.trim()) return;
 
-    // Kiểm tra trùng tên đầu việc trước khi lưu để tránh ẩn/gộp nhầm task trong Milestone
-    if (duplicateTitleMatch) {
-      const existingAcc = (duplicateTitleMatch.assigneeAccount || '').trim();
-      const existingStatusInfo = `${duplicateTitleMatch.status}${
-        duplicateTitleMatch.weekNumber ? `, Tuần ${duplicateTitleMatch.weekNumber}` : ', Kho Backlog'
+    // Kiểm tra trùng tên đầu việc (đồng bộ theo title mới nhất, không dùng deferredTitle)
+    const submitDuplicateMatch = findDuplicateTitleMatch(title);
+    if (submitDuplicateMatch) {
+      const submitCanMerge = computeCanMergeDuplicateAsCollab(submitDuplicateMatch);
+      const existingAcc = (submitDuplicateMatch.assigneeAccount || '').trim();
+      const existingStatusInfo = `${submitDuplicateMatch.status}${
+        submitDuplicateMatch.weekNumber ? `, Tuần ${submitDuplicateMatch.weekNumber}` : ', Kho Backlog'
       }`;
-      const existingCodeTag = duplicateTitleMatch.code ? ` (${duplicateTitleMatch.code})` : '';
+      const existingCodeTag = submitDuplicateMatch.code ? ` (${submitDuplicateMatch.code})` : '';
 
-      if (canMergeDuplicateAsCollab) {
+      if (submitCanMerge) {
         const newAcc = assigneeAccount.trim();
         confirmDialog({
           title: 'Task bị trùng tên — Chuyển sang Collab?',
-          message: `Đầu việc "${duplicateTitleMatch.title}"${existingCodeTag} đã tồn tại và đang do @${existingAcc} phụ trách chính (${existingStatusInfo}).\n\nBạn có muốn thêm @${newAcc} làm thành viên Collab vào đầu việc này thay vì tạo task trùng tên không?`,
+          message: `Đầu việc "${submitDuplicateMatch.title}"${existingCodeTag} đã tồn tại và đang do @${existingAcc} phụ trách chính (${existingStatusInfo}).\n\nBạn có muốn thêm @${newAcc} làm thành viên Collab vào đầu việc này thay vì tạo task trùng tên không?`,
           confirmText: 'Gộp Collab',
           cancelText: 'Đổi tên khác',
           type: 'warning',
           onConfirm: () => {
-            mergeIntoDuplicateAsCollab(duplicateTitleMatch);
+            mergeIntoDuplicateAsCollab(submitDuplicateMatch);
           },
         });
         return;
@@ -1285,7 +1352,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
       const alreadyCollab =
         assigneeAccount &&
-        (duplicateTitleMatch.supporterAccounts || []).some(
+        (submitDuplicateMatch.supporterAccounts || []).some(
           (s) => s.trim().toLowerCase() === assigneeAccount.trim().toLowerCase()
         );
 
@@ -1297,7 +1364,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
       confirmDialog({
         title: 'Tên đầu việc bị trùng',
-        message: `Tên đầu việc "${duplicateTitleMatch.title}"${existingCodeTag} đã tồn tại.\n${detailReason}\n\nVui lòng đổi sang tên khác.`,
+        message: `Tên đầu việc "${submitDuplicateMatch.title}"${existingCodeTag} đã tồn tại.\n${detailReason}\n\nVui lòng đổi sang tên khác.`,
         confirmText: 'Đã hiểu',
         cancelText: 'Đóng',
         type: 'warning',
@@ -1590,13 +1657,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     >
       {/* Body Container */}
       <div className="flex-1 overflow-hidden min-h-0 flex flex-col md:flex-row">
-          {/* Optional Left Panel: Multi-turn AI Co-pilot Chatbox (Expandable/Collapsible) */}
-          {canUseAI && (
-            <div
-              className={`w-full md:w-80 lg:w-96 shrink-0 border-b md:border-b-0 md:border-r border-[var(--saho-modal-divider)] flex flex-col h-full overflow-hidden saho-modal-subtle ${
-                activeMobileTab === 'ai' ? 'flex' : showAIChat ? 'hidden md:flex' : 'hidden'
-              }`}
-            >
+          {/* Optional Left Panel: Multi-turn AI Co-pilot Chatbox (Lazy-mounted only when opened) */}
+          {canUseAI && (showAIChat || activeMobileTab === 'ai') && (
+            <div className="w-full md:w-80 lg:w-96 shrink-0 border-b md:border-b-0 md:border-r border-[var(--saho-modal-divider)] flex flex-col h-full overflow-hidden saho-modal-subtle">
               <AITaskChatBox
                 currentTitle={title}
                 currentDescription={description}
